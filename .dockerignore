@@ -1,0 +1,45 @@
+# Git & CI
+.git/
+.github/
+
+# Go binaries & test artifacts
+bin/
+jumai
+*.exe
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Local runtime database, posters & media
+data/
+media/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+jumai-state.json
+web/public/posters/poster-*
+
+# Environment & secrets
+.env
+.env.*
+
+# Frontend dependencies & build outputs (rebuilt in Docker)
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+
+# Logs, temp & OS/IDE files
+*.log
+*.tmp
+*.bak
+.DS_Store
+._*
+.vscode/
+.idea/

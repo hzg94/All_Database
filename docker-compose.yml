@@ -1,0 +1,45 @@
+services:
+  jumai:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # 本地构建默认使用 jumai:latest；若要直接拉取 GitHub CI 构建的 GHCR 镜像，
+    # 可在 .env 中设置 JUMAI_IMAGE=ghcr.io/hzg94/all_database:latest
+    image: ${JUMAI_IMAGE:-jumai:latest}
+    container_name: jumai
+    restart: unless-stopped
+    ports:
+      - "${JUMAI_PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      JUMAI_ADDR: ":8080"
+      JUMAI_DATA_DIR: /app/data
+      JUMAI_WEB_DIST: /app/web/dist
+      JUMAI_POSTERS_DIR: /app/data/posters
+
+      # 元数据抓取（可选，也可直接在 Web 控制台配置）
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      TMDB_BEARER_TOKEN: ${TMDB_BEARER_TOKEN:-}
+      DOUBAN_COOKIE: ${DOUBAN_COOKIE:-}
+      JUMAI_METADATA_PROXY: ${JUMAI_METADATA_PROXY:-}
+
+      # AI 智能扫描入库（可选，也可直接在 Web 控制台配置）
+      # JUMAI_AI_PROVIDER 支持: openai / anthropic / gemini
+      JUMAI_AI_PROVIDER: ${JUMAI_AI_PROVIDER:-}
+      JUMAI_AI_API_KEY: ${JUMAI_AI_API_KEY:-}
+      JUMAI_AI_BASE_URL: ${JUMAI_AI_BASE_URL:-}
+      JUMAI_AI_MODEL: ${JUMAI_AI_MODEL:-}
+      JUMAI_AI_PROXY: ${JUMAI_AI_PROXY:-}
+    volumes:
+      # SQLite 数据库与上传/缓存海报持久化目录（建议放在本地 SSD，避免放在 NFS/SMB 上）
+      - ${JUMAI_DATA_PATH:-./data}:/app/data
+      # 媒体库与下载统一挂载根目录（将剧集库与下载目录放在同一挂载下可启用硬链接秒级入库）
+      - ${JUMAI_MEDIA_PATH:-./media}:/media
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--noproxy", "*", "http://127.0.0.1:8080/api/v3/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

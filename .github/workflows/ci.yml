@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -10,6 +11,9 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   backend:
@@ -64,3 +68,105 @@ jobs:
 
       - name: Typecheck and build
         run: npm run build
+
+  docker:
+    name: Docker Build & Publish
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        if: github.event_name != 'pull_request'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build single-arch image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          push: false
+          tags: jumai:ci-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test Docker image
+        run: |
+          set -euo pipefail
+          DATA_TMP="$(mktemp -d)"
+          trap 'docker rm -f jumai-smoke >/dev/null 2>&1 || true; rm -rf "$DATA_TMP" 2>/dev/null || sudo rm -rf "$DATA_TMP"' EXIT
+
+          docker run -d \
+            --name jumai-smoke \
+            -p 18080:8080 \
+            -v "$DATA_TMP:/app/data" \
+            jumai:ci-test
+
+          for i in $(seq 1 20); do
+            HEALTH="$(curl -fsS http://127.0.0.1:18080/api/v3/healthz 2>/dev/null || true)"
+            if printf '%s' "$HEALTH" | grep -q '"ok":true'; then
+              break
+            fi
+            if [ "$i" -eq 20 ]; then
+              docker logs jumai-smoke || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          INDEX_HTML="$(curl -fsS http://127.0.0.1:18080/)"
+          printf '%s' "$INDEX_HTML" | grep -qi '<!doctype html>'
+          curl -fsS -o /dev/null http://127.0.0.1:18080/posters/deep-orbit.jpg
+          test -f "$DATA_TMP/jumai.db"
+          test -f "$DATA_TMP/posters/deep-orbit.jpg"
+
+      - name: Resolve lowercase image name
+        if: github.event_name != 'pull_request'
+        id: image_name
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          echo "image=ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags, labels)
+        if: github.event_name != 'pull_request'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image_name.outputs.image }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push multi-arch Docker image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
