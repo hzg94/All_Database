@@ -1,0 +1,924 @@
+import type {
+  AIConfig,
+  AIScanApplyRequest,
+  AIScanApplyResult,
+  AIScanPreviewResult,
+  AIScanRequest,
+  AutomationConfig,
+  BootstrapPayload,
+  CatalogSeriesItem,
+  DownloadClient,
+  FileSystemBrowsePayload,
+  Indexer,
+  IndexerQueryDiag,
+  ManualBindCandidate,
+  ManualBindItemInput,
+  ManualBindMode,
+  ManualBindResponse,
+  MediaNamingConfig,
+  MetadataConfig,
+  MetadataSearchResponse,
+  MonitorStrategy,
+  QualityProfile,
+  QualityTier,
+  ReleaseCandidate,
+  RenameExecutionResult,
+  RenamePreviewItem,
+  RootFolder,
+  Series,
+  SeriesStatus,
+  SeriesType,
+  SetupOwnerPayload,
+  TOTPSetupPayload,
+  UserProfile,
+  UserRole,
+  WorkspaceSnapshot,
+} from '@/types';
+
+const TOKEN_KEY = 'jumai-session-token';
+
+export function resolveMediaImageUrl(
+  rawUrl?: string,
+  enableProxy = true
+): string | undefined {
+  const clean = (rawUrl ?? '').trim();
+  if (!clean) return undefined;
+  if (
+    clean.startsWith('/') ||
+    clean.startsWith('data:') ||
+    clean.startsWith('blob:')
+  ) {
+    return clean;
+  }
+  if (clean.startsWith('http://') || clean.startsWith('https://')) {
+    const lower = clean.toLowerCase();
+    const isDouban =
+      lower.includes('doubanio.com') || lower.includes('douban.com');
+    if (enableProxy || isDouban) {
+      return `/api/v3/metadata/image?url=${encodeURIComponent(clean)}`;
+    }
+    return clean;
+  }
+  return undefined;
+}
+
+export function getStoredToken(): string {
+  try {
+    return (
+      window.localStorage.getItem(TOKEN_KEY) ||
+      window.sessionStorage.getItem(TOKEN_KEY) ||
+      ''
+    );
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredToken(token: string, rememberMe = true) {
+  try {
+    window.localStorage.removeItem(TOKEN_KEY);
+    window.sessionStorage.removeItem(TOKEN_KEY);
+    if (!token) return;
+    if (rememberMe) {
+      window.localStorage.setItem(TOKEN_KEY, token);
+    } else {
+      window.sessionStorage.setItem(TOKEN_KEY, token);
+    }
+  } catch {
+    // ignore restricted storage
+  }
+}
+
+export class ApiError extends Error {
+  code?: string;
+  totpRequired?: boolean;
+  status: number;
+
+  constructor(message: string, status: number, code?: string, totpRequired?: boolean) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.totpRequired = totpRequired;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getStoredToken();
+  const headers = new Headers(init?.headers || {});
+  if (!headers.has('Content-Type') && init?.body) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const res = await fetch(path, {
+    ...init,
+    headers,
+    credentials: 'include',
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new ApiError(
+      data.error || `请求失败 (${res.status})`,
+      res.status,
+      data.code,
+      data.totpRequired
+    );
+  }
+  return data as T;
+}
+
+export const api = {
+  getAuthStatus: () =>
+    request<{ initialized: boolean; user?: UserProfile }>('/api/v3/auth/status'),
+
+  setupOwner: (payload: SetupOwnerPayload & { rememberMe: boolean }) =>
+    request<{ ok: boolean; user: UserProfile; token: string }>(
+      '/api/v3/auth/setup',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  login: (payload: {
+    identifier: string;
+    password: string;
+    totpCode?: string;
+    rememberMe: boolean;
+  }) =>
+    request<{ ok: boolean; user: UserProfile; token: string }>(
+      '/api/v3/auth/login',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  logout: () =>
+    request<{ ok: boolean }>('/api/v3/auth/logout', { method: 'POST' }),
+
+  updateProfile: (updates: Partial<UserProfile>) =>
+    request<{ ok: boolean; user: UserProfile }>('/api/v3/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(updates),
+    }),
+
+  changePassword: (payload: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) =>
+    request<{ ok: boolean }>('/api/v3/auth/password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  beginTotpSetup: () =>
+    request<{ ok: boolean; setup: TOTPSetupPayload }>(
+      '/api/v3/auth/totp/setup',
+      { method: 'POST' }
+    ),
+
+  verifyTotp: (code: string) =>
+    request<{ ok: boolean; user: UserProfile }>('/api/v3/auth/totp/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+
+  disableTotp: () =>
+    request<{ ok: boolean; user: UserProfile }>('/api/v3/auth/totp/disable', {
+      method: 'POST',
+    }),
+
+  rotateApiKey: () =>
+    request<{ ok: boolean; user: UserProfile }>('/api/v3/auth/apikey/rotate', {
+      method: 'POST',
+    }),
+
+  revokeSession: (sessionId: string) =>
+    request<{ ok: boolean; user: UserProfile }>(
+      `/api/v3/auth/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' }
+    ),
+
+  resetInstance: () =>
+    request<{ ok: boolean }>('/api/v3/auth/reset-instance', { method: 'POST' }),
+
+  listMembers: () =>
+    request<{ ok: boolean; members: UserProfile[] }>('/api/v3/members'),
+
+  createMember: (payload: {
+    username: string;
+    displayName: string;
+    email: string;
+    password: string;
+    role: UserRole;
+  }) =>
+    request<{ ok: boolean; member: UserProfile; members: UserProfile[] }>(
+      '/api/v3/members',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  deleteMember: (id: string) =>
+    request<{ ok: boolean; members: UserProfile[] }>(
+      `/api/v3/members/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  getBootstrap: () => request<BootstrapPayload>('/api/v3/bootstrap'),
+
+  searchMetadata: (params: {
+    q: string;
+    source?: string;
+    mediaType?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set('q', params.q);
+    if (params.source) qs.set('source', params.source);
+    if (params.mediaType) qs.set('mediaType', params.mediaType);
+    return request<{ ok: boolean; result: MetadataSearchResponse }>(
+      `/api/v3/metadata/search?${qs.toString()}`
+    );
+  },
+
+  trendingMetadata: (params?: {
+    source?: string;
+    mediaType?: string;
+    tag?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.source) qs.set('source', params.source);
+    if (params?.mediaType) qs.set('mediaType', params.mediaType);
+    if (params?.tag) qs.set('tag', params.tag);
+    const query = qs.toString();
+    return request<{ ok: boolean; result: MetadataSearchResponse }>(
+      `/api/v3/metadata/trending${query ? `?${query}` : ''}`
+    );
+  },
+
+  getMetadataDetail: (params: {
+    source?: string;
+    mediaType?: string;
+    tmdbId?: number;
+    doubanId?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.source) qs.set('source', params.source);
+    if (params.mediaType) qs.set('mediaType', params.mediaType);
+    if (params.tmdbId) qs.set('tmdbId', String(params.tmdbId));
+    if (params.doubanId) qs.set('doubanId', params.doubanId);
+    return request<{ ok: boolean; item: CatalogSeriesItem }>(
+      `/api/v3/metadata/detail?${qs.toString()}`
+    );
+  },
+
+  matchSeriesMetadata: (
+    seriesId: string,
+    payload: {
+      catalogItem: Partial<CatalogSeriesItem>;
+      overwriteTitle?: boolean;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      series: Series;
+      updatedEpisodes: number;
+      bootstrap: BootstrapPayload;
+    }>(`/api/v3/series/${encodeURIComponent(seriesId)}/match-metadata`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateMetadataConfig: (config: MetadataConfig) =>
+    request<{
+      ok: boolean;
+      metadata: MetadataConfig;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/settings/metadata', {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
+
+  testMetadataProvider: (payload: {
+    target: 'tmdb' | 'douban' | 'all';
+    config?: MetadataConfig;
+  }) =>
+    request<{ ok: boolean; latencyMs: number; detail: string }>(
+      '/api/v3/settings/metadata/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  addSeries: (payload: {
+    catalogItem: CatalogSeriesItem;
+    qualityProfileId: string;
+    rootFolder: string;
+    monitorStrategy: MonitorStrategy;
+    searchMissingNow: boolean;
+    saveToCatalog?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      createdSeries: Series;
+      queuedCount: number;
+      warning?: string;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/series', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  massEditSeries: (payload: {
+    seriesIds: string[];
+    monitored?: boolean;
+    qualityProfileId?: string;
+    rootFolder?: string;
+    delete?: boolean;
+  }) =>
+    request<{ ok: boolean; affected: number; bootstrap: BootstrapPayload }>(
+      '/api/v3/series/mass-edit',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  updateSeries: (
+    id: string,
+    updates: {
+      title?: string;
+      originalTitle?: string;
+      network?: string;
+      status?: SeriesStatus;
+      seriesType?: SeriesType;
+      qualityProfileId?: string;
+      rootFolder?: string;
+      monitored?: boolean;
+      overview?: string;
+      tags?: string[];
+      posterUrl?: string;
+      posterKey?: string;
+      backdropUrl?: string;
+      accentHue?: string;
+      rating?: number;
+      doubanRating?: number;
+      tmdbId?: number;
+      doubanId?: string;
+      imdbId?: string;
+    }
+  ) =>
+    request<{ ok: boolean; series: Series; bootstrap: BootstrapPayload }>(
+      `/api/v3/series/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(updates) }
+    ),
+
+  uploadPoster: async (file: File, seriesId?: string) => {
+    const token = getStoredToken();
+    const formData = new FormData();
+    formData.append('file', file);
+    if (seriesId) {
+      formData.append('seriesId', seriesId);
+    }
+    const headers = new Headers();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    const res = await fetch('/api/v3/posters/upload', {
+      method: 'POST',
+      headers,
+      body: formData,
+      credentials: 'include',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new ApiError(
+        data.error || `上传海报失败 (${res.status})`,
+        res.status,
+        data.code
+      );
+    }
+    return data as {
+      ok: boolean;
+      posterUrl: string;
+      series?: Series;
+      bootstrap?: BootstrapPayload;
+    };
+  },
+
+  fetchRemotePoster: (url: string, seriesId?: string) =>
+    request<{
+      ok: boolean;
+      posterUrl: string;
+      series?: Series;
+      bootstrap?: BootstrapPayload;
+    }>('/api/v3/posters/fetch-url', {
+      method: 'POST',
+      body: JSON.stringify({ url, seriesId }),
+    }),
+
+  deleteSeries: (id: string) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/series/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  toggleSeriesMonitor: (id: string) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/series/${encodeURIComponent(id)}/monitor`,
+      { method: 'POST' }
+    ),
+
+  toggleSeasonMonitor: (id: string, season: number) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/series/${encodeURIComponent(id)}/seasons/${season}/monitor`,
+      { method: 'POST' }
+    ),
+
+  searchSeasonMissing: (id: string, season: number) =>
+    request<{ ok: boolean; queuedCount: number; bootstrap: BootstrapPayload }>(
+      `/api/v3/series/${encodeURIComponent(id)}/seasons/${season}/search`,
+      { method: 'POST' }
+    ),
+
+  toggleEpisodeMonitor: (id: string, episodeId: string) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/series/${encodeURIComponent(id)}/episodes/${encodeURIComponent(episodeId)}/monitor`,
+      { method: 'POST' }
+    ),
+
+  deleteEpisodeFile: (id: string, episodeId: string) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/series/${encodeURIComponent(id)}/episodes/${encodeURIComponent(episodeId)}/file`,
+      { method: 'DELETE' }
+    ),
+
+  refreshSeries: (id: string) =>
+    request<{
+      ok: boolean;
+      updatedEpisodes: number;
+      bootstrap: BootstrapPayload;
+    }>(`/api/v3/series/${encodeURIComponent(id)}/refresh`, { method: 'POST' }),
+
+  listReleases: (seriesId: string, episodeId: string, q?: string) => {
+    const qs = new URLSearchParams();
+    qs.set('seriesId', seriesId);
+    qs.set('episodeId', episodeId);
+    if (q !== undefined && q.trim() !== '') {
+      qs.set('q', q.trim());
+    }
+    return request<{
+      ok: boolean;
+      query?: string;
+      releases: ReleaseCandidate[];
+      diagnostics?: IndexerQueryDiag[];
+    }>(`/api/v3/releases?${qs.toString()}`);
+  },
+
+  grabRelease: (seriesId: string, episodeId: string, release: ReleaseCandidate) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      '/api/v3/releases/grab',
+      {
+        method: 'POST',
+        body: JSON.stringify({ seriesId, episodeId, release }),
+      }
+    ),
+
+  autoSearchEpisode: (seriesId: string, episodeId: string) =>
+    request<{
+      ok: boolean;
+      grabbed: boolean;
+      releaseTitle?: string;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/search/episode', {
+      method: 'POST',
+      body: JSON.stringify({ seriesId, episodeId }),
+    }),
+
+  searchSeriesMissing: (seriesId: string) =>
+    request<{ ok: boolean; queuedCount: number; bootstrap: BootstrapPayload }>(
+      `/api/v3/search/series/${encodeURIComponent(seriesId)}/missing`,
+      { method: 'POST' }
+    ),
+
+  searchAllMissing: () =>
+    request<{ ok: boolean; queuedCount: number; bootstrap: BootstrapPayload }>(
+      '/api/v3/search/missing',
+      { method: 'POST' }
+    ),
+
+  searchAllCutoff: () =>
+    request<{ ok: boolean; queuedCount: number; bootstrap: BootstrapPayload }>(
+      '/api/v3/search/cutoff',
+      { method: 'POST' }
+    ),
+
+  toggleQueuePause: (id: string) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/queue/${encodeURIComponent(id)}/pause`,
+      { method: 'POST' }
+    ),
+
+  completeQueueImport: (id: string) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/queue/${encodeURIComponent(id)}/import`,
+      { method: 'POST' }
+    ),
+
+  removeQueue: (id: string, blocklist: boolean) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/queue/${encodeURIComponent(id)}?blocklist=${blocklist}`,
+      { method: 'DELETE' }
+    ),
+
+  clearHistory: () =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>('/api/v3/history', {
+      method: 'DELETE',
+    }),
+
+  addBlocklistItem: (payload: {
+    sourceTitle: string;
+    indexer: string;
+    reason: string;
+    quality: QualityTier;
+  }) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>('/api/v3/blocklist', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  removeBlocklistItem: (id: string) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/blocklist/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  clearBlocklist: () =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>('/api/v3/blocklist', {
+      method: 'DELETE',
+    }),
+
+  saveQualityProfile: (profile: Partial<QualityProfile> & { name: string }) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      '/api/v3/settings/quality-profiles',
+      { method: 'POST', body: JSON.stringify(profile) }
+    ),
+
+  deleteQualityProfile: (id: string) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/settings/quality-profiles/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  saveIndexer: (indexer: Partial<Indexer> & { name: string; url: string }) =>
+    request<{ ok: boolean; indexer: Indexer; bootstrap: BootstrapPayload }>(
+      '/api/v3/settings/indexers',
+      { method: 'POST', body: JSON.stringify(indexer) }
+    ),
+
+  deleteIndexer: (id: string) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/settings/indexers/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  testIndexer: (id: string) =>
+    request<{
+      ok: boolean;
+      latencyMs: number;
+      detail: string;
+      resolvedUrl?: string;
+      capabilities?: string[];
+      bootstrap: BootstrapPayload;
+    }>(`/api/v3/settings/indexers/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+
+  testIndexerConfig: (indexer: Partial<Indexer>) =>
+    request<{
+      ok: boolean;
+      latencyMs: number;
+      detail: string;
+      resolvedUrl?: string;
+      capabilities?: string[];
+    }>('/api/v3/settings/indexers/test', {
+      method: 'POST',
+      body: JSON.stringify(indexer),
+    }),
+
+  testAllIndexers: () =>
+    request<{
+      ok: boolean;
+      onlineCount: number;
+      totalCount: number;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/settings/indexers/test-all', {
+      method: 'POST',
+    }),
+
+  previewIndexer: (id: string, q?: string) => {
+    const qs = new URLSearchParams();
+    if (q && q.trim() !== '') {
+      qs.set('q', q.trim());
+    }
+    const query = qs.toString();
+    return request<{
+      ok: boolean;
+      releases: ReleaseCandidate[];
+      diagnostic: IndexerQueryDiag;
+      bootstrap?: BootstrapPayload;
+    }>(
+      `/api/v3/settings/indexers/${encodeURIComponent(id)}/preview${query ? `?${query}` : ''}`
+    );
+  },
+
+  saveDownloadClient: (
+    client: Partial<DownloadClient> & { name: string; host: string; port: number }
+  ) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      '/api/v3/settings/download-clients',
+      { method: 'POST', body: JSON.stringify(client) }
+    ),
+
+  deleteDownloadClient: (id: string) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/settings/download-clients/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  testDownloadClient: (id: string) =>
+    request<{
+      ok: boolean;
+      latencyMs: number;
+      serverVersion?: string;
+      detail: string;
+      bootstrap: BootstrapPayload;
+    }>(`/api/v3/settings/download-clients/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+
+  testDownloadClientConfig: (
+    client: Partial<DownloadClient> & { host: string; port: number }
+  ) =>
+    request<{
+      ok: boolean;
+      latencyMs: number;
+      serverVersion?: string;
+      detail: string;
+    }>('/api/v3/settings/download-clients/test-config', {
+      method: 'POST',
+      body: JSON.stringify(client),
+    }),
+
+  browseFileSystem: (params?: {
+    path?: string;
+    includeFiles?: boolean;
+    showHidden?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.path) qs.set('path', params.path);
+    if (params?.includeFiles) qs.set('includeFiles', 'true');
+    if (params?.showHidden) qs.set('showHidden', 'true');
+    const query = qs.toString();
+    return request<{ ok: boolean; browse: FileSystemBrowsePayload }>(
+      `/api/v3/filesystem${query ? `?${query}` : ''}`
+    );
+  },
+
+  createFileSystemDirectory: (payload: {
+    parentPath?: string;
+    name?: string;
+    path?: string;
+    includeFiles?: boolean;
+    showHidden?: boolean;
+    stayInParent?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      createdPath: string;
+      browse: FileSystemBrowsePayload;
+    }>('/api/v3/filesystem/mkdir', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  renameFileSystemEntry: (payload: {
+    path: string;
+    newName: string;
+    browsePath?: string;
+    includeFiles?: boolean;
+    showHidden?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      renamedPath: string;
+      browse: FileSystemBrowsePayload;
+      bootstrap?: BootstrapPayload;
+    }>('/api/v3/filesystem/rename', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  transferFileSystemEntries: (payload: {
+    mode: 'copy' | 'move';
+    sourcePaths: string[];
+    destDir: string;
+    overwrite?: boolean;
+    includeFiles?: boolean;
+    showHidden?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      transferredCount: number;
+      browse: FileSystemBrowsePayload;
+      bootstrap?: BootstrapPayload;
+    }>('/api/v3/filesystem/transfer', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteFileSystemEntries: (payload: {
+    paths: string[];
+    browsePath?: string;
+    includeFiles?: boolean;
+    showHidden?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      deletedCount: number;
+      browse: FileSystemBrowsePayload;
+      bootstrap?: BootstrapPayload;
+    }>('/api/v3/filesystem/delete', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  previewManualBind: (payload: {
+    dirPath?: string;
+    filePaths?: string[];
+    seriesId?: string;
+    episodeId?: string;
+    recursive?: boolean;
+    mediaOnly?: boolean;
+    mode?: ManualBindMode;
+  }) =>
+    request<{
+      ok: boolean;
+      candidates: ManualBindCandidate[];
+    }>('/api/v3/manual-bind/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  manualBindFiles: (payload: {
+    mode: ManualBindMode;
+    items: ManualBindItemInput[];
+  }) =>
+    request<{
+      ok: boolean;
+      result: ManualBindResponse;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/manual-bind', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  addRootFolder: (payload: {
+    path: string;
+    totalSpaceGB?: number;
+    freeSpaceGB?: number;
+    createIfMissing?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      rootFolder: RootFolder;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/settings/root-folders', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteRootFolder: (id: string) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      `/api/v3/settings/root-folders/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  updateNaming: (naming: MediaNamingConfig) =>
+    request<{
+      ok: boolean;
+      naming?: MediaNamingConfig;
+      renameResult?: RenameExecutionResult;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/settings/naming', {
+      method: 'PUT',
+      body: JSON.stringify(naming),
+    }),
+
+  previewRename: (params?: {
+    seriesIds?: string[];
+    seasonNumber?: number;
+    scanDisk?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.seriesIds && params.seriesIds.length > 0) {
+      qs.set('seriesIds', params.seriesIds.join(','));
+    }
+    if (typeof params?.seasonNumber === 'number') {
+      qs.set('seasonNumber', String(params.seasonNumber));
+    }
+    if (typeof params?.scanDisk === 'boolean') {
+      qs.set('scanDisk', params.scanDisk ? 'true' : 'false');
+    }
+    const query = qs.toString();
+    return request<{
+      ok: boolean;
+      count: number;
+      items: RenamePreviewItem[];
+    }>(`/api/v3/rename${query ? `?${query}` : ''}`);
+  },
+
+  executeRename: (payload: {
+    seriesIds?: string[];
+    seasonNumber?: number;
+    itemIds?: string[];
+    scanDisk?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      result: RenameExecutionResult;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/rename', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAutomation: (automation: AutomationConfig) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      '/api/v3/settings/automation',
+      { method: 'PUT', body: JSON.stringify(automation) }
+    ),
+
+  updateAIConfig: (config: AIConfig) =>
+    request<{ ok: boolean; ai: AIConfig; bootstrap: BootstrapPayload }>(
+      '/api/v3/settings/ai',
+      { method: 'PUT', body: JSON.stringify(config) }
+    ),
+
+  testAIProvider: (config?: AIConfig) =>
+    request<{ ok: boolean; latencyMs: number; detail: string }>(
+      '/api/v3/settings/ai/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(config ? { config } : {}),
+      }
+    ),
+
+  scanPathsWithAI: (payload: AIScanRequest) =>
+    request<{
+      ok: boolean;
+      preview: AIScanPreviewResult;
+      applyResult?: AIScanApplyResult;
+      bootstrap?: BootstrapPayload;
+    }>('/api/v3/ai/scan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  applyAIScan: (payload: AIScanApplyRequest) =>
+    request<{
+      ok: boolean;
+      result: AIScanApplyResult;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/ai/scan/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  runScheduledTask: (id: string) =>
+    request<{ ok: boolean; result: string; bootstrap: BootstrapPayload }>(
+      `/api/v3/system/tasks/${encodeURIComponent(id)}/run`,
+      { method: 'POST' }
+    ),
+
+  markAllNotificationsRead: () =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      '/api/v3/notifications/read-all',
+      { method: 'POST' }
+    ),
+
+  clearNotifications: () =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      '/api/v3/notifications',
+      { method: 'DELETE' }
+    ),
+
+  sendTestNotification: () =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      '/api/v3/notifications/test',
+      { method: 'POST' }
+    ),
+
+  exportBackup: () => request<WorkspaceSnapshot>('/api/v3/system/backup'),
+
+  restoreBackup: (snapshot: WorkspaceSnapshot) =>
+    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+      '/api/v3/system/restore',
+      { method: 'POST', body: JSON.stringify(snapshot) }
+    ),
+};

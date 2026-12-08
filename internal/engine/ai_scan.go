@@ -1,0 +1,1453 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+
+	"jumai/internal/ai"
+	"jumai/internal/model"
+	"jumai/internal/security"
+	"jumai/internal/store"
+)
+
+var (
+	reNfoTagTitle     = regexp.MustCompile(`(?is)<title>\s*([^<]+?)\s*</title>`)
+	reNfoTagOrigTitle = regexp.MustCompile(`(?is)<originaltitle>\s*([^<]+?)\s*</originaltitle>`)
+	reNfoTagYear      = regexp.MustCompile(`(?is)<year>\s*(\d{4})\s*</year>`)
+	reNfoTagTMDB      = regexp.MustCompile(`(?is)<(?:tmdbid|uniqueid[^>]*type=["']tmdb["'][^>]*)>\s*(\d+)\s*</(?:tmdbid|uniqueid)>`)
+	reNfoTagIMDb      = regexp.MustCompile(`(?is)<(?:imdbid|id|uniqueid[^>]*type=["']imdb["'][^>]*)>\s*(tt\d{5,10})\s*</(?:imdbid|id|uniqueid)>`)
+	reNormalizeGroup  = regexp.MustCompile(`[\s·:：\-—_!！?？,，.。'’"“”()（）\[\]【】]+`)
+)
+
+func (s *Service) getAIConfigSnapshot() model.AIConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return store.NormalizeAIConfig(s.state.Workspace.AI)
+}
+
+// UpdateAIConfig updates and persists the AI recognition engine configuration.
+func (s *Service) UpdateAIConfig(cfg model.AIConfig) (model.AIConfig, error) {
+	normalized := store.NormalizeAIConfig(cfg)
+	normalized.Enabled = cfg.Enabled
+	normalized.APIKey = strings.TrimSpace(cfg.APIKey)
+	normalized.HttpProxy = strings.TrimSpace(cfg.HttpProxy)
+	normalized.BaseURL = strings.TrimSpace(cfg.BaseURL)
+	normalized.Model = strings.TrimSpace(cfg.Model)
+	normalized.AutoScanOnSchedule = cfg.AutoScanOnSchedule
+
+	if normalized.BaseURL == "" || normalized.Model == "" {
+		normalized = store.NormalizeAIConfig(normalized)
+		normalized.APIKey = strings.TrimSpace(cfg.APIKey)
+		normalized.HttpProxy = strings.TrimSpace(cfg.HttpProxy)
+		normalized.Enabled = cfg.Enabled
+		normalized.AutoScanOnSchedule = cfg.AutoScanOnSchedule
+	}
+
+	if normalized.Enabled {
+		if err := ai.ValidateConfig(normalized, true); err != nil {
+			return model.AIConfig{}, fmt.Errorf("%w: %s", ErrValidation, err.Error())
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.Workspace.AI = normalized
+	if err := s.persistLocked(); err != nil {
+		return model.AIConfig{}, err
+	}
+	s.broadcastState("workspace_updated", map[string]any{"aiConfigUpdated": true})
+	return normalized, nil
+}
+
+// TestAIProvider runs a real connectivity & model inference probe against the configured AI endpoint.
+func (s *Service) TestAIProvider(ctx context.Context, draft *model.AIConfig) (bool, int, string) {
+	cfg := s.getAIConfigSnapshot()
+	if draft != nil {
+		savedKey := cfg.APIKey
+		merged := store.NormalizeAIConfig(*draft)
+		merged.APIKey = strings.TrimSpace(draft.APIKey)
+		if merged.APIKey == "" {
+			merged.APIKey = savedKey
+		}
+		merged.HttpProxy = strings.TrimSpace(draft.HttpProxy)
+		merged.Enabled = true
+		cfg = merged
+	}
+	return s.ai.TestConnection(ctx, cfg)
+}
+
+type scannedLocalMedia struct {
+	filePath string
+	relPath  string
+	fileName string
+	scanRoot string
+	sizeBytes int64
+	sizeGB   float64
+	nfoHint  string
+	boundTo  string
+}
+
+func isIgnoredDirectoryName(name string) bool {
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "@eadir", "#recycle", "$recycle.bin", "system volume information", "lost+found", "__macosx":
+		return true
+	}
+	return false
+}
+
+func isExtraOrSampleDir(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "sample", "samples", "trailer", "trailers", "extras", "extra", "featurettes", "bonus", "behind the scenes", "deleted scenes", "花絮", "预告", "预告片", "特典映像":
+		return true
+	}
+	return false
+}
+
+func extractNfoHint(videoPath, scanRoot string) string {
+	dir := filepath.Dir(videoPath)
+	stem := strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath))
+	candidates := []string{
+		filepath.Join(dir, stem+".nfo"),
+		filepath.Join(dir, "movie.nfo"),
+		filepath.Join(dir, "tvshow.nfo"),
+	}
+	parentDir := filepath.Dir(dir)
+	if parentDir != dir && strings.HasPrefix(parentDir, filepath.Clean(scanRoot)) {
+		candidates = append(candidates, filepath.Join(parentDir, "tvshow.nfo"))
+	}
+
+	for _, nfoPath := range candidates {
+		info, err := os.Stat(nfoPath)
+		if err != nil || info.IsDir() || info.Size() == 0 || info.Size() > 64*1024 {
+			continue
+		}
+		raw, err := os.ReadFile(nfoPath)
+		if err != nil {
+			continue
+		}
+		text := string(raw)
+		var parts []string
+		if m := reNfoTagTitle.FindStringSubmatch(text); len(m) == 2 {
+			parts = append(parts, "title="+strings.TrimSpace(m[1]))
+		}
+		if m := reNfoTagOrigTitle.FindStringSubmatch(text); len(m) == 2 {
+			parts = append(parts, "orig="+strings.TrimSpace(m[1]))
+		}
+		if m := reNfoTagYear.FindStringSubmatch(text); len(m) == 2 {
+			parts = append(parts, "year="+m[1])
+		}
+		if m := reNfoTagTMDB.FindStringSubmatch(text); len(m) == 2 {
+			parts = append(parts, "tmdb="+m[1])
+		}
+		if m := reNfoTagIMDb.FindStringSubmatch(text); len(m) == 2 {
+			parts = append(parts, "imdb="+m[1])
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "; ")
+		}
+	}
+	return ""
+}
+
+func collectMediaFilesForAIScan(
+	scanRoots []string,
+	recursive bool,
+	maxDepth int,
+	skipBound bool,
+	skipSamples bool,
+	minSizeMB float64,
+	boundMap map[string]boundFileMeta,
+	maxFiles int,
+) (files []scannedLocalMedia, totalFound int, skippedBound int, skippedSamples int, truncated bool) {
+	if maxDepth <= 0 {
+		maxDepth = 5
+	}
+	if maxDepth > 10 {
+		maxDepth = 10
+	}
+	if maxFiles <= 0 {
+		maxFiles = 400
+	}
+
+	seen := make(map[string]bool)
+
+	for _, root := range scanRoots {
+		cleanRoot := filepath.Clean(root)
+		info, err := os.Stat(cleanRoot)
+		if err != nil {
+			continue
+		}
+
+		addFile := func(fullPath string, st os.FileInfo, inExtraDir bool) {
+			if seen[fullPath] {
+				return
+			}
+			name := filepath.Base(fullPath)
+			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "._") {
+				return
+			}
+			if !IsMediaVideoFile(name) {
+				return
+			}
+			totalFound++
+			stem := strings.TrimSuffix(name, filepath.Ext(name))
+			parentBase := filepath.Base(filepath.Dir(fullPath))
+			if skipSamples && (inExtraDir || reSkipSampleFile.MatchString(stem) || isExtraOrSampleDir(parentBase)) {
+				skippedSamples++
+				return
+			}
+			if minSizeMB > 0 && float64(st.Size())/(1024*1024) < minSizeMB {
+				skippedSamples++
+				return
+			}
+			var boundLabel string
+			if bm, ok := boundMap[fullPath]; ok {
+				boundLabel = fmt.Sprintf("《%s》%s", bm.seriesTitle, bm.episodeCode)
+				if skipBound {
+					skippedBound++
+					return
+				}
+			}
+			if len(files) >= maxFiles {
+				truncated = true
+				return
+			}
+			seen[fullPath] = true
+			rel, rErr := filepath.Rel(cleanRoot, fullPath)
+			if rErr != nil || rel == "." {
+				rel = name
+			}
+			files = append(files, scannedLocalMedia{
+				filePath:  fullPath,
+				relPath:   filepath.ToSlash(rel),
+				fileName:  name,
+				scanRoot:  cleanRoot,
+				sizeBytes: st.Size(),
+				sizeGB:    computeFileSizeGB(st.Size()),
+				nfoHint:   extractNfoHint(fullPath, cleanRoot),
+				boundTo:   boundLabel,
+			})
+		}
+
+		if !info.IsDir() {
+			addFile(cleanRoot, info, false)
+			continue
+		}
+
+		var walk func(cur string, depth int, inExtraDir bool)
+		walk = func(cur string, depth int, inExtraDir bool) {
+			if len(files) >= maxFiles {
+				truncated = true
+				return
+			}
+			entries, rErr := os.ReadDir(cur)
+			if rErr != nil {
+				return
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				return strings.ToLower(entries[i].Name()) < strings.ToLower(entries[j].Name())
+			})
+			for _, de := range entries {
+				name := de.Name()
+				if isIgnoredDirectoryName(name) {
+					continue
+				}
+				full := filepath.Join(cur, name)
+				st, sErr := os.Stat(full)
+				if sErr != nil {
+					continue
+				}
+				if st.IsDir() {
+					if recursive && depth < maxDepth {
+						walk(full, depth+1, inExtraDir || isExtraOrSampleDir(name))
+					}
+					continue
+				}
+				addFile(filepath.Clean(full), st, inExtraDir)
+			}
+		}
+		walk(cleanRoot, 0, false)
+	}
+
+	return files, totalFound, skippedBound, skippedSamples, truncated
+}
+
+func normalizeGroupTitleKey(s string) string {
+	clean := strings.ToLower(strings.TrimSpace(s))
+	return reNormalizeGroup.ReplaceAllString(clean, "")
+}
+
+func matchExistingSeriesForAI(
+	seriesList []model.Series,
+	title, origTitle, searchQuery, mediaType string,
+	year int,
+	tmdbID int,
+	doubanID string,
+	imdbID string,
+) *model.Series {
+	for i := range seriesList {
+		ser := &seriesList[i]
+		if tmdbID > 0 && ser.TmdbID == tmdbID && (mediaType == "" || ser.MediaType == "" || ser.MediaType == mediaType) {
+			return ser
+		}
+		if doubanID != "" && ser.DoubanID == doubanID {
+			return ser
+		}
+		if imdbID != "" && ser.ImdbID != "" && strings.EqualFold(ser.ImdbID, imdbID) {
+			return ser
+		}
+	}
+
+	candKeys := []string{
+		normalizeGroupTitleKey(title),
+		normalizeGroupTitleKey(origTitle),
+		normalizeGroupTitleKey(searchQuery),
+	}
+
+	for i := range seriesList {
+		ser := &seriesList[i]
+		if mediaType != "" && ser.MediaType != "" && ser.MediaType != mediaType {
+			continue
+		}
+		if mediaType == "movie" && year > 0 && ser.Year > 0 && absInt(year-ser.Year) > 2 {
+			continue
+		}
+		serKeys := []string{
+			normalizeGroupTitleKey(ser.Title),
+			normalizeGroupTitleKey(ser.OriginalTitle),
+		}
+		for _, ck := range candKeys {
+			if ck == "" {
+				continue
+			}
+			for _, sk := range serKeys {
+				if sk != "" && ck == sk {
+					return ser
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func scoreCatalogCandidateForAI(group model.AIScanWorkGroup, cand model.CatalogSeriesItem) int {
+	score := 0
+	if group.MediaType != "" && cand.MediaType != "" {
+		if group.MediaType == cand.MediaType {
+			score += 30
+		} else {
+			score -= 50
+		}
+	}
+
+	if group.Year > 0 && cand.Year > 0 {
+		diff := absInt(group.Year - cand.Year)
+		switch {
+		case diff == 0:
+			score += 30
+		case diff == 1:
+			score += 18
+		case diff > 2:
+			score -= 30
+		}
+	}
+
+	groupKeys := []string{
+		normalizeGroupTitleKey(group.SearchQuery),
+		normalizeGroupTitleKey(group.Title),
+		normalizeGroupTitleKey(group.OriginalTitle),
+	}
+	candKeys := []string{
+		normalizeGroupTitleKey(cand.Title),
+		normalizeGroupTitleKey(cand.OriginalTitle),
+	}
+
+	bestTitleScore := 0
+	for _, gk := range groupKeys {
+		if gk == "" {
+			continue
+		}
+		for _, ck := range candKeys {
+			if ck == "" {
+				continue
+			}
+			if gk == ck {
+				if 120 > bestTitleScore {
+					bestTitleScore = 120
+				}
+			} else if len([]rune(gk)) >= 2 && len([]rune(ck)) >= 2 && (strings.Contains(ck, gk) || strings.Contains(gk, ck)) {
+				if 65 > bestTitleScore {
+					bestTitleScore = 65
+				}
+			}
+		}
+	}
+	score += bestTitleScore
+
+	if cand.TmdbID > 0 {
+		score += 10
+	}
+	if cand.DoubanID != "" {
+		score += 8
+	}
+	if cand.PosterURL != "" {
+		score += 5
+	}
+	return score
+}
+
+func (s *Service) matchGroupWithMetadata(
+	ctx context.Context,
+	metaCfg model.MetadataConfig,
+	group model.AIScanWorkGroup,
+) *model.CatalogSeriesItem {
+	queries := make([]string, 0, 3)
+	seenQ := map[string]bool{}
+	for _, q := range []string{group.SearchQuery, group.Title, group.OriginalTitle} {
+		clean := strings.TrimSpace(q)
+		if clean == "" {
+			continue
+		}
+		lk := strings.ToLower(clean)
+		if !seenQ[lk] {
+			seenQ[lk] = true
+			queries = append(queries, clean)
+		}
+	}
+	if len(queries) == 0 {
+		return nil
+	}
+
+	var allCandidates []model.CatalogSeriesItem
+	for _, q := range queries {
+		resp, err := s.meta.Search(ctx, metaCfg, q, "", group.MediaType)
+		if err == nil && len(resp.Items) > 0 {
+			allCandidates = resp.Items
+			break
+		}
+		// Fallback to searching across all mediaTypes if strict mediaType filter returned empty
+		if group.MediaType != "" {
+			respAll, errAll := s.meta.Search(ctx, metaCfg, q, "", "all")
+			if errAll == nil && len(respAll.Items) > 0 {
+				allCandidates = respAll.Items
+				break
+			}
+		}
+	}
+	if len(allCandidates) == 0 {
+		return nil
+	}
+
+	bestIdx := -1
+	bestScore := -1000
+	for i, cand := range allCandidates {
+		sc := scoreCatalogCandidateForAI(group, cand)
+		if sc > bestScore {
+			bestScore = sc
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 || bestScore < 50 {
+		return nil
+	}
+
+	chosen := allCandidates[bestIdx]
+	hydrated, err := s.meta.HydrateDetail(ctx, metaCfg, chosen)
+	if err == nil && hydrated.Title != "" {
+		return &hydrated
+	}
+	return &chosen
+}
+
+func pickDefaultRootForGroup(
+	filePaths []string,
+	seriesType model.SeriesType,
+	explicitRoot string,
+	rootFolders []model.RootFolder,
+	fallbackScanPath string,
+) string {
+	if clean := strings.TrimSpace(explicitRoot); clean != "" {
+		return filepath.Clean(clean)
+	}
+	// 1. Prefer a mounted RootFolder that is an ancestor of the scanned files
+	for _, fp := range filePaths {
+		cleanFP := filepath.Clean(fp)
+		for _, rf := range rootFolders {
+			cleanRF := filepath.Clean(rf.Path)
+			if cleanFP == cleanRF || strings.HasPrefix(cleanFP, cleanRF+"/") {
+				return cleanRF
+			}
+		}
+	}
+	// 2. Match anime folder for anime series
+	if seriesType == model.SeriesAnime {
+		for _, rf := range rootFolders {
+			lower := strings.ToLower(rf.Path)
+			if strings.Contains(lower, "anime") || strings.Contains(rf.Path, "动漫") || strings.Contains(rf.Path, "番") {
+				return filepath.Clean(rf.Path)
+			}
+		}
+	}
+	// 3. First non-simulated local RootFolder, then any RootFolder
+	for _, rf := range rootFolders {
+		if !rf.IsSimulated && strings.TrimSpace(rf.Path) != "" {
+			return filepath.Clean(rf.Path)
+		}
+	}
+	if len(rootFolders) > 0 && strings.TrimSpace(rootFolders[0].Path) != "" {
+		return filepath.Clean(rootFolders[0].Path)
+	}
+	return filepath.Clean(fallbackScanPath)
+}
+
+func pickDefaultProfileForGroup(
+	seriesType model.SeriesType,
+	files []model.AIScanFileCandidate,
+	explicitProfile string,
+	profiles []model.QualityProfile,
+) string {
+	if clean := strings.TrimSpace(explicitProfile); clean != "" {
+		return clean
+	}
+	if seriesType == model.SeriesAnime {
+		for _, p := range profiles {
+			if strings.Contains(strings.ToLower(p.ID), "anime") || strings.Contains(p.Name, "动漫") {
+				return p.ID
+			}
+		}
+	}
+	for _, f := range files {
+		if f.Quality == model.QualityWEBDL2160p || f.Quality == model.QualityRemux2160p {
+			for _, p := range profiles {
+				if strings.Contains(strings.ToLower(p.ID), "4k") || strings.Contains(strings.ToLower(p.Name), "4k") {
+					return p.ID
+				}
+			}
+		}
+	}
+	if len(profiles) > 0 {
+		return profiles[0].ID
+	}
+	return "qp-1080-web"
+}
+
+func containsHanRunes(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// ScanPathsWithAI scans specified local paths (or all existing RootFolders), calls the configured AI model
+// to identify movies & TV episodes, matches TMDB/Douban metadata, and optionally imports them immediately.
+func (s *Service) ScanPathsWithAI(
+	ctx context.Context,
+	req model.AIScanRequest,
+) (model.AIScanPreviewResult, *model.AIScanApplyResult, error) {
+	s.mu.RLock()
+	aiCfg := store.NormalizeAIConfig(s.state.Workspace.AI)
+	metaCfg := store.NormalizeMetadataConfig(s.state.Workspace.Metadata)
+	seriesList := append([]model.Series(nil), s.state.Workspace.Series...)
+	rootFolders := append([]model.RootFolder(nil), s.state.Workspace.RootFolders...)
+	profiles := append([]model.QualityProfile(nil), s.state.Workspace.QualityProfiles...)
+	s.mu.RUnlock()
+
+	if err := ai.ValidateConfig(aiCfg, true); err != nil {
+		return model.AIScanPreviewResult{}, nil, fmt.Errorf("%w: %s", ErrValidation, err.Error())
+	}
+
+	var warnings []string
+	targetPaths := make([]string, 0, len(req.Paths)+len(rootFolders))
+	seenRoots := make(map[string]bool)
+
+	if len(req.Paths) > 0 {
+		for _, raw := range req.Paths {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			if !strings.HasPrefix(trimmed, "/") {
+				return model.AIScanPreviewResult{}, nil, fmt.Errorf("%w: 扫描路径必须为以 / 开头的绝对路径 (%s)", ErrValidation, trimmed)
+			}
+			clean := filepath.Clean(trimmed)
+			if _, err := os.Stat(clean); err != nil {
+				return model.AIScanPreviewResult{}, nil, fmt.Errorf("%w: 本地路径不存在或无法访问：%s", ErrValidation, clean)
+			}
+			if !seenRoots[clean] {
+				seenRoots[clean] = true
+				targetPaths = append(targetPaths, clean)
+			}
+		}
+	} else {
+		for _, rf := range rootFolders {
+			clean := filepath.Clean(rf.Path)
+			if info, err := os.Stat(clean); err == nil && info.IsDir() {
+				if !seenRoots[clean] {
+					seenRoots[clean] = true
+					targetPaths = append(targetPaths, clean)
+				}
+			} else if !rf.IsSimulated {
+				warnings = append(warnings, fmt.Sprintf("存储路径 %s 当前不可访问，已跳过", rf.Path))
+			}
+		}
+	}
+
+	if len(targetPaths) == 0 {
+		return model.AIScanPreviewResult{}, nil, fmt.Errorf("%w: 未找到可扫描的本地有效目录，请先挂载本地存储路径或手动指定路径", ErrValidation)
+	}
+
+	importMode := req.ImportMode
+	if importMode == "" {
+		importMode = aiCfg.DefaultImportMode
+	}
+	importMode = normalizeBindMode(importMode)
+
+	monitorStrategy := req.MonitorStrategy
+	switch monitorStrategy {
+	case model.MonitorAll, model.MonitorFuture, model.MonitorMissing, model.MonitorNone:
+	default:
+		monitorStrategy = model.MonitorAll
+	}
+
+	boundMap := indexBoundFiles(seriesList)
+	scanned, totalFound, skippedBound, skippedSamples, truncated := collectMediaFilesForAIScan(
+		targetPaths,
+		req.Recursive,
+		req.MaxDepth,
+		req.SkipBound,
+		req.SkipSamples,
+		req.MinFileSizeMB,
+		boundMap,
+		400,
+	)
+	if truncated {
+		warnings = append(warnings, "单次扫描文件数已达上限 (400 个)，部分深层文件未纳入本次识别")
+	}
+
+	nowLabel := FormatLocalTimestamp(time.Now())
+	preview := model.AIScanPreviewResult{
+		ScanID:            security.GenerateID("aiscan"),
+		ScannedAt:         nowLabel,
+		ScannedPaths:      targetPaths,
+		AIProvider:        string(aiCfg.Provider),
+		AIModel:           aiCfg.Model,
+		ImportMode:        importMode,
+		TotalFilesFound:   totalFound,
+		SkippedBoundFiles: skippedBound,
+		SkippedSamples:    skippedSamples,
+		Groups:            []model.AIScanWorkGroup{},
+		Warnings:          warnings,
+	}
+
+	if len(scanned) == 0 {
+		if req.AutoImport {
+			emptyApply := &model.AIScanApplyResult{
+				ImportMode: importMode,
+				Groups:     []model.AIScanApplyGroupOutcome{},
+			}
+			return preview, emptyApply, nil
+		}
+		return preview, nil, nil
+	}
+
+	// Build AI prompt items and library title hints
+	promptItems := make([]ai.FilePromptItem, len(scanned))
+	for i, sc := range scanned {
+		promptItems[i] = ai.FilePromptItem{
+			Index:    i,
+			RelPath:  sc.relPath,
+			FileName: sc.fileName,
+			SizeGB:   sc.sizeGB,
+			NfoHint:  sc.nfoHint,
+		}
+	}
+
+	existingHints := make([]ai.ExistingSeriesHint, 0, len(seriesList))
+	for _, ser := range seriesList {
+		existingHints = append(existingHints, ai.ExistingSeriesHint{
+			Title:         ser.Title,
+			OriginalTitle: ser.OriginalTitle,
+			Year:          ser.Year,
+			MediaType:     ser.MediaType,
+		})
+	}
+
+	identifiedMap, aiWarnings, err := s.ai.IdentifyMediaFiles(ctx, aiCfg, promptItems, existingHints)
+	preview.Warnings = append(preview.Warnings, aiWarnings...)
+	if err != nil {
+		return preview, nil, fmt.Errorf("调用 AI 识别媒体文件失败: %w", err)
+	}
+
+	// Group identified files into distinct movies / series
+	groupOrder := make([]string, 0)
+	groupMap := make(map[string]*model.AIScanWorkGroup)
+	groupScanRoots := make(map[string]string)
+
+	for i, sc := range scanned {
+		idRes, ok := identifiedMap[i]
+		if !ok {
+			preview.UnidentifiedFiles = append(preview.UnidentifiedFiles, sc.relPath)
+			continue
+		}
+
+		cand := model.AIScanFileCandidate{
+			FilePath:       sc.filePath,
+			RelPath:        sc.relPath,
+			FileName:       sc.fileName,
+			SizeBytes:      sc.sizeBytes,
+			SizeGB:         sc.sizeGB,
+			SeasonNumber:   idRes.SeasonNumber,
+			EpisodeNumber:  idRes.EpisodeNumber,
+			EpisodeTitle:   idRes.EpisodeTitle,
+			Quality:        idRes.Quality,
+			ReleaseGroup:   idRes.ReleaseGroup,
+			Confidence:     idRes.Confidence,
+			Reason:         idRes.Reason,
+			Ignore:         idRes.Ignore,
+			Selected:       !idRes.Ignore,
+			AlreadyBoundTo: sc.boundTo,
+		}
+
+		if idRes.Ignore {
+			preview.IgnoredByAIFiles++
+			preview.IgnoredItems = append(preview.IgnoredItems, cand)
+			continue
+		}
+
+		preview.IdentifiedFiles++
+
+		normKeyTitle := normalizeGroupTitleKey(idRes.SearchQuery)
+		if normKeyTitle == "" {
+			normKeyTitle = normalizeGroupTitleKey(idRes.Title)
+		}
+		if normKeyTitle == "" {
+			normKeyTitle = normalizeGroupTitleKey(idRes.OriginalTitle)
+		}
+		baseKey := fmt.Sprintf("%s::%s", idRes.MediaType, normKeyTitle)
+
+		// Check if an existing group with same mediaType & normalized title can absorb this file
+		targetKey := baseKey
+		if existingG, exists := groupMap[baseKey]; exists {
+			if idRes.Year > 0 && existingG.Year > 0 && absInt(idRes.Year-existingG.Year) > 2 && idRes.MediaType == "movie" {
+				targetKey = fmt.Sprintf("%s::%d", baseKey, idRes.Year)
+			}
+		}
+
+		grp, exists := groupMap[targetKey]
+		if !exists {
+			grp = &model.AIScanWorkGroup{
+				GroupKey:        targetKey,
+				Title:           idRes.Title,
+				OriginalTitle:   idRes.OriginalTitle,
+				SearchQuery:     idRes.SearchQuery,
+				Year:            idRes.Year,
+				MediaType:       idRes.MediaType,
+				SeriesType:      idRes.SeriesType,
+				Confidence:      idRes.Confidence,
+				MonitorStrategy: monitorStrategy,
+				Selected:        true,
+				Files:           []model.AIScanFileCandidate{},
+			}
+			groupMap[targetKey] = grp
+			groupOrder = append(groupOrder, targetKey)
+			groupScanRoots[targetKey] = sc.scanRoot
+		} else {
+			if grp.Year == 0 && idRes.Year > 0 {
+				grp.Year = idRes.Year
+			}
+			if !containsHanRunes(grp.Title) && containsHanRunes(idRes.Title) {
+				grp.Title = idRes.Title
+			}
+			if grp.SeriesType != model.SeriesAnime && idRes.SeriesType == model.SeriesAnime {
+				grp.SeriesType = model.SeriesAnime
+			}
+		}
+		grp.Files = append(grp.Files, cand)
+	}
+
+	// Match each work group against existing library series and TMDB/Douban metadata
+	groups := make([]model.AIScanWorkGroup, 0, len(groupOrder))
+	for _, key := range groupOrder {
+		grp := groupMap[key]
+		sort.Slice(grp.Files, func(i, j int) bool {
+			if grp.Files[i].SeasonNumber != grp.Files[j].SeasonNumber {
+				return grp.Files[i].SeasonNumber < grp.Files[j].SeasonNumber
+			}
+			if grp.Files[i].EpisodeNumber != grp.Files[j].EpisodeNumber {
+				return grp.Files[i].EpisodeNumber < grp.Files[j].EpisodeNumber
+			}
+			return grp.Files[i].RelPath < grp.Files[j].RelPath
+		})
+
+		filePaths := make([]string, len(grp.Files))
+		for i, f := range grp.Files {
+			filePaths[i] = f.FilePath
+		}
+
+		// 1. Check direct title match in existing library
+		matchedExisting := matchExistingSeriesForAI(
+			seriesList,
+			grp.Title,
+			grp.OriginalTitle,
+			grp.SearchQuery,
+			grp.MediaType,
+			grp.Year,
+			0,
+			"",
+			"",
+		)
+
+		// 2. Match TMDB / Douban metadata when enabled
+		if matchedExisting == nil && req.MatchMetadata {
+			if cat := s.matchGroupWithMetadata(ctx, metaCfg, *grp); cat != nil {
+				grp.MatchedCatalogItem = cat
+				if strings.TrimSpace(cat.Title) != "" {
+					grp.Title = cat.Title
+				}
+				if strings.TrimSpace(cat.OriginalTitle) != "" {
+					grp.OriginalTitle = cat.OriginalTitle
+				}
+				if cat.Year > 0 {
+					grp.Year = cat.Year
+				}
+				if cat.MediaType != "" {
+					grp.MediaType = cat.MediaType
+				}
+				if cat.SeriesType != "" {
+					grp.SeriesType = cat.SeriesType
+				}
+
+				// Re-check library using hydrated external IDs in case localized title differed
+				matchedExisting = matchExistingSeriesForAI(
+					seriesList,
+					cat.Title,
+					cat.OriginalTitle,
+					grp.SearchQuery,
+					cat.MediaType,
+					cat.Year,
+					cat.TmdbID,
+					cat.DoubanID,
+					cat.ImdbID,
+				)
+			}
+		}
+
+		if matchedExisting != nil {
+			grp.ExistingSeriesID = matchedExisting.ID
+			grp.ExistingSeriesTitle = matchedExisting.Title
+			grp.TargetRootFolder = matchedExisting.RootFolder
+			grp.QualityProfileID = matchedExisting.QualityProfileID
+			if strings.TrimSpace(grp.TargetRootFolder) == "" {
+				grp.TargetRootFolder = pickDefaultRootForGroup(filePaths, grp.SeriesType, req.TargetRootFolder, rootFolders, groupScanRoots[key])
+			}
+		} else {
+			grp.TargetRootFolder = pickDefaultRootForGroup(filePaths, grp.SeriesType, req.TargetRootFolder, rootFolders, groupScanRoots[key])
+			grp.QualityProfileID = pickDefaultProfileForGroup(grp.SeriesType, grp.Files, req.QualityProfileID, profiles)
+		}
+
+		groups = append(groups, *grp)
+	}
+
+	preview.Groups = groups
+
+	if !req.AutoImport || len(groups) == 0 {
+		if req.AutoImport && len(groups) == 0 {
+			return preview, &model.AIScanApplyResult{
+				ImportMode: importMode,
+				Groups:     []model.AIScanApplyGroupOutcome{},
+			}, nil
+		}
+		return preview, nil, nil
+	}
+
+	applyReq := model.AIScanApplyRequest{
+		ImportMode:       importMode,
+		QualityProfileID: req.QualityProfileID,
+		MonitorStrategy:  monitorStrategy,
+		Groups:           make([]model.AIScanApplyGroup, 0, len(groups)),
+	}
+	for _, g := range groups {
+		if !g.Selected || len(g.Files) == 0 {
+			continue
+		}
+		filesInput := make([]model.AIScanApplyFile, 0, len(g.Files))
+		for _, f := range g.Files {
+			if !f.Selected {
+				continue
+			}
+			filesInput = append(filesInput, model.AIScanApplyFile{
+				FilePath:      f.FilePath,
+				SeasonNumber:  f.SeasonNumber,
+				EpisodeNumber: f.EpisodeNumber,
+				EpisodeTitle:  f.EpisodeTitle,
+				Quality:       f.Quality,
+				ReleaseGroup:  f.ReleaseGroup,
+			})
+		}
+		if len(filesInput) == 0 {
+			continue
+		}
+		applyReq.Groups = append(applyReq.Groups, model.AIScanApplyGroup{
+			ExistingSeriesID: g.ExistingSeriesID,
+			CatalogItem:      g.MatchedCatalogItem,
+			Title:            g.Title,
+			OriginalTitle:    g.OriginalTitle,
+			Year:             g.Year,
+			MediaType:        g.MediaType,
+			SeriesType:       g.SeriesType,
+			RootFolder:       g.TargetRootFolder,
+			QualityProfileID: g.QualityProfileID,
+			MonitorStrategy:  g.MonitorStrategy,
+			Files:            filesInput,
+		})
+	}
+
+	if len(applyReq.Groups) == 0 {
+		return preview, &model.AIScanApplyResult{
+			ImportMode: importMode,
+			Groups:     []model.AIScanApplyGroupOutcome{},
+		}, nil
+	}
+
+	applyRes, applyErr := s.ApplyAIScan(ctx, applyReq)
+	if applyErr != nil {
+		return preview, nil, applyErr
+	}
+	return preview, &applyRes, nil
+}
+
+func buildFallbackCatalogFromAIGroup(g model.AIScanApplyGroup) model.CatalogSeriesItem {
+	var cat model.CatalogSeriesItem
+	if g.CatalogItem != nil {
+		cat = *g.CatalogItem
+	}
+	if strings.TrimSpace(cat.Title) == "" {
+		cat.Title = strings.TrimSpace(g.Title)
+	}
+	if strings.TrimSpace(cat.OriginalTitle) == "" {
+		cat.OriginalTitle = strings.TrimSpace(g.OriginalTitle)
+	}
+	if cat.OriginalTitle == "" {
+		cat.OriginalTitle = cat.Title
+	}
+	if cat.Year <= 0 {
+		cat.Year = g.Year
+	}
+	if cat.MediaType == "" {
+		cat.MediaType = g.MediaType
+	}
+	if cat.MediaType == "" {
+		cat.MediaType = "tv"
+	}
+	if cat.SeriesType == "" {
+		cat.SeriesType = g.SeriesType
+	}
+	if cat.SeriesType == "" {
+		cat.SeriesType = model.SeriesStandard
+	}
+	if cat.MediaType == "movie" {
+		if cat.Network == "" {
+			cat.Network = "院线电影"
+		}
+		if cat.Status == "" {
+			cat.Status = model.SeriesEnded
+		}
+		if len(cat.Genres) == 0 {
+			cat.Genres = []string{"电影"}
+		}
+		if cat.RuntimeMinutes <= 0 {
+			cat.RuntimeMinutes = 115
+		}
+		if len(cat.Seasons) == 0 {
+			cat.SeasonsCount = 1
+			cat.EpisodesPerSeason = 1
+			cat.Seasons = []model.Season{
+				{
+					SeasonNumber: 1,
+					Title:        "正片",
+					Monitored:    true,
+					Episodes: []model.Episode{
+						{
+							SeasonNumber:  1,
+							EpisodeNumber: 1,
+							Title:         cat.Title + " (正片)",
+							AirDate:       fmt.Sprintf("%d-01-01", maxInt(1900, cat.Year)),
+							Monitored:     true,
+							Status:        model.EpisodeMissing,
+						},
+					},
+				},
+			}
+		}
+	} else {
+		maxSeason := 1
+		maxEp := 1
+		for _, f := range g.Files {
+			if f.SeasonNumber > maxSeason {
+				maxSeason = f.SeasonNumber
+			}
+			if f.EpisodeNumber > maxEp {
+				maxEp = f.EpisodeNumber
+			}
+		}
+		if cat.SeasonsCount <= 0 {
+			cat.SeasonsCount = minInt(maxSeason, 12)
+		}
+		if cat.EpisodesPerSeason <= 0 {
+			cat.EpisodesPerSeason = minInt(maxEp, 36)
+		}
+		if cat.Overview == "" {
+			cat.Overview = fmt.Sprintf("由 AI 智能扫描路径自动识别入库的%s作品。", map[model.SeriesType]string{
+				model.SeriesAnime: "动画",
+				model.SeriesDaily: "日播",
+			}[cat.SeriesType])
+		}
+	}
+	if cat.Source == "" {
+		cat.Source = model.MetadataSourceLocal
+	}
+	return cat
+}
+
+// ApplyAIScan creates missing library entries for AI-identified works and binds all confirmed files.
+func (s *Service) ApplyAIScan(ctx context.Context, req model.AIScanApplyRequest) (model.AIScanApplyResult, error) {
+	if len(req.Groups) == 0 {
+		return model.AIScanApplyResult{}, fmt.Errorf("%w: 请至少选择一个要导入的影视作品", ErrValidation)
+	}
+
+	mode := normalizeBindMode(req.ImportMode)
+	defaultStrategy := req.MonitorStrategy
+	switch defaultStrategy {
+	case model.MonitorAll, model.MonitorFuture, model.MonitorMissing, model.MonitorNone:
+	default:
+		defaultStrategy = model.MonitorAll
+	}
+
+	s.mu.RLock()
+	defaultQP := strings.TrimSpace(req.QualityProfileID)
+	if defaultQP == "" && len(s.state.Workspace.QualityProfiles) > 0 {
+		defaultQP = s.state.Workspace.QualityProfiles[0].ID
+	}
+	defaultRF := ""
+	if len(s.state.Workspace.RootFolders) > 0 {
+		defaultRF = s.state.Workspace.RootFolders[0].Path
+	}
+	existingSeriesSnapshot := append([]model.Series(nil), s.state.Workspace.Series...)
+	metaCfg := store.NormalizeMetadataConfig(s.state.Workspace.Metadata)
+	s.mu.RUnlock()
+
+	result := model.AIScanApplyResult{
+		ImportMode: mode,
+		Groups:     make([]model.AIScanApplyGroupOutcome, 0, len(req.Groups)),
+	}
+
+	// Track newly created series within this batch so multiple groups mapping to same work merge smoothly
+	localSeriesCache := append([]model.Series(nil), existingSeriesSnapshot...)
+
+	for _, grp := range req.Groups {
+		if len(grp.Files) == 0 {
+			continue
+		}
+
+		targetSeriesID := strings.TrimSpace(grp.ExistingSeriesID)
+		targetSeriesTitle := strings.TrimSpace(grp.Title)
+		targetMediaType := grp.MediaType
+		if targetMediaType == "" {
+			targetMediaType = "tv"
+		}
+		createdNew := false
+
+		// Verify existing ID or check if series already exists by title/external ID
+		if targetSeriesID != "" {
+			found := false
+			for _, ser := range localSeriesCache {
+				if ser.ID == targetSeriesID {
+					found = true
+					targetSeriesTitle = ser.Title
+					if ser.MediaType != "" {
+						targetMediaType = ser.MediaType
+					}
+					break
+				}
+			}
+			if !found {
+				targetSeriesID = ""
+			}
+		}
+
+		cat := buildFallbackCatalogFromAIGroup(grp)
+		if targetSeriesID == "" {
+			if matched := matchExistingSeriesForAI(
+				localSeriesCache,
+				cat.Title,
+				cat.OriginalTitle,
+				cat.Title,
+				cat.MediaType,
+				cat.Year,
+				cat.TmdbID,
+				cat.DoubanID,
+				cat.ImdbID,
+			); matched != nil {
+				targetSeriesID = matched.ID
+				targetSeriesTitle = matched.Title
+				if matched.MediaType != "" {
+					targetMediaType = matched.MediaType
+				}
+			}
+		}
+
+		if targetSeriesID == "" {
+			// Hydrate from TMDB/Douban if external ID is available and seasons aren't hydrated yet
+			if (cat.TmdbID > 0 || cat.DoubanID != "") && len(cat.Seasons) == 0 {
+				hCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				if hydrated, err := s.meta.HydrateDetail(hCtx, metaCfg, cat); err == nil && hydrated.Title != "" {
+					cat = hydrated
+				}
+				cancel()
+			}
+			// Guarantee movie has a 1x1 slot
+			if cat.MediaType == "movie" && len(cat.Seasons) == 0 {
+				cat.Seasons = []model.Season{
+					{
+						SeasonNumber: 1,
+						Title:        "正片",
+						Monitored:    true,
+						Episodes: []model.Episode{
+							{
+								SeasonNumber:  1,
+								EpisodeNumber: 1,
+								Title:         cat.Title + " (正片)",
+								AirDate:       fmt.Sprintf("%d-01-01", maxInt(1900, cat.Year)),
+								Monitored:     true,
+								Status:        model.EpisodeMissing,
+							},
+						},
+					},
+				}
+			}
+
+			rf := strings.TrimSpace(grp.RootFolder)
+			if rf == "" {
+				rf = defaultRF
+			}
+			if rf == "" {
+				rf = filepath.Dir(filepath.Clean(grp.Files[0].FilePath))
+			}
+			qp := strings.TrimSpace(grp.QualityProfileID)
+			if qp == "" {
+				qp = defaultQP
+			}
+			strat := grp.MonitorStrategy
+			if strat == "" {
+				strat = defaultStrategy
+			}
+
+			createdSeries, err := s.createSeriesDirect(AddSeriesInput{
+				CatalogItem:     cat,
+				QualityProfileID: qp,
+				RootFolder:      rf,
+				MonitorStrategy: strat,
+				SaveToCatalog:   true,
+			})
+			if err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("创建《%s》失败: %v", cat.Title, err))
+				continue
+			}
+			targetSeriesID = createdSeries.ID
+			targetSeriesTitle = createdSeries.Title
+			if createdSeries.MediaType != "" {
+				targetMediaType = createdSeries.MediaType
+			}
+			createdNew = true
+			localSeriesCache = append([]model.Series{createdSeries}, localSeriesCache...)
+			result.CreatedSeriesCount++
+		} else {
+			result.UpdatedSeriesCount++
+		}
+
+		bindItems := make([]model.ManualBindItemInput, 0, len(grp.Files))
+		for _, f := range grp.Files {
+			sn := f.SeasonNumber
+			en := f.EpisodeNumber
+			if targetMediaType == "movie" {
+				if sn <= 0 {
+					sn = 1
+				}
+				if en <= 0 {
+					en = 1
+				}
+			} else if en <= 0 {
+				en = 1
+			}
+			bindItems = append(bindItems, model.ManualBindItemInput{
+				FilePath:      f.FilePath,
+				SeriesID:      targetSeriesID,
+				SeasonNumber:  sn,
+				EpisodeNumber: en,
+				EpisodeTitle:  f.EpisodeTitle,
+				Quality:       f.Quality,
+				ReleaseGroup:  f.ReleaseGroup,
+			})
+		}
+
+		bindRes, bErr := s.manualBindFilesWithSource(model.ManualBindRequest{
+			Mode:  mode,
+			Items: bindItems,
+		}, "AI 智能扫描入库", false)
+		if bErr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("绑定《%s》文件失败: %v", targetSeriesTitle, bErr))
+			continue
+		}
+
+		createdSlots := 0
+		for _, br := range bindRes.Results {
+			if br.CreatedSlot {
+				createdSlots++
+			}
+		}
+		result.BoundFilesCount += bindRes.BoundCount
+		result.Groups = append(result.Groups, model.AIScanApplyGroupOutcome{
+			SeriesID:     targetSeriesID,
+			SeriesTitle:  targetSeriesTitle,
+			MediaType:    targetMediaType,
+			CreatedNew:   createdNew,
+			BoundCount:   bindRes.BoundCount,
+			CreatedSlots: createdSlots,
+		})
+	}
+
+	if result.BoundFilesCount > 0 || result.CreatedSeriesCount > 0 {
+		s.mu.Lock()
+		summary := fmt.Sprintf(
+			"AI 自动扫描路径完成：新增 %d 部影视、关联 %d 部已有影视，共入库绑定 %d 个视频文件",
+			result.CreatedSeriesCount,
+			result.UpdatedSeriesCount,
+			result.BoundFilesCount,
+		)
+		firstSeriesID := ""
+		if len(result.Groups) > 0 {
+			firstSeriesID = result.Groups[0].SeriesID
+		}
+		s.pushNotificationLocked("import", "AI 影视扫描入库完成", summary, firstSeriesID)
+		_ = s.persistLocked()
+		s.mu.Unlock()
+		s.broadcastState("workspace_updated", map[string]any{
+			"aiScanned":       true,
+			"createdSeries":   result.CreatedSeriesCount,
+			"boundFilesCount": result.BoundFilesCount,
+		})
+	}
+
+	return result, nil
+}
+
+// createSeriesDirect inserts a prepared CatalogSeriesItem into the library without triggering eager search or pre-bind disk rename.
+func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error) {
+	cat := input.CatalogItem
+	title := strings.TrimSpace(cat.Title)
+	if title == "" {
+		return model.Series{}, fmt.Errorf("%w: 剧集标题不能为空", ErrValidation)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, existing := range s.state.Workspace.Series {
+		if cat.TmdbID > 0 && existing.TmdbID == cat.TmdbID && (cat.MediaType == "" || existing.MediaType == "" || existing.MediaType == cat.MediaType) {
+			return existing, nil
+		}
+		if cat.DoubanID != "" && existing.DoubanID == cat.DoubanID {
+			return existing, nil
+		}
+		if strings.EqualFold(existing.Title, title) && (cat.MediaType == "" || existing.MediaType == "" || existing.MediaType == cat.MediaType) {
+			return existing, nil
+		}
+	}
+
+	if cat.CatalogID == "" {
+		cat.CatalogID = security.GenerateID("cat")
+	}
+	if cat.OriginalTitle == "" {
+		cat.OriginalTitle = title
+	}
+	if cat.Year <= 0 {
+		cat.Year = time.Now().Year()
+	}
+	if cat.Network == "" {
+		cat.Network = "Streaming"
+	}
+	if cat.Status == "" {
+		cat.Status = model.SeriesContinuing
+	}
+	if cat.SeriesType == "" {
+		cat.SeriesType = model.SeriesStandard
+	}
+	if cat.RuntimeMinutes <= 0 {
+		if cat.SeriesType == model.SeriesAnime {
+			cat.RuntimeMinutes = 24
+		} else if cat.MediaType == "movie" {
+			cat.RuntimeMinutes = 115
+		} else {
+			cat.RuntimeMinutes = 50
+		}
+	}
+	if len(cat.Genres) == 0 {
+		if cat.MediaType == "movie" {
+			cat.Genres = []string{"电影"}
+		} else {
+			cat.Genres = []string{"剧情"}
+		}
+	}
+	if cat.AccentHue == "" {
+		cat.AccentHue = "#0EA5E9"
+	}
+	if cat.SeasonsCount <= 0 {
+		cat.SeasonsCount = 1
+	}
+	if len(cat.Seasons) == 0 {
+		if cat.SeasonsCount > 12 {
+			cat.SeasonsCount = 12
+		}
+		if cat.EpisodesPerSeason <= 0 {
+			cat.EpisodesPerSeason = 6
+		}
+		if cat.EpisodesPerSeason > 36 {
+			cat.EpisodesPerSeason = 36
+		}
+	}
+
+	if input.SaveToCatalog {
+		existsInCat := false
+		for _, c := range s.state.Workspace.Catalog {
+			if strings.EqualFold(c.Title, cat.Title) || (cat.TmdbID > 0 && c.TmdbID == cat.TmdbID) || (cat.DoubanID != "" && c.DoubanID == cat.DoubanID) {
+				existsInCat = true
+				break
+			}
+		}
+		if !existsInCat {
+			catCopy := cat
+			catCopy.Seasons = nil
+			s.state.Workspace.Catalog = append([]model.CatalogSeriesItem{catCopy}, s.state.Workspace.Catalog...)
+		}
+	}
+
+	seriesID := security.GenerateID("ser")
+	now := time.Now()
+	today := FormatTodayISO(now)
+
+	var seasons []model.Season
+	if len(cat.Seasons) > 0 {
+		seasons = buildSeasonsFromHydrated(seriesID, cat.Seasons, input.MonitorStrategy, today)
+	}
+	if len(seasons) == 0 {
+		seasons = make([]model.Season, 0, cat.SeasonsCount)
+		for sn := 1; sn <= cat.SeasonsCount; sn++ {
+			eps := make([]model.Episode, 0, cat.EpisodesPerSeason)
+			for en := 1; en <= cat.EpisodesPerSeason; en++ {
+				epTitle := fmt.Sprintf("第 %d 集", en)
+				if cat.MediaType == "movie" {
+					epTitle = title + " (正片)"
+				}
+				eps = append(eps, model.Episode{
+					ID:            fmt.Sprintf("ep-%s-s%de%d", seriesID, sn, en),
+					SeasonNumber:  sn,
+					EpisodeNumber: en,
+					Title:         epTitle,
+					AirDate:       today,
+					Monitored:     input.MonitorStrategy != model.MonitorNone,
+					Status:        model.EpisodeMissing,
+				})
+			}
+			seasonTitle := ""
+			if cat.MediaType == "movie" {
+				seasonTitle = "正片"
+			}
+			seasons = append(seasons, model.Season{
+				SeasonNumber: sn,
+				Title:        seasonTitle,
+				Monitored:    input.MonitorStrategy != model.MonitorNone,
+				Episodes:     eps,
+			})
+		}
+	}
+
+	posterKey := cat.PosterKey
+	if posterKey == "" {
+		posterKey = cat.CatalogID
+	}
+
+	created := model.Series{
+		ID:               seriesID,
+		Title:            title,
+		OriginalTitle:    cat.OriginalTitle,
+		Year:             cat.Year,
+		MediaType:        cat.MediaType,
+		Source:           cat.Source,
+		TmdbID:           cat.TmdbID,
+		ImdbID:           cat.ImdbID,
+		DoubanID:         cat.DoubanID,
+		PosterURL:        strings.TrimSpace(cat.PosterURL),
+		BackdropURL:      strings.TrimSpace(cat.BackdropURL),
+		Rating:           cat.Rating,
+		DoubanRating:     cat.DoubanRating,
+		VoteCount:        cat.VoteCount,
+		Cast:             cat.Cast,
+		Directors:        cat.Directors,
+		OriginCountry:    cat.OriginCountry,
+		Network:          cat.Network,
+		Status:           cat.Status,
+		SeriesType:       cat.SeriesType,
+		Monitored:        input.MonitorStrategy != model.MonitorNone,
+		QualityProfileID: input.QualityProfileID,
+		RootFolder:       input.RootFolder,
+		RuntimeMinutes:   cat.RuntimeMinutes,
+		Genres:           cat.Genres,
+		Overview:         cat.Overview,
+		PosterKey:        posterKey,
+		AccentHue:        cat.AccentHue,
+		AddedAt:          today,
+		LastRefreshedAt:  FormatLocalTimestamp(now),
+		Seasons:          seasons,
+	}
+
+	s.state.Workspace.Series = append([]model.Series{created}, s.state.Workspace.Series...)
+	if err := s.persistLocked(); err != nil {
+		return model.Series{}, err
+	}
+	return created, nil
+}
+
+// RunScheduledAIScanIfEnabled is invoked periodically by the background scheduler when AutoScanOnSchedule is enabled.
+func (s *Service) RunScheduledAIScanIfEnabled() {
+	s.mu.RLock()
+	aiCfg := store.NormalizeAIConfig(s.state.Workspace.AI)
+	hasRoots := len(s.state.Workspace.RootFolders) > 0
+	s.mu.RUnlock()
+
+	if !aiCfg.Enabled || !aiCfg.AutoScanOnSchedule || !hasRoots {
+		return
+	}
+	if ai.ValidateConfig(aiCfg, true) != nil {
+		return
+	}
+	_, _ = s.RunScheduledTask("task-ai-scan")
+}

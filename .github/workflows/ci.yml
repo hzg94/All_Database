@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Go Backend (CGO & Pure Go)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install SQLite development headers
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run go vet (CGO)
+        run: go vet ./...
+
+      - name: Run go test (CGO)
+        run: go test -v -race ./...
+
+      - name: Build binary (CGO / SQLite3)
+        run: go build -o bin/jumai ./cmd/jumai
+
+      - name: Verify pure-Go fallback (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./...
+          go build -o bin/jumai-nocgo ./cmd/jumai
+
+  frontend:
+    name: Web Frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck and build
+        run: npm run build

@@ -1,0 +1,584 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --font-sans: "Plus Jakarta Sans", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* ============================================================================
+ * Theme Tokens: Accent Palettes (6 Curated Optical Glass Themes)
+ * ============================================================================ */
+
+:root,
+html[data-accent="sky"] {
+  --accent-50: #f0f9ff;
+  --accent-100: #e0f2fe;
+  --accent-200: #bae6fd;
+  --accent-300: #7dd3fc;
+  --accent-400: #38bdf8;
+  --accent-500: #0ea5e9;
+  --accent-600: #0284c7;
+  --accent-700: #0369a1;
+  --accent-800: #075985;
+  --accent-900: #0c4a6e;
+  --accent-950: #082f49;
+
+  --cta-top: #38bdf8;
+  --cta-mid: #0ea5e9;
+  --cta-bot: #0284c7;
+  --cta-hover-top: #7dd3fc;
+  --cta-hover-mid: #38bdf8;
+  --cta-hover-bot: #0ea5e9;
+
+  --orb-a-color: rgba(125, 211, 252, 0.44);
+  --orb-b-color: rgba(165, 180, 252, 0.34);
+  --orb-c-color: rgba(103, 232, 249, 0.34);
+  --orb-a-dark: rgba(14, 165, 233, 0.20);
+  --orb-b-dark: rgba(99, 102, 241, 0.16);
+  --orb-c-dark: rgba(6, 182, 212, 0.15);
+}
+
+html[data-accent="indigo"] {
+  --accent-50: #eef2ff;
+  --accent-100: #e0e7ff;
+  --accent-200: #c7d2fe;
+  --accent-300: #a5b4fc;
+  --accent-400: #818cf8;
+  --accent-500: #6366f1;
+  --accent-600: #4f46e5;
+  --accent-700: #4338ca;
+  --accent-800: #3730a3;
+  --accent-900: #312e81;
+  --accent-950: #1e1b4b;
+
+  --cta-top: #818cf8;
+  --cta-mid: #6366f1;
+  --cta-bot: #4f46e5;
+  --cta-hover-top: #a5b4fc;
+  --cta-hover-mid: #818cf8;
+  --cta-hover-bot: #6366f1;
+
+  --orb-a-color: rgba(165, 180, 252, 0.44);
+  --orb-b-color: rgba(196, 181, 253, 0.34);
+  --orb-c-color: rgba(125, 211, 252, 0.30);
+  --orb-a-dark: rgba(99, 102, 241, 0.22);
+  --orb-b-dark: rgba(139, 92, 246, 0.16);
+  --orb-c-dark: rgba(56, 189, 248, 0.13);
+}
+
+html[data-accent="violet"] {
+  --accent-50: #f5f3ff;
+  --accent-100: #ede9fe;
+  --accent-200: #ddd6fe;
+  --accent-300: #c4b5fd;
+  --accent-400: #a78bfa;
+  --accent-500: #8b5cf6;
+  --accent-600: #7c3aed;
+  --accent-700: #6d28d9;
+  --accent-800: #5b21b6;
+  --accent-900: #4c1d95;
+  --accent-950: #2e1065;
+
+  --cta-top: #a78bfa;
+  --cta-mid: #8b5cf6;
+  --cta-bot: #7c3aed;
+  --cta-hover-top: #c4b5fd;
+  --cta-hover-mid: #a78bfa;
+  --cta-hover-bot: #8b5cf6;
+
+  --orb-a-color: rgba(196, 181, 253, 0.44);
+  --orb-b-color: rgba(240, 171, 252, 0.32);
+  --orb-c-color: rgba(165, 180, 252, 0.32);
+  --orb-a-dark: rgba(139, 92, 246, 0.22);
+  --orb-b-dark: rgba(217, 70, 239, 0.15);
+  --orb-c-dark: rgba(99, 102, 241, 0.15);
+}
+
+html[data-accent="emerald"] {
+  --accent-50: #ecfdf5;
+  --accent-100: #d1fae5;
+  --accent-200: #a7f3d0;
+  --accent-300: #6ee7b7;
+  --accent-400: #34d399;
+  --accent-500: #10b981;
+  --accent-600: #059669;
+  --accent-700: #047857;
+  --accent-800: #065f46;
+  --accent-900: #064e3b;
+  --accent-950: #022c22;
+
+  --cta-top: #34d399;
+  --cta-mid: #10b981;
+  --cta-bot: #059669;
+  --cta-hover-top: #6ee7b7;
+  --cta-hover-mid: #34d399;
+  --cta-hover-bot: #10b981;
+
+  --orb-a-color: rgba(110, 231, 183, 0.40);
+  --orb-b-color: rgba(94, 234, 212, 0.32);
+  --orb-c-color: rgba(125, 211, 252, 0.28);
+  --orb-a-dark: rgba(16, 185, 129, 0.20);
+  --orb-b-dark: rgba(20, 184, 166, 0.15);
+  --orb-c-dark: rgba(14, 165, 233, 0.13);
+}
+
+html[data-accent="amber"] {
+  --accent-50: #fffbeb;
+  --accent-100: #fef3c7;
+  --accent-200: #fde68a;
+  --accent-300: #fcd34d;
+  --accent-400: #fbbf24;
+  --accent-500: #f59e0b;
+  --accent-600: #d97706;
+  --accent-700: #b45309;
+  --accent-800: #92400e;
+  --accent-900: #78350f;
+  --accent-950: #451a03;
+
+  --cta-top: #f59e0b;
+  --cta-mid: #d97706;
+  --cta-bot: #b45309;
+  --cta-hover-top: #fbbf24;
+  --cta-hover-mid: #f59e0b;
+  --cta-hover-bot: #d97706;
+
+  --orb-a-color: rgba(253, 224, 71, 0.34);
+  --orb-b-color: rgba(253, 186, 116, 0.34);
+  --orb-c-color: rgba(254, 205, 211, 0.28);
+  --orb-a-dark: rgba(245, 158, 11, 0.19);
+  --orb-b-dark: rgba(234, 88, 12, 0.15);
+  --orb-c-dark: rgba(244, 63, 94, 0.12);
+}
+
+html[data-accent="rose"] {
+  --accent-50: #fff1f2;
+  --accent-100: #ffe4e6;
+  --accent-200: #fecdd3;
+  --accent-300: #fda4af;
+  --accent-400: #fb7185;
+  --accent-500: #f43f5e;
+  --accent-600: #e11d48;
+  --accent-700: #be123c;
+  --accent-800: #9f1239;
+  --accent-900: #881337;
+  --accent-950: #4c0519;
+
+  --cta-top: #fb7185;
+  --cta-mid: #f43f5e;
+  --cta-bot: #e11d48;
+  --cta-hover-top: #fda4af;
+  --cta-hover-mid: #fb7185;
+  --cta-hover-bot: #f43f5e;
+
+  --orb-a-color: rgba(253, 164, 175, 0.38);
+  --orb-b-color: rgba(244, 114, 182, 0.28);
+  --orb-c-color: rgba(196, 181, 253, 0.30);
+  --orb-a-dark: rgba(244, 63, 94, 0.20);
+  --orb-b-dark: rgba(236, 72, 153, 0.15);
+  --orb-c-dark: rgba(139, 92, 246, 0.14);
+}
+
+/* Bind primary Tailwind `sky-*` utilities to active Accent Theme */
+:root {
+  --app-bg: #ffffff;
+  --app-fg: #0f172a;
+  --orb-a: var(--orb-a-color);
+  --orb-b: var(--orb-b-color);
+  --orb-c: var(--orb-c-color);
+  --ambient-top-glow: rgba(255, 255, 255, 0.65);
+
+  --color-sky-50: var(--accent-50);
+  --color-sky-100: var(--accent-100);
+  --color-sky-200: var(--accent-200);
+  --color-sky-300: var(--accent-300);
+  --color-sky-400: var(--accent-400);
+  --color-sky-500: var(--accent-500);
+  --color-sky-600: var(--accent-600);
+  --color-sky-700: var(--accent-700);
+  --color-sky-800: var(--accent-800);
+  --color-sky-900: var(--accent-900);
+  --color-sky-950: var(--accent-950);
+}
+
+/* ============================================================================
+ * Night Mode (Dark Liquid Glass) Semantic Scale & Contrast Calibration
+ * ============================================================================ */
+
+html.dark {
+  color-scheme: dark;
+  --app-bg: #070b14;
+  --app-fg: #f1f5f9;
+  --orb-a: var(--orb-a-dark);
+  --orb-b: var(--orb-b-dark);
+  --orb-c: var(--orb-c-dark);
+  --ambient-top-glow: rgba(15, 23, 42, 0.45);
+
+  /* Semantic foreground/divider/tint neutral scale for Dark Liquid Glass
+   * Note: --color-slate-950 and --color-white remain pure dark/white for poster overlays & CTA text */
+  --color-slate-50: #0b1120;
+  --color-slate-100: #111a2e;
+  --color-slate-200: #1e293b;
+  --color-slate-300: #334155;
+  --color-slate-400: #64748b;
+  --color-slate-500: #8696ab;
+  --color-slate-600: #a1b0c4;
+  --color-slate-700: #cbd5e1;
+  --color-slate-800: #e2e8f0;
+  --color-slate-900: #f1f5f9;
+
+  /* Elevate accent foreground shades so `text-sky-600/700/800/900` glow crisply on dark glass */
+  --color-sky-50: color-mix(in oklab, var(--accent-500) 14%, #0b1222);
+  --color-sky-100: color-mix(in oklab, var(--accent-500) 22%, #0b1222);
+  --color-sky-200: color-mix(in oklab, var(--accent-400) 35%, #0f172a);
+  --color-sky-600: var(--accent-400);
+  --color-sky-700: var(--accent-300);
+  --color-sky-800: var(--accent-200);
+  --color-sky-900: var(--accent-100);
+
+  /* Calibrate semantic status text shades on dark surfaces (600 on rose/red kept saturated for CTA fills) */
+  --color-emerald-600: #34d399;
+  --color-emerald-700: #6ee7b7;
+  --color-emerald-900: #d1fae5;
+  --color-amber-600: #fbbf24;
+  --color-amber-700: #fcd34d;
+  --color-amber-800: #fde68a;
+  --color-amber-900: #fef3c7;
+  --color-indigo-600: #818cf8;
+  --color-indigo-700: #a5b4fc;
+  --color-rose-700: #fda4af;
+  --color-rose-800: #fecdd3;
+  --color-rose-900: #ffe4e6;
+  --color-red-700: #fca5a5;
+  --color-red-900: #fee2e2;
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+    background-color: var(--app-bg);
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--app-bg);
+    color: var(--app-fg);
+    transition: background-color 220ms ease, color 220ms ease;
+  }
+}
+
+.app-canvas {
+  background-color: var(--app-bg);
+  color: var(--app-fg);
+}
+
+/* ============================================================================
+ * Ambient Liquid Orbs
+ * ============================================================================ */
+
+@keyframes liquid-drift-a {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(3%, 2%, 0) scale(1.06);
+  }
+}
+
+@keyframes liquid-drift-b {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-3%, -2%, 0) scale(1.05);
+  }
+}
+
+.liquid-orb-a {
+  background-color: var(--orb-a);
+  animation: liquid-drift-a 24s ease-in-out infinite;
+  transition: background-color 360ms ease;
+}
+
+.liquid-orb-b {
+  background-color: var(--orb-b);
+  animation: liquid-drift-b 28s ease-in-out infinite;
+  transition: background-color 360ms ease;
+}
+
+.liquid-orb-c {
+  background-color: var(--orb-c);
+  animation: liquid-drift-a 26s ease-in-out infinite;
+  transition: background-color 360ms ease;
+}
+
+.ambient-top-sheen {
+  background: radial-gradient(ellipse at top, var(--ambient-top-glow), transparent 65%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .liquid-orb-a,
+  .liquid-orb-b,
+  .liquid-orb-c {
+    animation: none;
+  }
+}
+
+/* ============================================================================
+ * Optical Liquid Glass Surfaces — Light Mode
+ * ============================================================================ */
+
+.glass-panel {
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.86) 0%,
+    rgba(255, 255, 255, 0.70) 55%,
+    rgba(248, 251, 255, 0.80) 100%
+  );
+  backdrop-filter: blur(26px) saturate(180%);
+  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1px 0 0 rgba(15, 23, 42, 0.03),
+    0 12px 32px -12px rgba(15, 23, 42, 0.08),
+    0 2px 6px -1px rgba(15, 23, 42, 0.04);
+}
+
+.glass-sidebar {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.84) 0%,
+    rgba(248, 250, 255, 0.76) 100%
+  );
+  backdrop-filter: blur(36px) saturate(180%);
+  -webkit-backdrop-filter: blur(36px) saturate(180%);
+  border-right: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: inset -1px 0 0 0 rgba(255, 255, 255, 0.85);
+}
+
+.glass-topbar {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.88) 0%,
+    rgba(255, 255, 255, 0.74) 100%
+  );
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: inset 0 -1px 0 0 rgba(255, 255, 255, 0.75);
+}
+
+.glass-control {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.84) 0%,
+    rgba(248, 250, 252, 0.72) 100%
+  );
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border: 1px solid rgba(15, 23, 42, 0.10);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.95),
+    0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.glass-active-pill {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.98) 0%,
+    color-mix(in oklab, var(--accent-50) 80%, #ffffff) 100%
+  );
+  border: 1px solid color-mix(in oklab, var(--accent-500) 24%, transparent);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 1),
+    0 3px 10px -2px rgba(15, 23, 42, 0.12);
+}
+
+.glass-nav-active {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--accent-500) 15%, transparent) 0%,
+    color-mix(in oklab, var(--accent-400) 7%, transparent) 100%
+  );
+  border: 1px solid color-mix(in oklab, var(--accent-500) 28%, transparent);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.92),
+    0 6px 18px -8px color-mix(in oklab, var(--accent-500) 30%, transparent);
+}
+
+.glass-modal {
+  background: linear-gradient(
+    160deg,
+    rgba(255, 255, 255, 0.95) 0%,
+    rgba(248, 250, 254, 0.91) 100%
+  );
+  backdrop-filter: blur(40px) saturate(185%);
+  -webkit-backdrop-filter: blur(40px) saturate(185%);
+  border: 1px solid rgba(15, 23, 42, 0.10);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.98),
+    0 24px 64px -16px rgba(15, 23, 42, 0.20);
+}
+
+.glass-popover {
+  background: linear-gradient(
+    160deg,
+    rgba(255, 255, 255, 0.90) 0%,
+    rgba(246, 250, 255, 0.85) 55%,
+    rgba(255, 255, 255, 0.90) 100%
+  );
+  backdrop-filter: blur(36px) saturate(210%);
+  -webkit-backdrop-filter: blur(36px) saturate(210%);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.98),
+    inset 0 -1px 0 0 rgba(15, 23, 42, 0.04),
+    0 0 0 1px rgba(15, 23, 42, 0.08),
+    0 18px 42px -12px rgba(15, 23, 42, 0.18),
+    0 4px 12px -2px color-mix(in oklab, var(--accent-500) 10%, transparent);
+}
+
+.glass-backdrop {
+  background-color: rgba(15, 23, 42, 0.25);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.glass-cta {
+  background: linear-gradient(
+    180deg,
+    var(--cta-top) 0%,
+    var(--cta-mid) 52%,
+    var(--cta-bot) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.45),
+    0 8px 20px -6px color-mix(in oklab, var(--cta-bot) 48%, transparent);
+}
+
+.glass-cta:hover {
+  background: linear-gradient(
+    180deg,
+    var(--cta-hover-top) 0%,
+    var(--cta-hover-mid) 52%,
+    var(--cta-hover-bot) 100%
+  );
+}
+
+/* ============================================================================
+ * Optical Liquid Glass Surfaces — Night Mode (html.dark)
+ * ============================================================================ */
+
+html.dark .glass-panel {
+  background: linear-gradient(
+    155deg,
+    rgba(16, 24, 43, 0.78) 0%,
+    rgba(12, 19, 35, 0.66) 55%,
+    rgba(15, 23, 42, 0.74) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.09),
+    inset 0 -1px 0 0 rgba(0, 0, 0, 0.35),
+    0 14px 36px -12px rgba(0, 0, 0, 0.55),
+    0 2px 8px -1px rgba(0, 0, 0, 0.35);
+}
+
+html.dark .glass-sidebar {
+  background: linear-gradient(
+    180deg,
+    rgba(11, 17, 32, 0.88) 0%,
+    rgba(8, 13, 25, 0.82) 100%
+  );
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset -1px 0 0 0 rgba(255, 255, 255, 0.05);
+}
+
+html.dark .glass-topbar {
+  background: linear-gradient(
+    180deg,
+    rgba(11, 17, 32, 0.86) 0%,
+    rgba(10, 16, 30, 0.74) 100%
+  );
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 -1px 0 0 rgba(255, 255, 255, 0.05);
+}
+
+html.dark .glass-control {
+  background: linear-gradient(
+    180deg,
+    rgba(23, 34, 58, 0.76) 0%,
+    rgba(15, 23, 42, 0.68) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.08),
+    0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+html.dark button.glass-control:hover,
+html.dark a.glass-control:hover {
+  background: linear-gradient(
+    180deg,
+    rgba(32, 46, 76, 0.88) 0%,
+    rgba(22, 33, 56, 0.80) 100%
+  );
+  border-color: rgba(255, 255, 255, 0.17);
+}
+
+html.dark .glass-active-pill {
+  background: linear-gradient(
+    180deg,
+    rgba(32, 47, 78, 0.96) 0%,
+    rgba(22, 34, 58, 0.92) 100%
+  );
+  border: 1px solid color-mix(in oklab, var(--accent-400) 38%, transparent);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.14),
+    0 4px 12px -2px rgba(0, 0, 0, 0.50);
+}
+
+html.dark .glass-nav-active {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--accent-500) 24%, transparent) 0%,
+    color-mix(in oklab, var(--accent-400) 11%, transparent) 100%
+  );
+  border: 1px solid color-mix(in oklab, var(--accent-400) 40%, transparent);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.12),
+    0 8px 22px -8px color-mix(in oklab, var(--accent-500) 36%, transparent);
+}
+
+html.dark .glass-modal {
+  background: linear-gradient(
+    160deg,
+    rgba(15, 23, 42, 0.95) 0%,
+    rgba(10, 15, 29, 0.93) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.11),
+    0 28px 72px -16px rgba(0, 0, 0, 0.75);
+}
+
+html.dark .glass-popover {
+  background: linear-gradient(
+    160deg,
+    rgba(17, 26, 46, 0.96) 0%,
+    rgba(12, 19, 36, 0.94) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.13),
+    0 20px 48px -12px rgba(0, 0, 0, 0.70),
+    0 4px 14px -2px color-mix(in oklab, var(--accent-500) 20%, transparent);
+}
+
+html.dark .glass-backdrop {
+  background-color: rgba(2, 6, 23, 0.65);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}

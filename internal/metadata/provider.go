@@ -1,0 +1,426 @@
+package metadata
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"regexp"
+	"strings"
+	"sync"
+
+	"jumai/internal/model"
+)
+
+var (
+	imdbIDPattern       = regexp.MustCompile(`(?i)^tt\d{6,10}$`)
+	titleNormalizeRegex = regexp.MustCompile(`[\s·:：\-—_!！?？,，.。'’"“”()（）\[\]【】]+`)
+)
+
+type SearchResponse struct {
+	Items          []model.CatalogSeriesItem `json:"items"`
+	Source         string                    `json:"source"`
+	TmdbConfigured bool                      `json:"tmdbConfigured"`
+	DoubanEnabled  bool                      `json:"doubanEnabled"`
+	Warnings       []string                  `json:"warnings,omitempty"`
+}
+
+func normalizeMatchTitle(s string) string {
+	clean := strings.ToLower(strings.TrimSpace(s))
+	// Strip season suffix like "第1季" / "第一季" / "season 1" for cross-source matching
+	clean = doubanSeasonNameRegex.ReplaceAllString(clean, "")
+	return titleNormalizeRegex.ReplaceAllString(clean, "")
+}
+
+func titlesMatch(a, b model.CatalogSeriesItem) bool {
+	if a.ImdbID != "" && b.ImdbID != "" && strings.EqualFold(a.ImdbID, b.ImdbID) {
+		return true
+	}
+	if a.MediaType != "" && b.MediaType != "" && a.MediaType != b.MediaType {
+		return false
+	}
+	if a.Year > 0 && b.Year > 0 && int(math.Abs(float64(a.Year-b.Year))) > 1 {
+		return false
+	}
+	keysA := []string{normalizeMatchTitle(a.Title), normalizeMatchTitle(a.OriginalTitle)}
+	keysB := []string{normalizeMatchTitle(b.Title), normalizeMatchTitle(b.OriginalTitle)}
+	for _, ka := range keysA {
+		if ka == "" {
+			continue
+		}
+		for _, kb := range keysB {
+			if kb != "" && ka == kb {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// MergeMetadataItems fuses a TMDB item and a Douban item into a single enriched hybrid item.
+func MergeMetadataItems(tmdbItem, doubanItem model.CatalogSeriesItem, preferSource model.MetadataSource) model.CatalogSeriesItem {
+	base := tmdbItem
+	if base.Title == "" {
+		base = doubanItem
+	}
+
+	base.Source = model.MetadataSourceHybrid
+	base.TmdbID = maxInt(tmdbItem.TmdbID, doubanItem.TmdbID)
+	if doubanItem.DoubanID != "" {
+		base.DoubanID = doubanItem.DoubanID
+	}
+	if base.ImdbID == "" && doubanItem.ImdbID != "" {
+		base.ImdbID = doubanItem.ImdbID
+	}
+	if doubanItem.DoubanRating > 0 {
+		base.DoubanRating = doubanItem.DoubanRating
+	}
+	if tmdbItem.Rating > 0 {
+		base.Rating = tmdbItem.Rating
+	} else if doubanItem.DoubanRating > 0 {
+		base.Rating = doubanItem.DoubanRating
+	}
+
+	// Prefer Chinese localized title & overview when available
+	if (!containsCJK(base.Title) || preferSource == model.MetadataSourceDouban) && containsCJK(doubanItem.Title) {
+		base.Title = doubanItem.Title
+	}
+	if (base.OriginalTitle == "" || base.OriginalTitle == base.Title) && doubanItem.OriginalTitle != "" && doubanItem.OriginalTitle != doubanItem.Title {
+		base.OriginalTitle = doubanItem.OriginalTitle
+	}
+
+	doubanHasRichOverview := doubanItem.Overview != "" && !strings.HasPrefix(doubanItem.Overview, "豆瓣词条 #")
+	tmdbHasRichOverview := tmdbItem.Overview != "" && !strings.HasPrefix(tmdbItem.Overview, "来自 TMDB")
+	if (!tmdbHasRichOverview || !containsCJK(tmdbItem.Overview) || preferSource == model.MetadataSourceDouban) && doubanHasRichOverview {
+		base.Overview = doubanItem.Overview
+	}
+
+	if base.PosterURL == "" && doubanItem.PosterURL != "" {
+		base.PosterURL = doubanItem.PosterURL
+	} else if preferSource == model.MetadataSourceDouban && doubanItem.PosterURL != "" {
+		base.PosterURL = doubanItem.PosterURL
+	}
+	if base.BackdropURL == "" && doubanItem.BackdropURL != "" {
+		base.BackdropURL = doubanItem.BackdropURL
+	}
+
+	if len(base.Cast) == 0 && len(doubanItem.Cast) > 0 {
+		base.Cast = doubanItem.Cast
+	} else if preferSource == model.MetadataSourceDouban && len(doubanItem.Cast) > 0 {
+		base.Cast = doubanItem.Cast
+	}
+	if len(base.Directors) == 0 && len(doubanItem.Directors) > 0 {
+		base.Directors = doubanItem.Directors
+	}
+	if len(tmdbItem.Seasons) > 0 {
+		base.Seasons = tmdbItem.Seasons
+		base.SeasonsCount = len(tmdbItem.Seasons)
+	}
+	base.CatalogID = fmt.Sprintf("hybrid-tmdb%d-db%s", base.TmdbID, base.DoubanID)
+	return base
+}
+
+func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query string, source string, mediaType string) (SearchResponse, error) {
+	q := strings.TrimSpace(query)
+	tmdbReady := cfg.TmdbEnabled && strings.TrimSpace(cfg.TmdbAPIKey) != ""
+	doubanReady := cfg.DoubanEnabled
+
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" || src == "all" {
+		src = string(cfg.PreferSource)
+		if src == "" {
+			src = string(model.MetadataSourceHybrid)
+		}
+	}
+
+	resp := SearchResponse{
+		Items:          []model.CatalogSeriesItem{},
+		Source:         src,
+		TmdbConfigured: tmdbReady,
+		DoubanEnabled:  doubanReady,
+	}
+	if q == "" {
+		return resp, nil
+	}
+
+	// 1. Direct ID / URL shortcuts (douban:12345, tmdb:94997, tt1234567, Douban/TMDB URLs)
+	if dbID, ok := parseDoubanShortcut(q); ok && doubanReady {
+		item, err := p.GetDoubanDetail(ctx, cfg, dbID)
+		if err != nil {
+			return resp, err
+		}
+		hydrated, _ := p.HydrateDetail(ctx, cfg, item)
+		resp.Items = []model.CatalogSeriesItem{hydrated}
+		return resp, nil
+	}
+
+	if mt, tmdbID, ok := parseTMDBShortcut(q); ok {
+		if !tmdbReady {
+			return resp, ErrAPIKeyMissing
+		}
+		item, err := p.GetTMDBDetail(ctx, cfg, mt, tmdbID)
+		if err != nil {
+			return resp, err
+		}
+		hydrated, _ := p.HydrateDetail(ctx, cfg, item)
+		resp.Items = []model.CatalogSeriesItem{hydrated}
+		return resp, nil
+	}
+
+	if imdbIDPattern.MatchString(q) && tmdbReady {
+		if item, err := p.FindTMDBByIMDb(ctx, cfg, q); err == nil {
+			hydrated, _ := p.HydrateDetail(ctx, cfg, item)
+			resp.Items = []model.CatalogSeriesItem{hydrated}
+			return resp, nil
+		}
+	}
+
+	// 2. Single-source or Hybrid concurrent search
+	runTMDB := (src == "tmdb" || src == "hybrid") && tmdbReady
+	runDouban := (src == "douban" || src == "hybrid") && doubanReady
+
+	if src == "tmdb" && !tmdbReady {
+		resp.Warnings = append(resp.Warnings, "尚未配置 TMDB API Key，请在「系统设置 → 影视元数据」中填入密钥，或切换至豆瓣源。")
+		return resp, nil
+	}
+	if src == "douban" && !doubanReady {
+		resp.Warnings = append(resp.Warnings, "豆瓣数据源当前已停用，请在「系统设置 → 影视元数据」中开启。")
+		return resp, nil
+	}
+
+	var (
+		tmdbItems   []model.CatalogSeriesItem
+		doubanItems []model.CatalogSeriesItem
+		tmdbErr     error
+		doubanErr   error
+		wg          sync.WaitGroup
+	)
+
+	if runTMDB {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tmdbItems, tmdbErr = p.SearchTMDB(ctx, cfg, q, mediaType)
+		}()
+	}
+	if runDouban {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			doubanItems, doubanErr = p.SearchDouban(ctx, cfg, q, mediaType)
+		}()
+	}
+	wg.Wait()
+
+	if tmdbErr != nil {
+		resp.Warnings = append(resp.Warnings, "TMDB 检索异常: "+tmdbErr.Error())
+	}
+	if doubanErr != nil {
+		resp.Warnings = append(resp.Warnings, "豆瓣检索异常: "+doubanErr.Error())
+	}
+
+	if src == "tmdb" {
+		resp.Items = tmdbItems
+		return resp, nil
+	}
+	if src == "douban" || !runTMDB {
+		if src == "hybrid" && !tmdbReady && cfg.TmdbEnabled {
+			resp.Warnings = append(resp.Warnings, "当前使用豆瓣免密钥直连检索；配置 TMDB API Key 后可解锁双源融合与精确分集标题。")
+		}
+		resp.Items = doubanItems
+		return resp, nil
+	}
+
+	// Hybrid merge: cross-match TMDB and Douban items
+	usedDouban := make([]bool, len(doubanItems))
+	merged := make([]model.CatalogSeriesItem, 0, len(tmdbItems)+len(doubanItems))
+
+	for _, tItem := range tmdbItems {
+		matchedIdx := -1
+		for j, dItem := range doubanItems {
+			if !usedDouban[j] && titlesMatch(tItem, dItem) {
+				matchedIdx = j
+				break
+			}
+		}
+		if matchedIdx >= 0 {
+			usedDouban[matchedIdx] = true
+			merged = append(merged, MergeMetadataItems(tItem, doubanItems[matchedIdx], cfg.PreferSource))
+		} else {
+			merged = append(merged, tItem)
+		}
+	}
+
+	for j, dItem := range doubanItems {
+		if !usedDouban[j] {
+			merged = append(merged, dItem)
+		}
+	}
+
+	if len(merged) > 24 {
+		merged = merged[:24]
+	}
+	resp.Items = merged
+	return resp, nil
+}
+
+func (p *Provider) Trending(ctx context.Context, cfg model.MetadataConfig, source string, mediaType string, tag string) (SearchResponse, error) {
+	tmdbReady := cfg.TmdbEnabled && strings.TrimSpace(cfg.TmdbAPIKey) != ""
+	doubanReady := cfg.DoubanEnabled
+
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" || src == "hybrid" {
+		if src == "" && tmdbReady && cfg.PreferSource == model.MetadataSourceTMDB {
+			src = "tmdb"
+		} else if doubanReady {
+			src = "douban"
+		} else if tmdbReady {
+			src = "tmdb"
+		}
+	}
+
+	resp := SearchResponse{
+		Items:          []model.CatalogSeriesItem{},
+		Source:         src,
+		TmdbConfigured: tmdbReady,
+		DoubanEnabled:  doubanReady,
+	}
+
+	if src == "tmdb" {
+		if !tmdbReady {
+			resp.Warnings = append(resp.Warnings, "配置 TMDB API Key 后即可查看 TMDB 全球趋势榜单。")
+			return resp, nil
+		}
+		items, err := p.TrendingTMDB(ctx, cfg, mediaType)
+		if err != nil {
+			resp.Warnings = append(resp.Warnings, err.Error())
+			return resp, nil
+		}
+		resp.Items = items
+		return resp, nil
+	}
+
+	if !doubanReady {
+		return resp, nil
+	}
+	items, err := p.TrendingDouban(ctx, cfg, mediaType, tag)
+	if err != nil {
+		resp.Warnings = append(resp.Warnings, err.Error())
+		return resp, nil
+	}
+	resp.Items = items
+	return resp, nil
+}
+
+// HydrateDetail enriches a candidate item with full TMDB seasons/episodes and Douban Chinese metadata/rating.
+func (p *Provider) HydrateDetail(ctx context.Context, cfg model.MetadataConfig, seed model.CatalogSeriesItem) (model.CatalogSeriesItem, error) {
+	tmdbReady := cfg.TmdbEnabled && strings.TrimSpace(cfg.TmdbAPIKey) != ""
+	doubanReady := cfg.DoubanEnabled
+
+	var (
+		doubanDetail model.CatalogSeriesItem
+		hasDouban    bool
+		tmdbDetail   model.CatalogSeriesItem
+		hasTMDB      bool
+	)
+
+	// Step 1: Hydrate Douban detail if DoubanID is present
+	if seed.DoubanID != "" && doubanReady {
+		if d, err := p.GetDoubanDetail(ctx, cfg, seed.DoubanID); err == nil && d.Title != "" {
+			doubanDetail = d
+			hasDouban = true
+			if seed.ImdbID == "" && d.ImdbID != "" {
+				seed.ImdbID = d.ImdbID
+			}
+			if seed.MediaType == "" {
+				seed.MediaType = d.MediaType
+			}
+		} else {
+			doubanDetail = seed
+			hasDouban = true
+		}
+	}
+
+	// Step 2: Resolve TmdbID if missing and TMDB is configured
+	targetTmdbID := seed.TmdbID
+	targetMediaType := seed.MediaType
+	if targetTmdbID == 0 && tmdbReady {
+		if seed.ImdbID != "" {
+			if found, err := p.FindTMDBByIMDb(ctx, cfg, seed.ImdbID); err == nil && found.TmdbID > 0 {
+				targetTmdbID = found.TmdbID
+				if found.MediaType != "" {
+					targetMediaType = found.MediaType
+				}
+			}
+		}
+		if targetTmdbID == 0 {
+			lookupTitle := seed.Title
+			if hasDouban && doubanDetail.Title != "" {
+				lookupTitle = doubanDetail.Title
+			}
+			if results, err := p.SearchTMDB(ctx, cfg, lookupTitle, targetMediaType); err == nil {
+				cmpBase := seed
+				if hasDouban {
+					cmpBase = doubanDetail
+				}
+				for _, cand := range results {
+					if titlesMatch(cmpBase, cand) {
+						targetTmdbID = cand.TmdbID
+						targetMediaType = cand.MediaType
+						break
+					}
+				}
+				if targetTmdbID == 0 && len(results) > 0 && cmpBase.OriginalTitle != "" && cmpBase.OriginalTitle != lookupTitle {
+					if resultsOrig, err2 := p.SearchTMDB(ctx, cfg, cmpBase.OriginalTitle, targetMediaType); err2 == nil {
+						for _, cand := range resultsOrig {
+							if titlesMatch(cmpBase, cand) {
+								targetTmdbID = cand.TmdbID
+								targetMediaType = cand.MediaType
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Step 3: Fetch full TMDB detail (including seasons & real episode titles/airDates)
+	if targetTmdbID > 0 && tmdbReady {
+		if t, err := p.GetTMDBDetail(ctx, cfg, targetMediaType, targetTmdbID); err == nil && t.Title != "" {
+			tmdbDetail = t
+			hasTMDB = true
+		}
+	}
+
+	// Step 4: If started from TMDB without DoubanID, cross-match Douban for Chinese rating & overview
+	if hasTMDB && !hasDouban && doubanReady {
+		q := tmdbDetail.Title
+		if q == "" {
+			q = tmdbDetail.OriginalTitle
+		}
+		if dList, err := p.SearchDouban(ctx, cfg, q, tmdbDetail.MediaType); err == nil {
+			for _, cand := range dList {
+				if titlesMatch(tmdbDetail, cand) {
+					if fullD, err2 := p.GetDoubanDetail(ctx, cfg, cand.DoubanID); err2 == nil && fullD.Title != "" {
+						doubanDetail = fullD
+					} else {
+						doubanDetail = cand
+					}
+					hasDouban = true
+					break
+				}
+			}
+		}
+	}
+
+	switch {
+	case hasTMDB && hasDouban:
+		return MergeMetadataItems(tmdbDetail, doubanDetail, cfg.PreferSource), nil
+	case hasTMDB:
+		return tmdbDetail, nil
+	case hasDouban:
+		return doubanDetail, nil
+	default:
+		return seed, nil
+	}
+}
