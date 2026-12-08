@@ -1,14 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Bookmark,
   BookmarkCheck,
   CheckSquare,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  Film,
   FolderSearch,
   FolderSync,
   Frame,
@@ -17,11 +12,9 @@ import {
   List,
   Plus,
   Search,
-  Sparkles,
   Square,
   Star,
   Trash2,
-  Tv,
 } from 'lucide-react';
 import type {
   QualityProfile,
@@ -29,7 +22,6 @@ import type {
   Series,
   SeriesFilterOptions,
 } from '@/types';
-import { resolveMediaImageUrl } from '@/api/client';
 import { computeSeriesStats, filterAndSortSeries } from '@/lib/helpers';
 import { useSlidingIndicator } from '@/hooks/useSlidingIndicator';
 import { BUILTIN_POSTERS, SeriesPoster } from './SeriesPoster';
@@ -65,7 +57,6 @@ const POSTER_SIZES: readonly PosterSize[] = ['large', 'medium', 'compact'];
 
 const STORAGE_VIEW_KEY = 'jumai-library-view';
 const STORAGE_SIZE_KEY = 'jumai-library-poster-size';
-const STORAGE_SPOTLIGHT_KEY = 'jumai-library-spotlight';
 
 const STATUS_TABS: Array<{
   id: SeriesFilterOptions['statusFilter'];
@@ -94,10 +85,6 @@ const GENERIC_NETWORKS = new Set([
   '',
 ]);
 
-const BUILTIN_POSTER_URL_MAP: Record<string, string> = Object.fromEntries(
-  BUILTIN_POSTERS.map((p) => [p.key, p.url])
-);
-
 function readStoredChoice<T extends string>(
   key: string,
   allowed: readonly T[],
@@ -106,17 +93,6 @@ function readStoredChoice<T extends string>(
   try {
     const raw = window.localStorage.getItem(key) as T | null;
     if (raw && allowed.includes(raw)) return raw;
-  } catch {
-    // ignore storage errors
-  }
-  return fallback;
-}
-
-function readStoredBool(key: string, fallback: boolean): boolean {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (raw === 'true') return true;
-    if (raw === 'false') return false;
   } catch {
     // ignore storage errors
   }
@@ -135,13 +111,6 @@ function getShortMediaTypeLabel(item: Series): string {
   if (item.mediaType === 'movie') return '电影';
   if (item.seriesType === 'anime') return '动漫';
   if (item.seriesType === 'daily') return '日播';
-  return '剧集';
-}
-
-function getFullMediaTypeLabel(item: Series): string {
-  if (item.mediaType === 'movie') return '院线电影';
-  if (item.seriesType === 'anime') return '动漫番剧';
-  if (item.seriesType === 'daily') return '日播节目';
   return '剧集';
 }
 
@@ -243,300 +212,6 @@ function computePosterVisualState(item: Series) {
     displayRating,
     isDoubanScore,
   };
-}
-
-interface SpotlightBannerProps {
-  items: Series[];
-  index: number;
-  onChangeIndex: (next: number) => void;
-  onCollapse: () => void;
-  enableImageProxy: boolean;
-  canEdit: boolean;
-  totalMonitored: number;
-  totalCount: number;
-  totalDownloadedEps: number;
-  totalMissingEps: number;
-  totalStorageGB: number;
-  onSelectSeries: (id: string) => void;
-  onTriggerMissingSearch: (id: string) => void;
-  onOpenPosterPicker?: (series: Series) => void;
-}
-
-function SpotlightBanner({
-  items,
-  index,
-  onChangeIndex,
-  onCollapse,
-  enableImageProxy,
-  canEdit,
-  totalMonitored,
-  totalCount,
-  totalDownloadedEps,
-  totalMissingEps,
-  totalStorageGB,
-  onSelectSeries,
-  onTriggerMissingSearch,
-  onOpenPosterPicker,
-}: SpotlightBannerProps) {
-  const safeIdx = items.length > 0 ? index % items.length : 0;
-  const spotlight = items[safeIdx];
-  const [backdropFailed, setBackdropFailed] = useState(false);
-  const [posterBgFailed, setPosterBgFailed] = useState(false);
-
-  const backdropSrc = spotlight
-    ? resolveMediaImageUrl(spotlight.backdropUrl, enableImageProxy)
-    : undefined;
-  const posterBgSrc = spotlight
-    ? resolveMediaImageUrl(spotlight.posterUrl, enableImageProxy) ||
-      (spotlight.posterKey !== 'typography'
-        ? BUILTIN_POSTER_URL_MAP[spotlight.posterKey]
-        : undefined)
-    : undefined;
-
-  useEffect(() => {
-    setBackdropFailed(false);
-    setPosterBgFailed(false);
-  }, [spotlight?.id, backdropSrc, posterBgSrc]);
-
-  if (!spotlight) return null;
-
-  const stats = computeSeriesStats(spotlight);
-  const displayRating = spotlight.doubanRating || spotlight.rating || 0;
-  const ratingSource = spotlight.doubanRating ? '豆瓣' : 'TMDB';
-  const hasRealBackdrop = Boolean(backdropSrc && !backdropFailed);
-  const ambientSrc = hasRealBackdrop
-    ? backdropSrc
-    : !posterBgFailed
-      ? posterBgSrc
-      : undefined;
-
-  return (
-    <section
-      aria-label="影库焦点推荐与统计概览"
-      className="relative overflow-hidden rounded-2xl sm:rounded-3xl border border-slate-900/12 dark:border-white/12 bg-[#0b1120] shadow-[0_22px_52px_-20px_rgba(15,23,42,0.48)]"
-    >
-      {/* Cinema Backdrop Layer */}
-      <AnimatePresence mode="wait">
-        <motion.div
-          key={spotlight.id}
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.45, ease: 'easeOut' }}
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 overflow-hidden"
-        >
-          {ambientSrc && (
-            <img
-              src={ambientSrc}
-              alt=""
-              referrerPolicy="no-referrer"
-              onError={() => {
-                if (hasRealBackdrop) {
-                  setBackdropFailed(true);
-                } else {
-                  setPosterBgFailed(true);
-                }
-              }}
-              className={
-                hasRealBackdrop
-                  ? 'h-full w-full object-cover object-center opacity-70 scale-[1.02]'
-                  : 'h-full w-full object-cover object-center opacity-50 blur-2xl scale-125'
-              }
-            />
-          )}
-          <div
-            className="absolute inset-0"
-            style={{
-              backgroundImage: `radial-gradient(circle at 82% 20%, ${spotlight.accentHue || '#0EA5E9'}40 0%, transparent 58%)`,
-            }}
-          />
-          <div className="absolute inset-0 bg-gradient-to-r from-slate-950/95 via-slate-950/78 to-slate-950/40" />
-          <div className="absolute inset-0 bg-gradient-to-t from-slate-950/92 via-slate-950/20 to-slate-950/45" />
-        </motion.div>
-      </AnimatePresence>
-
-      {/* Foreground Content */}
-      <div className="relative z-10 flex flex-col lg:flex-row lg:items-end justify-between gap-5 p-4 sm:p-6">
-        <div className="flex items-start sm:items-end gap-4 sm:gap-5 min-w-0 flex-1">
-          <button
-            type="button"
-            onClick={() => onSelectSeries(spotlight.id)}
-            aria-label={`打开焦点影视 ${spotlight.title}`}
-            className="group relative w-20 sm:w-24 md:w-28 aspect-[2/3] shrink-0 overflow-hidden rounded-xl shadow-[0_16px_34px_-10px_rgba(0,0,0,0.8)] ring-1 ring-white/25 transition-transform duration-300 hover:scale-[1.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-          >
-            <SeriesPoster
-              posterKey={spotlight.posterKey}
-              posterUrl={spotlight.posterUrl}
-              enableImageProxy={enableImageProxy}
-              title={spotlight.title}
-              originalTitle={spotlight.originalTitle}
-              year={spotlight.year}
-              network={spotlight.network}
-              mediaType={spotlight.mediaType}
-              accentHue={spotlight.accentHue}
-              priority
-              className="h-full w-full"
-            />
-          </button>
-
-          <div className="min-w-0 flex-1 space-y-2">
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="inline-flex items-center gap-1 rounded-full border border-white/20 bg-white/12 px-2.5 py-0.5 font-medium text-white backdrop-blur-md">
-                <Sparkles className="h-3 w-3 text-sky-300" />
-                焦点影墙
-              </span>
-              <span className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-slate-950/50 px-2 py-0.5 text-white/85 backdrop-blur-md">
-                {spotlight.mediaType === 'movie' ? (
-                  <Film className="h-3 w-3 text-white/70" />
-                ) : (
-                  <Tv className="h-3 w-3 text-white/70" />
-                )}
-                {getFullMediaTypeLabel(spotlight)}
-              </span>
-              {displayRating > 0 && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-slate-950/55 px-2 py-0.5 font-mono font-semibold text-amber-300 backdrop-blur-md">
-                  <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
-                  {ratingSource} {displayRating.toFixed(1)}
-                </span>
-              )}
-              <span className="text-white/65 font-mono tabular-nums pl-0.5">
-                {spotlight.year}
-              </span>
-              {spotlight.genres.length > 0 && (
-                <span className="hidden sm:inline text-white/60 truncate">
-                  · {spotlight.genres.slice(0, 3).join(' / ')}
-                </span>
-              )}
-            </div>
-
-            <div>
-              <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-white truncate">
-                {spotlight.title}
-              </h2>
-              {spotlight.originalTitle &&
-                spotlight.originalTitle !== spotlight.title && (
-                  <p className="text-xs text-white/60 truncate">
-                    {spotlight.originalTitle}
-                  </p>
-                )}
-            </div>
-
-            {spotlight.overview && (
-              <p className="hidden sm:line-clamp-2 max-w-2xl text-xs sm:text-[13px] leading-relaxed text-white/75">
-                {spotlight.overview}
-              </p>
-            )}
-
-            <div className="flex flex-wrap items-center gap-2 pt-0.5">
-              <button
-                type="button"
-                onClick={() => onSelectSeries(spotlight.id)}
-                className="glass-cta inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold text-white transition-all"
-              >
-                进入详情
-                <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-
-              {canEdit &&
-                spotlight.monitored &&
-                stats.missingEpisodes > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => onTriggerMissingSearch(spotlight.id)}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/12 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur-md hover:bg-white/20 transition-colors"
-                  >
-                    <Search className="h-3.5 w-3.5 text-amber-300" />
-                    补全缺失 ({stats.missingEpisodes})
-                  </button>
-                )}
-
-              {canEdit && onOpenPosterPicker && (
-                <button
-                  type="button"
-                  onClick={() => onOpenPosterPicker(spotlight)}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-slate-950/45 px-3 py-1.5 text-xs font-medium text-white/85 backdrop-blur-md hover:bg-white/15 hover:text-white transition-colors"
-                >
-                  <ImagePlus className="h-3.5 w-3.5" />
-                  换海报
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Right HUD Stats & Controls */}
-        <div className="flex flex-row lg:flex-col items-center lg:items-end justify-between gap-3 shrink-0 lg:self-stretch">
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className="rounded-full border border-white/12 bg-slate-950/55 px-2.5 py-1 font-mono tabular-nums text-white/85 backdrop-blur-md">
-              监控 {totalMonitored}/{totalCount}
-            </span>
-            <span className="rounded-full border border-white/12 bg-slate-950/55 px-2.5 py-1 font-mono tabular-nums text-emerald-300 backdrop-blur-md">
-              已入库 {totalDownloadedEps}
-            </span>
-            {totalMissingEps > 0 && (
-              <span className="rounded-full border border-amber-400/25 bg-slate-950/55 px-2.5 py-1 font-mono tabular-nums text-amber-300 backdrop-blur-md">
-                待补全 {totalMissingEps}
-              </span>
-            )}
-            <span className="hidden sm:inline-flex rounded-full border border-white/12 bg-slate-950/55 px-2.5 py-1 font-mono tabular-nums text-white/75 backdrop-blur-md">
-              {totalStorageGB.toFixed(1)} GB
-            </span>
-            <button
-              type="button"
-              onClick={onCollapse}
-              title="收起焦点横幅"
-              aria-label="收起焦点横幅"
-              className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-slate-950/55 px-2.5 py-1 text-white/70 hover:text-white hover:bg-white/15 backdrop-blur-md transition-colors"
-            >
-              <ChevronUp className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">收起</span>
-            </button>
-          </div>
-
-          {items.length > 1 && (
-            <div className="flex items-center gap-2">
-              <div className="flex items-center gap-1">
-                {items.map((it, i) => (
-                  <button
-                    key={it.id}
-                    type="button"
-                    aria-label={`切换焦点至 ${it.title}`}
-                    onClick={() => onChangeIndex(i)}
-                    className={`h-1.5 rounded-full transition-all ${
-                      i === safeIdx
-                        ? 'w-5 bg-white'
-                        : 'w-1.5 bg-white/35 hover:bg-white/60'
-                    }`}
-                  />
-                ))}
-              </div>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  aria-label="上一部焦点影视"
-                  onClick={() =>
-                    onChangeIndex((safeIdx - 1 + items.length) % items.length)
-                  }
-                  className="flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-slate-950/55 text-white/80 hover:bg-white/15 hover:text-white backdrop-blur-md transition-colors"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="下一部焦点影视"
-                  onClick={() => onChangeIndex((safeIdx + 1) % items.length)}
-                  className="flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-slate-950/55 text-white/80 hover:bg-white/15 hover:text-white backdrop-blur-md transition-colors"
-                >
-                  <ChevronRight className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-    </section>
-  );
 }
 
 interface PosterWallTileProps {
@@ -838,12 +513,6 @@ export function SeriesLibraryView({
       ? readStoredChoice(STORAGE_SIZE_KEY, POSTER_SIZES, 'medium')
       : 'medium'
   );
-  const [showSpotlight, setShowSpotlight] = useState<boolean>(() =>
-    typeof window !== 'undefined'
-      ? readStoredBool(STORAGE_SPOTLIGHT_KEY, true)
-      : true
-  );
-  const [spotlightIndex, setSpotlightIndex] = useState(0);
 
   // Mass Editor State
   const [massMode, setMassMode] = useState(false);
@@ -876,11 +545,6 @@ export function SeriesLibraryView({
   const handlePosterSizeChange = (next: PosterSize) => {
     setPosterSize(next);
     writeStoredValue(STORAGE_SIZE_KEY, next);
-  };
-
-  const handleToggleSpotlight = (next: boolean) => {
-    setShowSpotlight(next);
-    writeStoredValue(STORAGE_SPOTLIGHT_KEY, String(next));
   };
 
   const profileMap = useMemo(
@@ -916,20 +580,6 @@ export function SeriesLibraryView({
       .map(([name]) => name);
 
     return { tvCount, movieCount, animeCount, topGenres };
-  }, [series]);
-
-  const spotlightItems = useMemo(() => {
-    return [...series]
-      .sort((a, b) => {
-        const aBack = a.backdropUrl ? 1 : 0;
-        const bBack = b.backdropUrl ? 1 : 0;
-        if (bBack !== aBack) return bBack - aBack;
-        const aRating = a.doubanRating || a.rating || 0;
-        const bRating = b.doubanRating || b.rating || 0;
-        if (bRating !== aRating) return bRating - aRating;
-        return b.addedAt.localeCompare(a.addedAt);
-      })
-      .slice(0, 6);
   }, [series]);
 
   const filteredSeries = useMemo(
@@ -972,70 +622,48 @@ export function SeriesLibraryView({
 
   return (
     <div className="space-y-5">
-      {/* Cinema Spotlight Banner or Collapsed Slim Stats Bar */}
-      {series.length > 0 &&
-        (showSpotlight ? (
-          <SpotlightBanner
-            items={spotlightItems}
-            index={spotlightIndex}
-            onChangeIndex={setSpotlightIndex}
-            onCollapse={() => handleToggleSpotlight(false)}
-            enableImageProxy={enableImageProxy}
-            canEdit={canEdit}
-            totalMonitored={totalMonitored}
-            totalCount={series.length}
-            totalDownloadedEps={totalDownloadedEps}
-            totalMissingEps={totalMissingEps}
-            totalStorageGB={totalStorageGB}
-            onSelectSeries={onSelectSeries}
-            onTriggerMissingSearch={onTriggerMissingSearch}
-            onOpenPosterPicker={onOpenPosterPicker}
-          />
-        ) : (
-          <section
-            aria-label="媒体库概览统计"
-            className="glass-panel flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-2.5 text-xs"
-          >
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-              <span className="text-slate-600">
-                监控影视{' '}
-                <strong className="font-mono tabular-nums text-slate-900">
-                  {totalMonitored}/{series.length}
-                </strong>
-              </span>
-              <span className="text-slate-600">
-                已入库{' '}
-                <strong className="font-mono tabular-nums text-emerald-600">
-                  {totalDownloadedEps}
-                </strong>{' '}
-                集
-              </span>
-              <span className="text-slate-600">
-                待补全{' '}
-                <strong className="font-mono tabular-nums text-amber-600">
-                  {totalMissingEps}
-                </strong>{' '}
-                集
-              </span>
-              <span className="text-slate-600">
-                媒体空间{' '}
-                <strong className="font-mono tabular-nums text-slate-900">
-                  {totalStorageGB.toFixed(1)} GB
-                </strong>
-              </span>
-            </div>
+      {/* Slim Library Stats Bar */}
+      {series.length > 0 && (
+        <section
+          aria-label="媒体库概览统计"
+          className="glass-panel flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+            <span className="text-slate-600">
+              监控影视{' '}
+              <strong className="font-mono tabular-nums text-slate-900">
+                {totalMonitored}/{series.length}
+              </strong>
+            </span>
+            <span className="text-slate-600">
+              已入库{' '}
+              <strong className="font-mono tabular-nums text-emerald-600">
+                {totalDownloadedEps}
+              </strong>{' '}
+              集
+            </span>
+            <span className="text-slate-600">
+              待补全{' '}
+              <strong className="font-mono tabular-nums text-amber-600">
+                {totalMissingEps}
+              </strong>{' '}
+              集
+            </span>
+            <span className="text-slate-600">
+              媒体空间{' '}
+              <strong className="font-mono tabular-nums text-slate-900">
+                {totalStorageGB.toFixed(1)} GB
+              </strong>
+            </span>
+          </div>
 
-            <button
-              type="button"
-              onClick={() => handleToggleSpotlight(true)}
-              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-500/10 transition-colors"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              展开焦点横幅
-              <ChevronDown className="h-3.5 w-3.5" />
-            </button>
-          </section>
-        ))}
+          <span className="font-mono tabular-nums text-slate-500">
+            {filteredSeries.length === series.length
+              ? `共 ${series.length} 部影视`
+              : `已筛选 ${filteredSeries.length} / ${series.length} 部`}
+          </span>
+        </section>
+      )}
 
       {/* Poster Wall Filter & Control Toolbar */}
       <div className="space-y-3">
