@@ -30,6 +30,7 @@ services:
       JUMAI_AI_BASE_URL: ${JUMAI_AI_BASE_URL:-}
       JUMAI_AI_MODEL: ${JUMAI_AI_MODEL:-}
       JUMAI_AI_PROXY: ${JUMAI_AI_PROXY:-}
+      JUMAI_INDEXER_PROXY: ${JUMAI_INDEXER_PROXY:-}
     volumes:
       # SQLite 数据库与上传/缓存海报持久化目录（建议放在本地 SSD，避免放在 NFS/SMB 上）
       - ${JUMAI_DATA_PATH:-./data}:/app/data

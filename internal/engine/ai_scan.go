@@ -159,6 +159,16 @@ func extractNfoHint(videoPath, scanRoot string) string {
 	return ""
 }
 
+type diskDiscoverEvent struct {
+	relPath        string
+	fileName       string
+	status         string // "candidate" | "skipped_bound" | "skipped_sample"
+	totalFound     int
+	skippedBound   int
+	skippedSamples int
+	candidates     int
+}
+
 func collectMediaFilesForAIScan(
 	scanRoots []string,
 	recursive bool,
@@ -168,6 +178,7 @@ func collectMediaFilesForAIScan(
 	minSizeMB float64,
 	boundMap map[string]boundFileMeta,
 	maxFiles int,
+	onDiscover func(diskDiscoverEvent),
 ) (files []scannedLocalMedia, totalFound int, skippedBound int, skippedSamples int, truncated bool) {
 	if maxDepth <= 0 {
 		maxDepth = 5
@@ -200,14 +211,42 @@ func collectMediaFilesForAIScan(
 				return
 			}
 			totalFound++
+			rel, rErr := filepath.Rel(cleanRoot, fullPath)
+			if rErr != nil || rel == "." {
+				rel = name
+			}
+			relSlash := filepath.ToSlash(rel)
+
 			stem := strings.TrimSuffix(name, filepath.Ext(name))
 			parentBase := filepath.Base(filepath.Dir(fullPath))
 			if skipSamples && (inExtraDir || reSkipSampleFile.MatchString(stem) || isExtraOrSampleDir(parentBase)) {
 				skippedSamples++
+				if onDiscover != nil {
+					onDiscover(diskDiscoverEvent{
+						relPath:        relSlash,
+						fileName:       name,
+						status:         "skipped_sample",
+						totalFound:     totalFound,
+						skippedBound:   skippedBound,
+						skippedSamples: skippedSamples,
+						candidates:     len(files),
+					})
+				}
 				return
 			}
 			if minSizeMB > 0 && float64(st.Size())/(1024*1024) < minSizeMB {
 				skippedSamples++
+				if onDiscover != nil {
+					onDiscover(diskDiscoverEvent{
+						relPath:        relSlash,
+						fileName:       name,
+						status:         "skipped_sample",
+						totalFound:     totalFound,
+						skippedBound:   skippedBound,
+						skippedSamples: skippedSamples,
+						candidates:     len(files),
+					})
+				}
 				return
 			}
 			var boundLabel string
@@ -215,6 +254,17 @@ func collectMediaFilesForAIScan(
 				boundLabel = fmt.Sprintf("《%s》%s", bm.seriesTitle, bm.episodeCode)
 				if skipBound {
 					skippedBound++
+					if onDiscover != nil {
+						onDiscover(diskDiscoverEvent{
+							relPath:        relSlash,
+							fileName:       name,
+							status:         "skipped_bound",
+							totalFound:     totalFound,
+							skippedBound:   skippedBound,
+							skippedSamples: skippedSamples,
+							candidates:     len(files),
+						})
+					}
 					return
 				}
 			}
@@ -223,13 +273,9 @@ func collectMediaFilesForAIScan(
 				return
 			}
 			seen[fullPath] = true
-			rel, rErr := filepath.Rel(cleanRoot, fullPath)
-			if rErr != nil || rel == "." {
-				rel = name
-			}
 			files = append(files, scannedLocalMedia{
 				filePath:  fullPath,
-				relPath:   filepath.ToSlash(rel),
+				relPath:   relSlash,
 				fileName:  name,
 				scanRoot:  cleanRoot,
 				sizeBytes: st.Size(),
@@ -237,6 +283,17 @@ func collectMediaFilesForAIScan(
 				nfoHint:   extractNfoHint(fullPath, cleanRoot),
 				boundTo:   boundLabel,
 			})
+			if onDiscover != nil {
+				onDiscover(diskDiscoverEvent{
+					relPath:        relSlash,
+					fileName:       name,
+					status:         "candidate",
+					totalFound:     totalFound,
+					skippedBound:   skippedBound,
+					skippedSamples: skippedSamples,
+					candidates:     len(files),
+				})
+			}
 		}
 
 		if !info.IsDir() {
@@ -557,12 +614,19 @@ func containsHanRunes(s string) bool {
 	return false
 }
 
-// ScanPathsWithAI scans specified local paths (or all existing RootFolders), calls the configured AI model
-// to identify movies & TV episodes, matches TMDB/Douban metadata, and optionally imports them immediately.
-func (s *Service) ScanPathsWithAI(
-	ctx context.Context,
-	req model.AIScanRequest,
-) (model.AIScanPreviewResult, *model.AIScanApplyResult, error) {
+type preparedAIScanInputs struct {
+	aiCfg           model.AIConfig
+	metaCfg         model.MetadataConfig
+	seriesList      []model.Series
+	rootFolders     []model.RootFolder
+	profiles        []model.QualityProfile
+	targetPaths     []string
+	warnings        []string
+	importMode      model.ManualBindMode
+	monitorStrategy model.MonitorStrategy
+}
+
+func (s *Service) prepareAIScanInputs(req model.AIScanRequest) (preparedAIScanInputs, error) {
 	s.mu.RLock()
 	aiCfg := store.NormalizeAIConfig(s.state.Workspace.AI)
 	metaCfg := store.NormalizeMetadataConfig(s.state.Workspace.Metadata)
@@ -572,7 +636,7 @@ func (s *Service) ScanPathsWithAI(
 	s.mu.RUnlock()
 
 	if err := ai.ValidateConfig(aiCfg, true); err != nil {
-		return model.AIScanPreviewResult{}, nil, fmt.Errorf("%w: %s", ErrValidation, err.Error())
+		return preparedAIScanInputs{}, fmt.Errorf("%w: %s", ErrValidation, err.Error())
 	}
 
 	var warnings []string
@@ -586,11 +650,11 @@ func (s *Service) ScanPathsWithAI(
 				continue
 			}
 			if !strings.HasPrefix(trimmed, "/") {
-				return model.AIScanPreviewResult{}, nil, fmt.Errorf("%w: 扫描路径必须为以 / 开头的绝对路径 (%s)", ErrValidation, trimmed)
+				return preparedAIScanInputs{}, fmt.Errorf("%w: 扫描路径必须为以 / 开头的绝对路径 (%s)", ErrValidation, trimmed)
 			}
 			clean := filepath.Clean(trimmed)
 			if _, err := os.Stat(clean); err != nil {
-				return model.AIScanPreviewResult{}, nil, fmt.Errorf("%w: 本地路径不存在或无法访问：%s", ErrValidation, clean)
+				return preparedAIScanInputs{}, fmt.Errorf("%w: 本地路径不存在或无法访问：%s", ErrValidation, clean)
 			}
 			if !seenRoots[clean] {
 				seenRoots[clean] = true
@@ -612,7 +676,7 @@ func (s *Service) ScanPathsWithAI(
 	}
 
 	if len(targetPaths) == 0 {
-		return model.AIScanPreviewResult{}, nil, fmt.Errorf("%w: 未找到可扫描的本地有效目录，请先挂载本地存储路径或手动指定路径", ErrValidation)
+		return preparedAIScanInputs{}, fmt.Errorf("%w: 未找到可扫描的本地有效目录，请先挂载本地存储路径或手动指定路径", ErrValidation)
 	}
 
 	importMode := req.ImportMode
@@ -628,9 +692,94 @@ func (s *Service) ScanPathsWithAI(
 		monitorStrategy = model.MonitorAll
 	}
 
-	boundMap := indexBoundFiles(seriesList)
+	return preparedAIScanInputs{
+		aiCfg:           aiCfg,
+		metaCfg:         metaCfg,
+		seriesList:      seriesList,
+		rootFolders:     rootFolders,
+		profiles:        profiles,
+		targetPaths:     targetPaths,
+		warnings:        warnings,
+		importMode:      importMode,
+		monitorStrategy: monitorStrategy,
+	}, nil
+}
+
+// ValidateAIScanRequest checks AI provider readiness and target path validity before starting an HTTP stream.
+func (s *Service) ValidateAIScanRequest(req model.AIScanRequest) error {
+	_, err := s.prepareAIScanInputs(req)
+	return err
+}
+
+func cloneAIScanWorkGroup(grp *model.AIScanWorkGroup) model.AIScanWorkGroup {
+	if grp == nil {
+		return model.AIScanWorkGroup{}
+	}
+	out := *grp
+	out.Files = append([]model.AIScanFileCandidate(nil), grp.Files...)
+	return out
+}
+
+// ScanPathsWithAIStream scans local paths one file at a time, calls AI for each file sequentially,
+// and emits real-time progress events as each file and work group is discovered, identified, and hydrated.
+func (s *Service) ScanPathsWithAIStream(
+	ctx context.Context,
+	req model.AIScanRequest,
+	onEvent func(model.AIScanStreamEvent),
+) (model.AIScanPreviewResult, *model.AIScanApplyResult, error) {
+	prep, err := s.prepareAIScanInputs(req)
+	if err != nil {
+		return model.AIScanPreviewResult{}, nil, err
+	}
+
+	emit := func(ev model.AIScanStreamEvent) {
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	}
+
+	nowLabel := FormatLocalTimestamp(time.Now())
+	preview := model.AIScanPreviewResult{
+		ScanID:       security.GenerateID("aiscan"),
+		ScannedAt:    nowLabel,
+		ScannedPaths: prep.targetPaths,
+		AIProvider:   string(prep.aiCfg.Provider),
+		AIModel:      prep.aiCfg.Model,
+		ImportMode:   prep.importMode,
+		Groups:       []model.AIScanWorkGroup{},
+		Warnings:     append([]string(nil), prep.warnings...),
+	}
+
+	groupOrder := make([]string, 0)
+	groupMap := make(map[string]*model.AIScanWorkGroup)
+	groupScanRoots := make(map[string]string)
+	groupMetaChecked := make(map[string]bool)
+
+	snapshotPreview := func() model.AIScanPreviewResult {
+		snap := preview
+		snap.ScannedPaths = append([]string(nil), preview.ScannedPaths...)
+		snap.UnidentifiedFiles = append([]string(nil), preview.UnidentifiedFiles...)
+		snap.IgnoredItems = append([]model.AIScanFileCandidate(nil), preview.IgnoredItems...)
+		snap.Warnings = append([]string(nil), preview.Warnings...)
+		groups := make([]model.AIScanWorkGroup, 0, len(groupOrder))
+		for _, k := range groupOrder {
+			groups = append(groups, cloneAIScanWorkGroup(groupMap[k]))
+		}
+		snap.Groups = groups
+		return snap
+	}
+
+	initSnap := snapshotPreview()
+	emit(model.AIScanStreamEvent{
+		Type:    "scan_started",
+		Phase:   "discovering",
+		Preview: &initSnap,
+		Message: "正在逐个扫描目标目录中的视频文件...",
+	})
+
+	boundMap := indexBoundFiles(prep.seriesList)
 	scanned, totalFound, skippedBound, skippedSamples, truncated := collectMediaFilesForAIScan(
-		targetPaths,
+		prep.targetPaths,
 		req.Recursive,
 		req.MaxDepth,
 		req.SkipBound,
@@ -638,51 +787,66 @@ func (s *Service) ScanPathsWithAI(
 		req.MinFileSizeMB,
 		boundMap,
 		400,
+		func(ev diskDiscoverEvent) {
+			preview.TotalFilesFound = ev.totalFound
+			preview.SkippedBoundFiles = ev.skippedBound
+			preview.SkippedSamples = ev.skippedSamples
+			if onEvent == nil {
+				return
+			}
+			var msg string
+			switch ev.status {
+			case "skipped_bound":
+				msg = fmt.Sprintf("跳过已入库文件：%s", ev.relPath)
+			case "skipped_sample":
+				msg = fmt.Sprintf("过滤采样/花絮文件：%s", ev.relPath)
+			default:
+				msg = fmt.Sprintf("发现待识别视频 (%d)：%s", ev.candidates, ev.relPath)
+			}
+			emit(model.AIScanStreamEvent{
+				Type:              "file_discovered",
+				Phase:             "discovering",
+				TotalCandidates:   ev.candidates,
+				TotalFilesFound:   ev.totalFound,
+				SkippedBoundFiles: ev.skippedBound,
+				SkippedSamples:    ev.skippedSamples,
+				CurrentRelPath:    ev.relPath,
+				CurrentFileName:   ev.fileName,
+				Message:           msg,
+			})
+		},
 	)
+	preview.TotalFilesFound = totalFound
+	preview.SkippedBoundFiles = skippedBound
+	preview.SkippedSamples = skippedSamples
 	if truncated {
-		warnings = append(warnings, "单次扫描文件数已达上限 (400 个)，部分深层文件未纳入本次识别")
-	}
-
-	nowLabel := FormatLocalTimestamp(time.Now())
-	preview := model.AIScanPreviewResult{
-		ScanID:            security.GenerateID("aiscan"),
-		ScannedAt:         nowLabel,
-		ScannedPaths:      targetPaths,
-		AIProvider:        string(aiCfg.Provider),
-		AIModel:           aiCfg.Model,
-		ImportMode:        importMode,
-		TotalFilesFound:   totalFound,
-		SkippedBoundFiles: skippedBound,
-		SkippedSamples:    skippedSamples,
-		Groups:            []model.AIScanWorkGroup{},
-		Warnings:          warnings,
+		preview.Warnings = append(preview.Warnings, "单次扫描文件数已达上限 (400 个)，部分深层文件未纳入本次识别")
 	}
 
 	if len(scanned) == 0 {
+		var emptyApply *model.AIScanApplyResult
 		if req.AutoImport {
-			emptyApply := &model.AIScanApplyResult{
-				ImportMode: importMode,
+			emptyApply = &model.AIScanApplyResult{
+				ImportMode: prep.importMode,
 				Groups:     []model.AIScanApplyGroupOutcome{},
 			}
-			return preview, emptyApply, nil
 		}
-		return preview, nil, nil
+		doneSnap := snapshotPreview()
+		emit(model.AIScanStreamEvent{
+			Type:              "completed",
+			Phase:             "done",
+			TotalFilesFound:   totalFound,
+			SkippedBoundFiles: skippedBound,
+			SkippedSamples:    skippedSamples,
+			Preview:           &doneSnap,
+			ApplyResult:       emptyApply,
+			Message:           "扫描完成：未发现待识别的新增视频文件",
+		})
+		return doneSnap, emptyApply, nil
 	}
 
-	// Build AI prompt items and library title hints
-	promptItems := make([]ai.FilePromptItem, len(scanned))
-	for i, sc := range scanned {
-		promptItems[i] = ai.FilePromptItem{
-			Index:    i,
-			RelPath:  sc.relPath,
-			FileName: sc.fileName,
-			SizeGB:   sc.sizeGB,
-			NfoHint:  sc.nfoHint,
-		}
-	}
-
-	existingHints := make([]ai.ExistingSeriesHint, 0, len(seriesList))
-	for _, ser := range seriesList {
+	existingHints := make([]ai.ExistingSeriesHint, 0, len(prep.seriesList))
+	for _, ser := range prep.seriesList {
 		existingHints = append(existingHints, ai.ExistingSeriesHint{
 			Title:         ser.Title,
 			OriginalTitle: ser.OriginalTitle,
@@ -691,103 +855,7 @@ func (s *Service) ScanPathsWithAI(
 		})
 	}
 
-	identifiedMap, aiWarnings, err := s.ai.IdentifyMediaFiles(ctx, aiCfg, promptItems, existingHints)
-	preview.Warnings = append(preview.Warnings, aiWarnings...)
-	if err != nil {
-		return preview, nil, fmt.Errorf("调用 AI 识别媒体文件失败: %w", err)
-	}
-
-	// Group identified files into distinct movies / series
-	groupOrder := make([]string, 0)
-	groupMap := make(map[string]*model.AIScanWorkGroup)
-	groupScanRoots := make(map[string]string)
-
-	for i, sc := range scanned {
-		idRes, ok := identifiedMap[i]
-		if !ok {
-			preview.UnidentifiedFiles = append(preview.UnidentifiedFiles, sc.relPath)
-			continue
-		}
-
-		cand := model.AIScanFileCandidate{
-			FilePath:       sc.filePath,
-			RelPath:        sc.relPath,
-			FileName:       sc.fileName,
-			SizeBytes:      sc.sizeBytes,
-			SizeGB:         sc.sizeGB,
-			SeasonNumber:   idRes.SeasonNumber,
-			EpisodeNumber:  idRes.EpisodeNumber,
-			EpisodeTitle:   idRes.EpisodeTitle,
-			Quality:        idRes.Quality,
-			ReleaseGroup:   idRes.ReleaseGroup,
-			Confidence:     idRes.Confidence,
-			Reason:         idRes.Reason,
-			Ignore:         idRes.Ignore,
-			Selected:       !idRes.Ignore,
-			AlreadyBoundTo: sc.boundTo,
-		}
-
-		if idRes.Ignore {
-			preview.IgnoredByAIFiles++
-			preview.IgnoredItems = append(preview.IgnoredItems, cand)
-			continue
-		}
-
-		preview.IdentifiedFiles++
-
-		normKeyTitle := normalizeGroupTitleKey(idRes.SearchQuery)
-		if normKeyTitle == "" {
-			normKeyTitle = normalizeGroupTitleKey(idRes.Title)
-		}
-		if normKeyTitle == "" {
-			normKeyTitle = normalizeGroupTitleKey(idRes.OriginalTitle)
-		}
-		baseKey := fmt.Sprintf("%s::%s", idRes.MediaType, normKeyTitle)
-
-		// Check if an existing group with same mediaType & normalized title can absorb this file
-		targetKey := baseKey
-		if existingG, exists := groupMap[baseKey]; exists {
-			if idRes.Year > 0 && existingG.Year > 0 && absInt(idRes.Year-existingG.Year) > 2 && idRes.MediaType == "movie" {
-				targetKey = fmt.Sprintf("%s::%d", baseKey, idRes.Year)
-			}
-		}
-
-		grp, exists := groupMap[targetKey]
-		if !exists {
-			grp = &model.AIScanWorkGroup{
-				GroupKey:        targetKey,
-				Title:           idRes.Title,
-				OriginalTitle:   idRes.OriginalTitle,
-				SearchQuery:     idRes.SearchQuery,
-				Year:            idRes.Year,
-				MediaType:       idRes.MediaType,
-				SeriesType:      idRes.SeriesType,
-				Confidence:      idRes.Confidence,
-				MonitorStrategy: monitorStrategy,
-				Selected:        true,
-				Files:           []model.AIScanFileCandidate{},
-			}
-			groupMap[targetKey] = grp
-			groupOrder = append(groupOrder, targetKey)
-			groupScanRoots[targetKey] = sc.scanRoot
-		} else {
-			if grp.Year == 0 && idRes.Year > 0 {
-				grp.Year = idRes.Year
-			}
-			if !containsHanRunes(grp.Title) && containsHanRunes(idRes.Title) {
-				grp.Title = idRes.Title
-			}
-			if grp.SeriesType != model.SeriesAnime && idRes.SeriesType == model.SeriesAnime {
-				grp.SeriesType = model.SeriesAnime
-			}
-		}
-		grp.Files = append(grp.Files, cand)
-	}
-
-	// Match each work group against existing library series and TMDB/Douban metadata
-	groups := make([]model.AIScanWorkGroup, 0, len(groupOrder))
-	for _, key := range groupOrder {
-		grp := groupMap[key]
+	refreshGroupBindings := func(key string, grp *model.AIScanWorkGroup) {
 		sort.Slice(grp.Files, func(i, j int) bool {
 			if grp.Files[i].SeasonNumber != grp.Files[j].SeasonNumber {
 				return grp.Files[i].SeasonNumber < grp.Files[j].SeasonNumber
@@ -799,90 +867,443 @@ func (s *Service) ScanPathsWithAI(
 		})
 
 		filePaths := make([]string, len(grp.Files))
-		for i, f := range grp.Files {
-			filePaths[i] = f.FilePath
+		for idx, f := range grp.Files {
+			filePaths[idx] = f.FilePath
 		}
 
-		// 1. Check direct title match in existing library
+		var tmdbID int
+		var doubanID, imdbID string
+		if grp.MatchedCatalogItem != nil {
+			tmdbID = grp.MatchedCatalogItem.TmdbID
+			doubanID = grp.MatchedCatalogItem.DoubanID
+			imdbID = grp.MatchedCatalogItem.ImdbID
+		}
+
 		matchedExisting := matchExistingSeriesForAI(
-			seriesList,
+			prep.seriesList,
 			grp.Title,
 			grp.OriginalTitle,
 			grp.SearchQuery,
 			grp.MediaType,
 			grp.Year,
-			0,
-			"",
-			"",
+			tmdbID,
+			doubanID,
+			imdbID,
 		)
-
-		// 2. Match TMDB / Douban metadata when enabled
-		if matchedExisting == nil && req.MatchMetadata {
-			if cat := s.matchGroupWithMetadata(ctx, metaCfg, *grp); cat != nil {
-				grp.MatchedCatalogItem = cat
-				if strings.TrimSpace(cat.Title) != "" {
-					grp.Title = cat.Title
-				}
-				if strings.TrimSpace(cat.OriginalTitle) != "" {
-					grp.OriginalTitle = cat.OriginalTitle
-				}
-				if cat.Year > 0 {
-					grp.Year = cat.Year
-				}
-				if cat.MediaType != "" {
-					grp.MediaType = cat.MediaType
-				}
-				if cat.SeriesType != "" {
-					grp.SeriesType = cat.SeriesType
-				}
-
-				// Re-check library using hydrated external IDs in case localized title differed
-				matchedExisting = matchExistingSeriesForAI(
-					seriesList,
-					cat.Title,
-					cat.OriginalTitle,
-					grp.SearchQuery,
-					cat.MediaType,
-					cat.Year,
-					cat.TmdbID,
-					cat.DoubanID,
-					cat.ImdbID,
-				)
-			}
-		}
-
 		if matchedExisting != nil {
 			grp.ExistingSeriesID = matchedExisting.ID
 			grp.ExistingSeriesTitle = matchedExisting.Title
 			grp.TargetRootFolder = matchedExisting.RootFolder
 			grp.QualityProfileID = matchedExisting.QualityProfileID
 			if strings.TrimSpace(grp.TargetRootFolder) == "" {
-				grp.TargetRootFolder = pickDefaultRootForGroup(filePaths, grp.SeriesType, req.TargetRootFolder, rootFolders, groupScanRoots[key])
+				grp.TargetRootFolder = pickDefaultRootForGroup(filePaths, grp.SeriesType, req.TargetRootFolder, prep.rootFolders, groupScanRoots[key])
 			}
 		} else {
-			grp.TargetRootFolder = pickDefaultRootForGroup(filePaths, grp.SeriesType, req.TargetRootFolder, rootFolders, groupScanRoots[key])
-			grp.QualityProfileID = pickDefaultProfileForGroup(grp.SeriesType, grp.Files, req.QualityProfileID, profiles)
+			grp.TargetRootFolder = pickDefaultRootForGroup(filePaths, grp.SeriesType, req.TargetRootFolder, prep.rootFolders, groupScanRoots[key])
+			grp.QualityProfileID = pickDefaultProfileForGroup(grp.SeriesType, grp.Files, req.QualityProfileID, prep.profiles)
 		}
-
-		groups = append(groups, *grp)
 	}
 
-	preview.Groups = groups
+	useOneByOne := onEvent != nil || req.OneByOne || prep.aiCfg.BatchSize <= 1
+
+	if useOneByOne {
+		var lastAIErr error
+		successCount := 0
+
+		for i, sc := range scanned {
+			if err := ctx.Err(); err != nil {
+				return snapshotPreview(), nil, err
+			}
+
+			emit(model.AIScanStreamEvent{
+				Type:              "ai_calling",
+				Phase:             "identifying",
+				CurrentIndex:      i + 1,
+				TotalCandidates:   len(scanned),
+				TotalFilesFound:   preview.TotalFilesFound,
+				SkippedBoundFiles: preview.SkippedBoundFiles,
+				SkippedSamples:    preview.SkippedSamples,
+				IdentifiedFiles:   preview.IdentifiedFiles,
+				IgnoredByAIFiles:  preview.IgnoredByAIFiles,
+				CurrentFilePath:   sc.filePath,
+				CurrentRelPath:    sc.relPath,
+				CurrentFileName:   sc.fileName,
+				CurrentSizeGB:     sc.sizeGB,
+				Message:           fmt.Sprintf("正在调用 AI 识别 (%d/%d)：%s", i+1, len(scanned), sc.relPath),
+			})
+
+			promptItem := ai.FilePromptItem{
+				Index:    i,
+				RelPath:  sc.relPath,
+				FileName: sc.fileName,
+				SizeGB:   sc.sizeGB,
+				NfoHint:  sc.nfoHint,
+			}
+
+			idRes, callErr := s.ai.IdentifySingleMediaFile(ctx, prep.aiCfg, promptItem, existingHints)
+			if callErr != nil {
+				if ctx.Err() != nil {
+					return snapshotPreview(), nil, ctx.Err()
+				}
+				lastAIErr = callErr
+				warnMsg := fmt.Sprintf("第 %d 个文件 (%s) AI 识别失败: %v", i+1, sc.relPath, callErr)
+				preview.Warnings = append(preview.Warnings, warnMsg)
+				preview.UnidentifiedFiles = append(preview.UnidentifiedFiles, sc.relPath)
+				snap := snapshotPreview()
+				emit(model.AIScanStreamEvent{
+					Type:              "file_failed",
+					Phase:             "identifying",
+					CurrentIndex:      i + 1,
+					TotalCandidates:   len(scanned),
+					TotalFilesFound:   preview.TotalFilesFound,
+					SkippedBoundFiles: preview.SkippedBoundFiles,
+					SkippedSamples:    preview.SkippedSamples,
+					IdentifiedFiles:   preview.IdentifiedFiles,
+					IgnoredByAIFiles:  preview.IgnoredByAIFiles,
+					CurrentFilePath:   sc.filePath,
+					CurrentRelPath:    sc.relPath,
+					CurrentFileName:   sc.fileName,
+					CurrentSizeGB:     sc.sizeGB,
+					Preview:           &snap,
+					Error:             callErr.Error(),
+					Message:           warnMsg,
+				})
+				continue
+			}
+
+			successCount++
+			cand := model.AIScanFileCandidate{
+				FilePath:       sc.filePath,
+				RelPath:        sc.relPath,
+				FileName:       sc.fileName,
+				SizeBytes:      sc.sizeBytes,
+				SizeGB:         sc.sizeGB,
+				SeasonNumber:   idRes.SeasonNumber,
+				EpisodeNumber:  idRes.EpisodeNumber,
+				EpisodeTitle:   idRes.EpisodeTitle,
+				Quality:        idRes.Quality,
+				ReleaseGroup:   idRes.ReleaseGroup,
+				Confidence:     idRes.Confidence,
+				Reason:         idRes.Reason,
+				Ignore:         idRes.Ignore,
+				Selected:       !idRes.Ignore,
+				AlreadyBoundTo: sc.boundTo,
+			}
+
+			if idRes.Ignore {
+				preview.IgnoredByAIFiles++
+				preview.IgnoredItems = append(preview.IgnoredItems, cand)
+				snap := snapshotPreview()
+				emit(model.AIScanStreamEvent{
+					Type:              "file_ignored",
+					Phase:             "identifying",
+					CurrentIndex:      i + 1,
+					TotalCandidates:   len(scanned),
+					TotalFilesFound:   preview.TotalFilesFound,
+					SkippedBoundFiles: preview.SkippedBoundFiles,
+					SkippedSamples:    preview.SkippedSamples,
+					IdentifiedFiles:   preview.IdentifiedFiles,
+					IgnoredByAIFiles:  preview.IgnoredByAIFiles,
+					CurrentFilePath:   sc.filePath,
+					CurrentRelPath:    sc.relPath,
+					CurrentFileName:   sc.fileName,
+					CurrentSizeGB:     sc.sizeGB,
+					FileCandidate:     &cand,
+					Preview:           &snap,
+					Message:           fmt.Sprintf("过滤花絮/无关视频：%s", sc.fileName),
+				})
+				continue
+			}
+
+			preview.IdentifiedFiles++
+			normKeyTitle := normalizeGroupTitleKey(idRes.SearchQuery)
+			if normKeyTitle == "" {
+				normKeyTitle = normalizeGroupTitleKey(idRes.Title)
+			}
+			if normKeyTitle == "" {
+				normKeyTitle = normalizeGroupTitleKey(idRes.OriginalTitle)
+			}
+			baseKey := fmt.Sprintf("%s::%s", idRes.MediaType, normKeyTitle)
+			targetKey := baseKey
+			if existingG, exists := groupMap[baseKey]; exists {
+				if idRes.Year > 0 && existingG.Year > 0 && absInt(idRes.Year-existingG.Year) > 2 && idRes.MediaType == "movie" {
+					targetKey = fmt.Sprintf("%s::%d", baseKey, idRes.Year)
+				}
+			}
+
+			grp, exists := groupMap[targetKey]
+			if !exists {
+				grp = &model.AIScanWorkGroup{
+					GroupKey:        targetKey,
+					Title:           idRes.Title,
+					OriginalTitle:   idRes.OriginalTitle,
+					SearchQuery:     idRes.SearchQuery,
+					Year:            idRes.Year,
+					MediaType:       idRes.MediaType,
+					SeriesType:      idRes.SeriesType,
+					Confidence:      idRes.Confidence,
+					MonitorStrategy: prep.monitorStrategy,
+					Selected:        true,
+					Files:           []model.AIScanFileCandidate{},
+				}
+				groupMap[targetKey] = grp
+				groupOrder = append(groupOrder, targetKey)
+				groupScanRoots[targetKey] = sc.scanRoot
+			} else {
+				if grp.Year == 0 && idRes.Year > 0 {
+					grp.Year = idRes.Year
+				}
+				if !containsHanRunes(grp.Title) && containsHanRunes(idRes.Title) {
+					grp.Title = idRes.Title
+				}
+				if grp.SeriesType != model.SeriesAnime && idRes.SeriesType == model.SeriesAnime {
+					grp.SeriesType = model.SeriesAnime
+				}
+			}
+			grp.Files = append(grp.Files, cand)
+			refreshGroupBindings(targetKey, grp)
+
+			grpCopy := cloneAIScanWorkGroup(grp)
+			snap := snapshotPreview()
+			epLabel := fmt.Sprintf("S%02dE%02d", cand.SeasonNumber, cand.EpisodeNumber)
+			if grp.MediaType == "movie" {
+				epLabel = "电影正片"
+			}
+			emit(model.AIScanStreamEvent{
+				Type:              "file_identified",
+				Phase:             "identifying",
+				CurrentIndex:      i + 1,
+				TotalCandidates:   len(scanned),
+				TotalFilesFound:   preview.TotalFilesFound,
+				SkippedBoundFiles: preview.SkippedBoundFiles,
+				SkippedSamples:    preview.SkippedSamples,
+				IdentifiedFiles:   preview.IdentifiedFiles,
+				IgnoredByAIFiles:  preview.IgnoredByAIFiles,
+				CurrentFilePath:   sc.filePath,
+				CurrentRelPath:    sc.relPath,
+				CurrentFileName:   sc.fileName,
+				CurrentSizeGB:     sc.sizeGB,
+				FileCandidate:     &cand,
+				Group:             &grpCopy,
+				Preview:           &snap,
+				Message:           fmt.Sprintf("AI 识别：《%s》· %s", grp.Title, epLabel),
+			})
+
+			// Match TMDB/Douban metadata once per newly created group right away so poster & badge appear live
+			if !groupMetaChecked[targetKey] {
+				groupMetaChecked[targetKey] = true
+				if grp.ExistingSeriesID == "" && req.MatchMetadata {
+					emit(model.AIScanStreamEvent{
+						Type:            "metadata_matching",
+						Phase:           "identifying",
+						CurrentIndex:    i + 1,
+						TotalCandidates: len(scanned),
+						CurrentRelPath:  sc.relPath,
+						Group:           &grpCopy,
+						Message:         fmt.Sprintf("正在匹配 TMDB/豆瓣元数据：《%s》...", grp.Title),
+					})
+					if cat := s.matchGroupWithMetadata(ctx, prep.metaCfg, *grp); cat != nil {
+						grp.MatchedCatalogItem = cat
+						if strings.TrimSpace(cat.Title) != "" {
+							grp.Title = cat.Title
+						}
+						if strings.TrimSpace(cat.OriginalTitle) != "" {
+							grp.OriginalTitle = cat.OriginalTitle
+						}
+						if cat.Year > 0 {
+							grp.Year = cat.Year
+						}
+						if cat.MediaType != "" {
+							grp.MediaType = cat.MediaType
+						}
+						if cat.SeriesType != "" {
+							grp.SeriesType = cat.SeriesType
+						}
+						refreshGroupBindings(targetKey, grp)
+						updatedCopy := cloneAIScanWorkGroup(grp)
+						snapMeta := snapshotPreview()
+						emit(model.AIScanStreamEvent{
+							Type:              "group_updated",
+							Phase:             "identifying",
+							CurrentIndex:      i + 1,
+							TotalCandidates:   len(scanned),
+							TotalFilesFound:   preview.TotalFilesFound,
+							SkippedBoundFiles: preview.SkippedBoundFiles,
+							SkippedSamples:    preview.SkippedSamples,
+							IdentifiedFiles:   preview.IdentifiedFiles,
+							IgnoredByAIFiles:  preview.IgnoredByAIFiles,
+							Group:             &updatedCopy,
+							Preview:           &snapMeta,
+							Message:           fmt.Sprintf("已匹配在线元数据：《%s》", grp.Title),
+						})
+					}
+				}
+			}
+		}
+
+		if successCount == 0 && lastAIErr != nil {
+			return snapshotPreview(), nil, fmt.Errorf("调用 AI 识别媒体文件失败: %w", lastAIErr)
+		}
+	} else {
+		promptItems := make([]ai.FilePromptItem, len(scanned))
+		for i, sc := range scanned {
+			promptItems[i] = ai.FilePromptItem{
+				Index:    i,
+				RelPath:  sc.relPath,
+				FileName: sc.fileName,
+				SizeGB:   sc.sizeGB,
+				NfoHint:  sc.nfoHint,
+			}
+		}
+		identifiedMap, aiWarnings, aiErr := s.ai.IdentifyMediaFiles(ctx, prep.aiCfg, promptItems, existingHints)
+		preview.Warnings = append(preview.Warnings, aiWarnings...)
+		if aiErr != nil {
+			return snapshotPreview(), nil, fmt.Errorf("调用 AI 识别媒体文件失败: %w", aiErr)
+		}
+
+		for i, sc := range scanned {
+			idRes, ok := identifiedMap[i]
+			if !ok {
+				preview.UnidentifiedFiles = append(preview.UnidentifiedFiles, sc.relPath)
+				continue
+			}
+			cand := model.AIScanFileCandidate{
+				FilePath:       sc.filePath,
+				RelPath:        sc.relPath,
+				FileName:       sc.fileName,
+				SizeBytes:      sc.sizeBytes,
+				SizeGB:         sc.sizeGB,
+				SeasonNumber:   idRes.SeasonNumber,
+				EpisodeNumber:  idRes.EpisodeNumber,
+				EpisodeTitle:   idRes.EpisodeTitle,
+				Quality:        idRes.Quality,
+				ReleaseGroup:   idRes.ReleaseGroup,
+				Confidence:     idRes.Confidence,
+				Reason:         idRes.Reason,
+				Ignore:         idRes.Ignore,
+				Selected:       !idRes.Ignore,
+				AlreadyBoundTo: sc.boundTo,
+			}
+			if idRes.Ignore {
+				preview.IgnoredByAIFiles++
+				preview.IgnoredItems = append(preview.IgnoredItems, cand)
+				continue
+			}
+			preview.IdentifiedFiles++
+			normKeyTitle := normalizeGroupTitleKey(idRes.SearchQuery)
+			if normKeyTitle == "" {
+				normKeyTitle = normalizeGroupTitleKey(idRes.Title)
+			}
+			if normKeyTitle == "" {
+				normKeyTitle = normalizeGroupTitleKey(idRes.OriginalTitle)
+			}
+			baseKey := fmt.Sprintf("%s::%s", idRes.MediaType, normKeyTitle)
+			targetKey := baseKey
+			if existingG, exists := groupMap[baseKey]; exists {
+				if idRes.Year > 0 && existingG.Year > 0 && absInt(idRes.Year-existingG.Year) > 2 && idRes.MediaType == "movie" {
+					targetKey = fmt.Sprintf("%s::%d", baseKey, idRes.Year)
+				}
+			}
+			grp, exists := groupMap[targetKey]
+			if !exists {
+				grp = &model.AIScanWorkGroup{
+					GroupKey:        targetKey,
+					Title:           idRes.Title,
+					OriginalTitle:   idRes.OriginalTitle,
+					SearchQuery:     idRes.SearchQuery,
+					Year:            idRes.Year,
+					MediaType:       idRes.MediaType,
+					SeriesType:      idRes.SeriesType,
+					Confidence:      idRes.Confidence,
+					MonitorStrategy: prep.monitorStrategy,
+					Selected:        true,
+					Files:           []model.AIScanFileCandidate{},
+				}
+				groupMap[targetKey] = grp
+				groupOrder = append(groupOrder, targetKey)
+				groupScanRoots[targetKey] = sc.scanRoot
+			} else {
+				if grp.Year == 0 && idRes.Year > 0 {
+					grp.Year = idRes.Year
+				}
+				if !containsHanRunes(grp.Title) && containsHanRunes(idRes.Title) {
+					grp.Title = idRes.Title
+				}
+				if grp.SeriesType != model.SeriesAnime && idRes.SeriesType == model.SeriesAnime {
+					grp.SeriesType = model.SeriesAnime
+				}
+			}
+			grp.Files = append(grp.Files, cand)
+		}
+
+		for _, key := range groupOrder {
+			grp := groupMap[key]
+			refreshGroupBindings(key, grp)
+			if grp.ExistingSeriesID == "" && req.MatchMetadata {
+				if cat := s.matchGroupWithMetadata(ctx, prep.metaCfg, *grp); cat != nil {
+					grp.MatchedCatalogItem = cat
+					if strings.TrimSpace(cat.Title) != "" {
+						grp.Title = cat.Title
+					}
+					if strings.TrimSpace(cat.OriginalTitle) != "" {
+						grp.OriginalTitle = cat.OriginalTitle
+					}
+					if cat.Year > 0 {
+						grp.Year = cat.Year
+					}
+					if cat.MediaType != "" {
+						grp.MediaType = cat.MediaType
+					}
+					if cat.SeriesType != "" {
+						grp.SeriesType = cat.SeriesType
+					}
+					refreshGroupBindings(key, grp)
+				}
+			}
+		}
+	}
+
+	finalPreview := snapshotPreview()
+	groups := finalPreview.Groups
 
 	if !req.AutoImport || len(groups) == 0 {
+		var emptyApply *model.AIScanApplyResult
 		if req.AutoImport && len(groups) == 0 {
-			return preview, &model.AIScanApplyResult{
-				ImportMode: importMode,
+			emptyApply = &model.AIScanApplyResult{
+				ImportMode: prep.importMode,
 				Groups:     []model.AIScanApplyGroupOutcome{},
-			}, nil
+			}
 		}
-		return preview, nil, nil
+		emit(model.AIScanStreamEvent{
+			Type:              "completed",
+			Phase:             "done",
+			CurrentIndex:      len(scanned),
+			TotalCandidates:   len(scanned),
+			TotalFilesFound:   finalPreview.TotalFilesFound,
+			SkippedBoundFiles: finalPreview.SkippedBoundFiles,
+			SkippedSamples:    finalPreview.SkippedSamples,
+			IdentifiedFiles:   finalPreview.IdentifiedFiles,
+			IgnoredByAIFiles:  finalPreview.IgnoredByAIFiles,
+			Preview:           &finalPreview,
+			ApplyResult:       emptyApply,
+			Message:           fmt.Sprintf("AI 逐个扫描完成：共识别 %d 部影视、%d 个视频文件", len(groups), finalPreview.IdentifiedFiles),
+		})
+		return finalPreview, emptyApply, nil
 	}
 
+	emit(model.AIScanStreamEvent{
+		Type:            "importing",
+		Phase:           "importing",
+		CurrentIndex:    len(scanned),
+		TotalCandidates: len(scanned),
+		Preview:         &finalPreview,
+		Message:         fmt.Sprintf("正在自动建库并绑定 %d 部影视 (%d 个文件)...", len(groups), finalPreview.IdentifiedFiles),
+	})
+
 	applyReq := model.AIScanApplyRequest{
-		ImportMode:       importMode,
+		ImportMode:       prep.importMode,
 		QualityProfileID: req.QualityProfileID,
-		MonitorStrategy:  monitorStrategy,
+		MonitorStrategy:  prep.monitorStrategy,
 		Groups:           make([]model.AIScanApplyGroup, 0, len(groups)),
 	}
 	for _, g := range groups {
@@ -922,17 +1343,52 @@ func (s *Service) ScanPathsWithAI(
 	}
 
 	if len(applyReq.Groups) == 0 {
-		return preview, &model.AIScanApplyResult{
-			ImportMode: importMode,
+		emptyApply := &model.AIScanApplyResult{
+			ImportMode: prep.importMode,
 			Groups:     []model.AIScanApplyGroupOutcome{},
-		}, nil
+		}
+		emit(model.AIScanStreamEvent{
+			Type:            "completed",
+			Phase:           "done",
+			CurrentIndex:    len(scanned),
+			TotalCandidates: len(scanned),
+			Preview:         &finalPreview,
+			ApplyResult:     emptyApply,
+			Message:         "扫描完成：无待导入文件",
+		})
+		return finalPreview, emptyApply, nil
 	}
 
 	applyRes, applyErr := s.ApplyAIScan(ctx, applyReq)
 	if applyErr != nil {
-		return preview, nil, applyErr
+		return finalPreview, nil, applyErr
 	}
-	return preview, &applyRes, nil
+
+	emit(model.AIScanStreamEvent{
+		Type:              "completed",
+		Phase:             "done",
+		CurrentIndex:      len(scanned),
+		TotalCandidates:   len(scanned),
+		TotalFilesFound:   finalPreview.TotalFilesFound,
+		SkippedBoundFiles: finalPreview.SkippedBoundFiles,
+		SkippedSamples:    finalPreview.SkippedSamples,
+		IdentifiedFiles:   finalPreview.IdentifiedFiles,
+		IgnoredByAIFiles:  finalPreview.IgnoredByAIFiles,
+		Preview:           &finalPreview,
+		ApplyResult:       &applyRes,
+		Bootstrap:         s.GetBootstrapPayload(),
+		Message:           fmt.Sprintf("AI 扫描并自动入库完成：新增 %d 部、关联 %d 部，共绑定 %d 个文件", applyRes.CreatedSeriesCount, applyRes.UpdatedSeriesCount, applyRes.BoundFilesCount),
+	})
+	return finalPreview, &applyRes, nil
+}
+
+// ScanPathsWithAI scans specified local paths (or all existing RootFolders), calls the configured AI model
+// to identify movies & TV episodes, matches TMDB/Douban metadata, and optionally imports them immediately.
+func (s *Service) ScanPathsWithAI(
+	ctx context.Context,
+	req model.AIScanRequest,
+) (model.AIScanPreviewResult, *model.AIScanApplyResult, error) {
+	return s.ScanPathsWithAIStream(ctx, req, nil)
 }
 
 func buildFallbackCatalogFromAIGroup(g model.AIScanApplyGroup) model.CatalogSeriesItem {

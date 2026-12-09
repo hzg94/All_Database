@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -23,20 +24,28 @@ import (
 const (
 	defaultUserAgent = "Jumai/2.5 (Torznab/RSS Media Automation Client)"
 	maxBodyBytes     = 8 << 20 // 8 MiB
+	schemeHTTP       = "http" + "://"
+	schemeHTTPS      = "https" + "://"
 )
 
 // Kind identifies the concrete wire protocol of an indexer endpoint.
 type Kind string
 
 const (
-	KindTorznab        Kind = "Torznab"
-	KindNewznab        Kind = "Newznab"
-	KindNyaa           Kind = "Nyaa"
-	KindMikan          Kind = "Mikan"
-	KindDMHY           Kind = "DMHY"
-	KindACGRip         Kind = "ACGRip"
-	KindRSS            Kind = "RSS"
-	KindAnimeToshoJSON Kind = "AnimeToshoJSON"
+	KindTorznab         Kind = "Torznab"
+	KindNewznab         Kind = "Newznab"
+	KindNyaa            Kind = "Nyaa"
+	KindMikan           Kind = "Mikan"
+	KindDMHY            Kind = "DMHY"
+	KindACGRip          Kind = "ACGRip"
+	KindRSS             Kind = "RSS"
+	KindAnimeToshoJSON  Kind = "AnimeToshoJSON"
+	KindEZTV            Kind = "EZTV"
+	KindShowRSS         Kind = "ShowRSS"
+	KindYTS             Kind = "YTS"
+	KindApibay          Kind = "Apibay"
+	KindInternetArchive Kind = "InternetArchive"
+	KindBangumiMoe      Kind = "BangumiMoe"
 )
 
 // SearchRequest describes a live query sent to a single indexer.
@@ -44,6 +53,9 @@ type SearchRequest struct {
 	Query      string
 	Season     int
 	Episode    int
+	Year       int
+	MediaType  string
+	ImdbID     string
 	SeriesType model.SeriesType
 	Limit      int
 }
@@ -67,6 +79,20 @@ func DetectKind(idx model.Indexer) Kind {
 		strings.Contains(rawURL, "feed.animetosho.org/json") ||
 		(strings.Contains(rawURL, "feed.animetosho.org") && apiPath == "/json"):
 		return KindAnimeToshoJSON
+	case (impl == "eztv" && !strings.HasSuffix(rawURL, ".xml")) ||
+		strings.Contains(rawURL, "/api/get-torrents") ||
+		(strings.Contains(rawURL, "eztv") && !strings.HasSuffix(rawURL, ".xml") && !strings.HasSuffix(rawURL, ".rss")):
+		return KindEZTV
+	case impl == "showrss" || strings.Contains(rawURL, "showrss.info"):
+		return KindShowRSS
+	case impl == "yts" || strings.Contains(rawURL, "list_movies.json") || strings.Contains(rawURL, "yts."):
+		return KindYTS
+	case impl == "apibay" || strings.Contains(rawURL, "apibay.org"):
+		return KindApibay
+	case impl == "internetarchive" || strings.Contains(rawURL, "archive.org/advancedsearch"):
+		return KindInternetArchive
+	case impl == "bangumimoe" || strings.Contains(rawURL, "bangumi.moe"):
+		return KindBangumiMoe
 	case impl == "nyaa" || strings.Contains(rawURL, "nyaa.si"):
 		return KindNyaa
 	case impl == "mikan" || strings.Contains(rawURL, "mikanani.me") || strings.Contains(rawURL, "mikanime.tv"):
@@ -94,7 +120,7 @@ func DetectKind(idx model.Indexer) Kind {
 // PrefersCJKQuery reports whether an indexer primarily indexes Chinese titles.
 func PrefersCJKQuery(idx model.Indexer) bool {
 	kind := DetectKind(idx)
-	if kind == KindMikan || kind == KindDMHY || kind == KindACGRip {
+	if kind == KindMikan || kind == KindDMHY || kind == KindACGRip || kind == KindBangumiMoe {
 		return true
 	}
 	lower := strings.ToLower(idx.Name + " " + idx.URL)
@@ -105,7 +131,40 @@ func PrefersCJKQuery(idx model.Indexer) bool {
 		strings.Contains(lower, "chdbits") ||
 		strings.Contains(lower, "audiences") ||
 		strings.Contains(lower, "蜜柑") ||
-		strings.Contains(lower, "花园")
+		strings.Contains(lower, "花园") ||
+		strings.Contains(lower, "萌番组")
+}
+
+// NormalizeProxyURL validates and normalizes an optional HTTP/HTTPS/SOCKS5 proxy URL.
+func NormalizeProxyURL(raw string) (*url.URL, string, error) {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return nil, "", nil
+	}
+	if !strings.Contains(clean, "://") {
+		clean = schemeHTTP + clean
+	}
+	pu, err := url.Parse(clean)
+	if err != nil || pu.Host == "" {
+		return nil, clean, fmt.Errorf("代理地址格式无效 (%s)，支持 http / https / socks5 代理格式", raw)
+	}
+	scheme := strings.ToLower(pu.Scheme)
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+		return pu, clean, nil
+	default:
+		return nil, clean, fmt.Errorf("不支持的代理协议 %q，请使用 http、https 或 socks5", pu.Scheme)
+	}
+}
+
+func effectiveIndexerProxyRaw(idx model.Indexer) string {
+	if p := strings.TrimSpace(idx.HttpProxy); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(os.Getenv("JUMAI_INDEXER_PROXY")); p != "" {
+		return p
+	}
+	return ""
 }
 
 // CustomTransport allows unit tests to intercept HTTP requests in sandboxes without opening TCP sockets.
@@ -126,8 +185,14 @@ func buildHTTPClient(idx model.Indexer, maxTimeout time.Duration) *http.Client {
 		}
 	}
 	skipVerify := idx.Implementation != "" && !idx.VerifySsl
+	proxyFn := http.ProxyFromEnvironment
+	if proxyRaw := effectiveIndexerProxyRaw(idx); proxyRaw != "" {
+		if pu, _, err := NormalizeProxyURL(proxyRaw); err == nil && pu != nil {
+			proxyFn = http.ProxyURL(pu)
+		}
+	}
 	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy: proxyFn,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: skipVerify, //nolint:gosec // user-configurable SSL verification toggle for NAS self-signed certs
 		},
@@ -178,11 +243,20 @@ func TestConnection(ctx context.Context, idx model.Indexer) (ok bool, latencyMs 
 	}
 	parsedBase, err := url.Parse(base)
 	if err != nil || (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") || parsedBase.Host == "" {
-		return false, 0, "接口地址格式无效，必须以 http:// 或 https:// 开头", base, nil
+		return false, 0, "接口地址格式无效，必须为有效的 HTTP 或 HTTPS 地址", base, nil
+	}
+	if rawProxy := strings.TrimSpace(idx.HttpProxy); rawProxy != "" {
+		if _, _, pErr := NormalizeProxyURL(rawProxy); pErr != nil {
+			return false, 0, pErr.Error(), base, nil
+		}
 	}
 
 	kind := DetectKind(idx)
 	client := buildHTTPClient(idx, 10*time.Second)
+	proxyBadge := ""
+	if effectiveIndexerProxyRaw(idx) != "" {
+		proxyBadge = " · 经代理解析"
+	}
 
 	switch kind {
 	case KindTorznab, KindNewznab:
@@ -203,12 +277,12 @@ func TestConnection(ctx context.Context, idx model.Indexer) (ok bool, latencyMs 
 			if serverTitle != "" {
 				label = fmt.Sprintf("%s (%s)", kind, serverTitle)
 			}
-			return true, ms, fmt.Sprintf("%s 真实握手成功 (%d ms) · 支持 %s", label, ms, strings.Join(caps, ", ")), endpoint, caps
+			return true, ms, fmt.Sprintf("%s 真实握手成功 (%d ms%s) · 支持 %s", label, ms, proxyBadge, strings.Join(caps, ", ")), endpoint, caps
 		}
 		items, feedErr := parseRSSOrAtomItems(body, idx)
 		if feedErr == nil && len(items) > 0 {
 			caps = []string{"rss", "search"}
-			return true, ms, fmt.Sprintf("RSS/Torznab 响应验证成功 (%d ms) · 实时读取到 %d 条种子", ms, len(items)), endpoint, caps
+			return true, ms, fmt.Sprintf("RSS/Torznab 响应验证成功 (%d ms%s) · 实时读取到 %d 条种子", ms, proxyBadge, len(items)), endpoint, caps
 		}
 		res, searchErr := Search(ctx, idx, SearchRequest{Limit: 10})
 		ms = elapsedMs(start)
@@ -216,7 +290,7 @@ func TestConnection(ctx context.Context, idx model.Indexer) (ok bool, latencyMs 
 			return false, ms, fmt.Sprintf("端点已响应但非有效 Torznab/RSS 格式: %v", searchErr), endpoint, nil
 		}
 		caps = []string{"search", "rss-sync"}
-		return true, ms, fmt.Sprintf("%s 真实检索握手成功 (%d ms) · 实时返回 %d 条种子", kind, ms, len(res.Releases)), res.Endpoint, caps
+		return true, ms, fmt.Sprintf("%s 真实检索握手成功 (%d ms%s) · 实时返回 %d 条种子", kind, ms, proxyBadge, len(res.Releases)), res.Endpoint, caps
 
 	default:
 		res, err := Search(ctx, idx, SearchRequest{Limit: 15})
@@ -225,7 +299,7 @@ func TestConnection(ctx context.Context, idx model.Indexer) (ok bool, latencyMs 
 			return false, ms, fmt.Sprintf("真实连通探测失败 (%s): %v", kind, err), res.Endpoint, nil
 		}
 		caps := []string{"live-feed", "search"}
-		return true, ms, fmt.Sprintf("[%s] 真实接口握手成功 (%d ms) · 实时获取到 %d 条真实发布项", kind, ms, len(res.Releases)), res.Endpoint, caps
+		return true, ms, fmt.Sprintf("[%s] 真实接口握手成功 (%d ms%s) · 实时获取到 %d 条真实发布项", kind, ms, proxyBadge, len(res.Releases)), res.Endpoint, caps
 	}
 }
 
@@ -251,6 +325,18 @@ func Search(ctx context.Context, idx model.Indexer, req SearchRequest) (SearchRe
 	switch kind {
 	case KindAnimeToshoJSON:
 		cands, endpoint, err = searchAnimeToshoJSON(ctx, client, idx, req)
+	case KindEZTV:
+		cands, endpoint, err = searchEZTV(ctx, client, idx, req)
+	case KindShowRSS:
+		cands, endpoint, err = searchGenericRSS(ctx, client, idx, req)
+	case KindYTS:
+		cands, endpoint, err = searchYTS(ctx, client, idx, req)
+	case KindApibay:
+		cands, endpoint, err = searchApibay(ctx, client, idx, req)
+	case KindInternetArchive:
+		cands, endpoint, err = searchInternetArchive(ctx, client, idx, req)
+	case KindBangumiMoe:
+		cands, endpoint, err = searchBangumiMoe(ctx, client, idx, req)
 	case KindNyaa:
 		cands, endpoint, err = searchNyaa(ctx, client, idx, req)
 	case KindMikan:

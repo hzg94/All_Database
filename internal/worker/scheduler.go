@@ -28,12 +28,14 @@ func (s *Scheduler) Start(ctx context.Context) {
 		defer refreshTicker.Stop()
 		defer aiScanTicker.Stop()
 
+		_, _, _ = s.svc.SyncDownloadQueue()
+
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-queueTicker.C:
-				s.svc.TickQueueSimulation()
+				_, _, _ = s.svc.SyncDownloadQueue()
 			case <-renameTicker.C:
 				s.svc.RunAutoRenameScan()
 			case <-refreshTicker.C:

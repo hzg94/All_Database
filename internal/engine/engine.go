@@ -553,12 +553,21 @@ func ComputeHealthChecks(ws model.WorkspaceSnapshot) []model.HealthCheckItem {
 		if idx.EnableRss || idx.EnableAutomaticSearch || idx.EnableInteractiveSearch {
 			enabledIndexers++
 		}
-		if idx.Status == "warning" || idx.Status == "offline" {
+		switch idx.Status {
+		case "offline":
 			checks = append(checks, model.HealthCheckItem{
 				ID:       "hc-idx-" + idx.ID,
 				Source:   "索引器",
 				Severity: "warning",
-				Message:  fmt.Sprintf("索引器「%s」处于待验证或响应延迟告警状态", idx.Name),
+				Message:  fmt.Sprintf("索引器「%s」真实握手失败（离线），请检查网络连通性或配置 HTTP/SOCKS5 代理", idx.Name),
+				Action:   "settings:indexers",
+			})
+		case "unverified", "warning":
+			checks = append(checks, model.HealthCheckItem{
+				ID:       "hc-idx-" + idx.ID,
+				Source:   "索引器",
+				Severity: "warning",
+				Message:  fmt.Sprintf("索引器「%s」尚未执行真实连通性验证或存在响应告警", idx.Name),
 				Action:   "settings:indexers",
 			})
 		}
@@ -651,12 +660,24 @@ func ComputeHealthChecks(ws model.WorkspaceSnapshot) []model.HealthCheckItem {
 
 	for _, q := range ws.Queue {
 		if q.Status == "failed" {
+			msg := fmt.Sprintf("《%s》%s 下载任务异常，等待重试或拉黑重抓", q.SeriesTitle, FormatEpisodeCode(q.SeasonNumber, q.EpisodeNumber))
+			if q.ErrorMessage != "" {
+				msg = fmt.Sprintf("《%s》%s：%s", q.SeriesTitle, FormatEpisodeCode(q.SeasonNumber, q.EpisodeNumber), q.ErrorMessage)
+			}
 			checks = append(checks, model.HealthCheckItem{
 				ID:       "hc-q-" + q.ID,
 				Source:   "下载队列",
 				Severity: "warning",
-				Message:  fmt.Sprintf("《%s》%s 下载校验异常，等待重试或拉黑重抓", q.SeriesTitle, FormatEpisodeCode(q.SeasonNumber, q.EpisodeNumber)),
+				Message:  msg,
 				Action:   "activity:queue",
+			})
+		} else if q.Status == "completed" && q.ErrorMessage != "" {
+			checks = append(checks, model.HealthCheckItem{
+				ID:       "hc-q-imp-" + q.ID,
+				Source:   "下载入库",
+				Severity: "warning",
+				Message:  fmt.Sprintf("《%s》%s 已下载完成但自动归档受阻：%s", q.SeriesTitle, FormatEpisodeCode(q.SeasonNumber, q.EpisodeNumber), q.ErrorMessage),
+				Action:   "settings:clients",
 			})
 		}
 	}
@@ -755,16 +776,18 @@ func cleanStringList(list []string) []string {
 
 func isDirectFeedImplementation(impl, rawURL string) bool {
 	switch strings.ToLower(strings.TrimSpace(impl)) {
-	case "nyaa", "rss", "mikan", "dmhy", "acgrip", "animetosho":
+	case "nyaa", "rss", "mikan", "dmhy", "acgrip", "animetosho", "eztv", "showrss", "yts", "apibay", "internetarchive", "bangumimoe":
 		return true
 	}
 	lowerURL := strings.ToLower(strings.TrimSpace(rawURL))
 	return strings.Contains(lowerURL, "?") ||
 		strings.HasSuffix(lowerURL, ".xml") ||
-		strings.HasSuffix(lowerURL, ".rss")
+		strings.HasSuffix(lowerURL, ".rss") ||
+		strings.HasSuffix(lowerURL, ".json") ||
+		strings.HasSuffix(lowerURL, ".php")
 }
 
-// NormalizeIndexer migrates legacy indexer records and enforces valid defaults across Torznab, Newznab, Prowlarr, and RSS/Anime feeds.
+// NormalizeIndexer migrates legacy indexer records and enforces valid defaults across Torznab, Newznab, Prowlarr, JSON, and RSS feeds.
 func NormalizeIndexer(idx model.Indexer) model.Indexer {
 	isLegacy := strings.TrimSpace(idx.Implementation) == ""
 
@@ -775,6 +798,12 @@ func NormalizeIndexer(idx model.Indexer) model.Indexer {
 	}
 	idx.APIPath = strings.TrimSpace(idx.APIPath)
 	idx.APIKey = strings.TrimSpace(idx.APIKey)
+	idx.HttpProxy = strings.TrimSpace(idx.HttpProxy)
+	if idx.HttpProxy != "" {
+		if _, normProxy, pErr := indexer.NormalizeProxyURL(idx.HttpProxy); pErr == nil {
+			idx.HttpProxy = normProxy
+		}
+	}
 	idx.AdditionalParameters = strings.TrimSpace(idx.AdditionalParameters)
 	idx.DownloadClientID = strings.TrimSpace(idx.DownloadClientID)
 
@@ -786,6 +815,18 @@ func NormalizeIndexer(idx model.Indexer) model.Indexer {
 		switch {
 		case idx.Protocol == "Usenet":
 			idx.Implementation = "Newznab"
+		case strings.Contains(lowerURL, "eztv") && !strings.HasSuffix(lowerURL, ".xml"):
+			idx.Implementation = "EZTV"
+		case strings.Contains(lowerURL, "showrss.info"):
+			idx.Implementation = "ShowRSS"
+		case strings.Contains(lowerURL, "list_movies.json") || strings.Contains(lowerURL, "yts."):
+			idx.Implementation = "YTS"
+		case strings.Contains(lowerURL, "apibay.org"):
+			idx.Implementation = "Apibay"
+		case strings.Contains(lowerURL, "archive.org/advancedsearch"):
+			idx.Implementation = "InternetArchive"
+		case strings.Contains(lowerURL, "bangumi.moe"):
+			idx.Implementation = "BangumiMoe"
 		case strings.Contains(lowerURL, "nyaa.si"):
 			idx.Implementation = "Nyaa"
 		case strings.Contains(lowerURL, "mikanani.me") || strings.Contains(lowerURL, "mikanime.tv"):
@@ -865,7 +906,7 @@ func NormalizeIndexer(idx model.Indexer) model.Indexer {
 		if idx.Protocol != "Usenet" {
 			idx.Protocol = "Torrent"
 		}
-	case "Torznab", "Nyaa", "RSS", "Mikan", "DMHY", "ACGRip", "AnimeTosho":
+	case "Torznab", "Nyaa", "RSS", "Mikan", "DMHY", "ACGRip", "AnimeTosho", "EZTV", "ShowRSS", "YTS", "Apibay", "InternetArchive", "BangumiMoe":
 		idx.Protocol = "Torrent"
 	default:
 		if strings.TrimSpace(idx.Implementation) == "" {
@@ -896,10 +937,8 @@ func NormalizeIndexer(idx model.Indexer) model.Indexer {
 		}
 		if strings.HasSuffix(strings.ToLower(idx.URL), strings.ToLower(idx.APIPath)) {
 			trimmed := strings.TrimRight(idx.URL[:len(idx.URL)-len(idx.APIPath)], "/")
-			if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
-				if u, err := url.Parse(trimmed); err == nil && u.Host != "" {
-					idx.URL = trimmed
-				}
+			if u, err := url.Parse(trimmed); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+				idx.URL = trimmed
 			}
 		}
 	}
@@ -954,7 +993,7 @@ func NormalizeIndexer(idx model.Indexer) model.Indexer {
 	}
 
 	if idx.Status == "" {
-		idx.Status = "online"
+		idx.Status = "unverified"
 	}
 
 	return idx
@@ -995,6 +1034,11 @@ func ResolveIndexerEndpointURL(idx model.Indexer) string {
 
 // TestIndexerConnectivity validates indexer configuration fields and executes a real live HTTP protocol probe.
 func TestIndexerConnectivity(idx model.Indexer) (ok bool, latencyMs int, detail string, resolvedURL string, capabilities []string) {
+	if rawProxy := strings.TrimSpace(idx.HttpProxy); rawProxy != "" {
+		if _, _, pErr := indexer.NormalizeProxyURL(rawProxy); pErr != nil {
+			return false, 0, pErr.Error(), idx.URL, nil
+		}
+	}
 	norm := NormalizeIndexer(idx)
 	resolvedURL = ResolveIndexerEndpointURL(norm)
 
@@ -1003,7 +1047,7 @@ func TestIndexerConnectivity(idx model.Indexer) (ok bool, latencyMs int, detail 
 	}
 	u, err := url.Parse(resolvedURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return false, 0, "服务器地址格式无效，需以 http:// 或 https:// 开头", resolvedURL, nil
+		return false, 0, "服务器地址格式无效，需为有效的 HTTP 或 HTTPS 地址", resolvedURL, nil
 	}
 	if !isDirectFeedImplementation(norm.Implementation, norm.URL) && len(norm.Categories) == 0 && len(norm.AnimeCategories) == 0 {
 		return false, 0, "请至少配置一个标准剧集分类 (5000–5080) 或动漫番剧分类 (5070)", resolvedURL, nil

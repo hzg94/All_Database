@@ -4,6 +4,7 @@ import type {
   AIScanApplyResult,
   AIScanPreviewResult,
   AIScanRequest,
+  AIScanStreamEvent,
   AutomationConfig,
   BootstrapPayload,
   CatalogSeriesItem,
@@ -19,6 +20,9 @@ import type {
   MetadataConfig,
   MetadataSearchResponse,
   MonitorStrategy,
+  PublicIndexerPreset,
+  PublicIndexerProbeOutcome,
+  PublicIndexerProxyScope,
   QualityProfile,
   QualityTier,
   ReleaseCandidate,
@@ -514,6 +518,14 @@ export const api = {
       { method: 'POST' }
     ),
 
+  syncQueue: () =>
+    request<{
+      ok: boolean;
+      syncedCount: number;
+      importedCount: number;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/queue/sync', { method: 'POST' }),
+
   completeQueueImport: (id: string) =>
     request<{ ok: boolean; bootstrap: BootstrapPayload }>(
       `/api/v3/queue/${encodeURIComponent(id)}/import`,
@@ -609,6 +621,46 @@ export const api = {
       bootstrap: BootstrapPayload;
     }>('/api/v3/settings/indexers/test-all', {
       method: 'POST',
+    }),
+
+  listPublicIndexerPresets: () =>
+    request<{
+      ok: boolean;
+      presets: PublicIndexerPreset[];
+    }>('/api/v3/settings/indexers/public-presets'),
+
+  probePublicIndexerPresets: (payload: {
+    presetIds: string[];
+    httpProxy?: string;
+    proxyScope?: PublicIndexerProxyScope;
+  }) =>
+    request<{
+      ok: boolean;
+      onlineCount: number;
+      totalCount: number;
+      outcomes: PublicIndexerProbeOutcome[];
+    }>('/api/v3/settings/indexers/public-presets/probe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  loadPublicIndexerPresets: (payload: {
+    presetIds: string[];
+    httpProxy?: string;
+    proxyScope?: PublicIndexerProxyScope;
+    probeLive?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      addedCount: number;
+      updatedCount: number;
+      onlineCount: number;
+      totalCount: number;
+      outcomes: PublicIndexerProbeOutcome[];
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/settings/indexers/public-presets/load', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   previewIndexer: (id: string, q?: string) => {
@@ -879,6 +931,75 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  streamScanPathsWithAI: async (
+    payload: AIScanRequest,
+    onEvent: (event: AIScanStreamEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const token = getStoredToken();
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      Accept: 'application/x-ndjson',
+    });
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+
+    const res = await fetch('/api/v3/ai/scan/stream', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ...payload, oneByOne: true }),
+      credentials: 'include',
+      signal,
+    });
+
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new ApiError(
+        data.error || `AI 扫描请求失败 (${res.status})`,
+        res.status,
+        data.code,
+        data.totpRequired
+      );
+    }
+
+    if (!res.body) {
+      throw new Error('当前浏览器环境不支持流式响应读取');
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+
+    const flushLine = (rawLine: string) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+      const parsed = JSON.parse(trimmed) as AIScanStreamEvent;
+      onEvent(parsed);
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nlIdx = buffer.indexOf('\n');
+        while (nlIdx !== -1) {
+          const line = buffer.slice(0, nlIdx);
+          buffer = buffer.slice(nlIdx + 1);
+          flushLine(line);
+          nlIdx = buffer.indexOf('\n');
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        flushLine(buffer);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  },
 
   applyAIScan: (payload: AIScanApplyRequest) =>
     request<{

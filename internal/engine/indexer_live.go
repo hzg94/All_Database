@@ -35,7 +35,7 @@ func isLegacyFakeSeedIndexer(idx model.Indexer) bool {
 }
 
 // MigrateLegacyFakeIndexers upgrades prototype fake indexers (.local / fake nyaa torznab / keyless nzbgeek)
-// to real public indexers and purges any leftover prototype fake seed records.
+// ONLY when legacy prototype entries were present, never forcibly refilling an intentionally emptied indexer list.
 func MigrateLegacyFakeIndexers(ws *model.WorkspaceSnapshot) bool {
 	changed := false
 
@@ -50,7 +50,7 @@ func MigrateLegacyFakeIndexers(ws *model.WorkspaceSnapshot) bool {
 		kept = append(kept, NormalizeIndexer(ix))
 	}
 
-	if removedFake || len(kept) == 0 {
+	if removedFake {
 		existingIDs := make(map[string]bool, len(kept))
 		existingURLs := make(map[string]bool, len(kept))
 		for _, k := range kept {
@@ -322,6 +322,9 @@ func SearchLiveReleases(
 			}
 			res, err := indexer.Search(queryCtx, targetIdx, indexer.SearchRequest{
 				Query:      q,
+				Year:       series.Year,
+				MediaType:  series.MediaType,
+				ImdbID:     series.ImdbID,
 				Season:     episode.SeasonNumber,
 				Episode:    episode.EpisodeNumber,
 				SeriesType: series.SeriesType,
@@ -534,8 +537,7 @@ func (s *Service) PreviewIndexer(id, query string) ([]model.ReleaseCandidate, mo
 	return res.Releases, diag, nil
 }
 
-// TestIndexerConfig tests an unsaved draft indexer configuration over real HTTP,
-// falling back to local LAN/demo validation for private or .local hosts when unreachable in offline/sandboxed environments.
+// TestIndexerConfig tests an unsaved draft indexer configuration strictly over real HTTP.
 func (s *Service) TestIndexerConfig(draft model.Indexer) (bool, int, string, string, []string, error) {
 	s.mu.RLock()
 	if draft.ID != "" && draft.APIKey == "" {
@@ -548,15 +550,16 @@ func (s *Service) TestIndexerConfig(draft model.Indexer) (bool, int, string, str
 	}
 	s.mu.RUnlock()
 
+	if strings.TrimSpace(draft.HttpProxy) != "" {
+		if _, _, err := indexer.NormalizeProxyURL(draft.HttpProxy); err != nil {
+			return false, 0, fmt.Sprintf("HTTP 代理地址无效：%v", err), "", nil, nil
+		}
+	}
+
 	norm := NormalizeIndexer(draft)
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	ok, ms, detail, resolvedURL, caps := indexer.TestConnection(ctx, norm)
-	if !ok {
-		if u, parseErr := url.Parse(norm.URL); parseErr == nil && isSimulatedLANHost(u.Hostname()) {
-			ok, ms, detail, resolvedURL, caps = TestIndexerConnectivity(norm)
-		}
-	}
 	return ok, ms, detail, resolvedURL, caps, nil
 }
 
@@ -623,4 +626,228 @@ func (s *Service) TestAllIndexers() (onlineCount int, totalCount int, err error)
 		s.broadcastState("workspace_updated", nil)
 	}
 	return onlineCount, totalCount, err
+}
+
+// ListPublicIndexerPresets returns all built-in real public indexer presets with normalized defaults.
+func (s *Service) ListPublicIndexerPresets() []model.PublicIndexerPreset {
+	presets := store.PublicIndexerPresets()
+	for i := range presets {
+		presets[i].Indexer = NormalizeIndexer(presets[i].Indexer)
+		presets[i].Indexer.Status = "unverified"
+	}
+	return presets
+}
+
+func selectAndPreparePublicPresets(presetIDs []string, httpProxy, proxyScope string, defaultRecommended bool) ([]model.PublicIndexerPreset, error) {
+	trimmedProxy := strings.TrimSpace(httpProxy)
+	scope := strings.ToLower(strings.TrimSpace(proxyScope))
+	if scope == "" {
+		scope = "recommended"
+	}
+	var normalizedProxy string
+	if trimmedProxy != "" && scope != "none" {
+		_, p, err := indexer.NormalizeProxyURL(trimmedProxy)
+		if err != nil {
+			return nil, fmt.Errorf("%w: HTTP 代理地址无效：%v", ErrValidation, err)
+		}
+		normalizedProxy = p
+	}
+
+	allPresets := store.PublicIndexerPresets()
+	wanted := make(map[string]bool, len(presetIDs))
+	for _, id := range presetIDs {
+		if clean := strings.TrimSpace(id); clean != "" {
+			wanted[clean] = true
+		}
+	}
+	if len(wanted) == 0 {
+		if !defaultRecommended {
+			return nil, fmt.Errorf("%w: 请至少勾选一个公开索引源", ErrValidation)
+		}
+		for _, p := range allPresets {
+			if p.Recommended {
+				wanted[p.ID] = true
+			}
+		}
+	}
+
+	selected := make([]model.PublicIndexerPreset, 0, len(wanted))
+	for _, p := range allPresets {
+		if !wanted[p.ID] {
+			continue
+		}
+		ix := NormalizeIndexer(p.Indexer)
+		ix.Status = "unverified"
+		switch scope {
+		case "none":
+			ix.HttpProxy = ""
+		case "all":
+			ix.HttpProxy = normalizedProxy
+		default:
+			if p.NeedsProxy {
+				ix.HttpProxy = normalizedProxy
+			} else {
+				ix.HttpProxy = ""
+			}
+		}
+		p.Indexer = ix
+		selected = append(selected, p)
+	}
+	if len(selected) == 0 {
+		return nil, fmt.Errorf("%w: 未匹配到有效的公开源预设 ID", ErrValidation)
+	}
+	return selected, nil
+}
+
+// ProbePublicIndexerPresets executes concurrent real HTTP handshakes against selected presets without persisting them.
+func (s *Service) ProbePublicIndexerPresets(presetIDs []string, httpProxy, proxyScope string) ([]model.PublicIndexerProbeOutcome, int, error) {
+	selected, err := selectAndPreparePublicPresets(presetIDs, httpProxy, proxyScope, false)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	outcomes := make([]model.PublicIndexerProbeOutcome, len(selected))
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for i, preset := range selected {
+		wg.Add(1)
+		go func(slot int, p model.PublicIndexerPreset) {
+			defer wg.Done()
+			ok, ms, detail, resolvedURL, caps := indexer.TestConnection(ctx, p.Indexer)
+			st := "offline"
+			if ok {
+				st = "online"
+			}
+			outcomes[slot] = model.PublicIndexerProbeOutcome{
+				ID:           p.ID,
+				Name:         p.Indexer.Name,
+				OK:           ok,
+				Status:       st,
+				LatencyMs:    ms,
+				Detail:       detail,
+				ResolvedURL:  resolvedURL,
+				Capabilities: caps,
+			}
+		}(i, preset)
+	}
+	wg.Wait()
+
+	onlineCount := 0
+	for _, o := range outcomes {
+		if o.OK {
+			onlineCount++
+		}
+	}
+	return outcomes, onlineCount, nil
+}
+
+// LoadPublicIndexerPresets imports or updates selected public indexer presets and performs concurrent real HTTP probing.
+func (s *Service) LoadPublicIndexerPresets(presetIDs []string, httpProxy, proxyScope string, probeLive bool) (addedCount int, updatedCount int, onlineCount int, outcomes []model.PublicIndexerProbeOutcome, err error) {
+	selected, err := selectAndPreparePublicPresets(presetIDs, httpProxy, proxyScope, true)
+	if err != nil {
+		return 0, 0, 0, nil, err
+	}
+
+	outcomes = make([]model.PublicIndexerProbeOutcome, len(selected))
+	nowLabel := FormatLocalTimestamp(time.Now())
+
+	if probeLive {
+		ctx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
+		defer cancel()
+		var wg sync.WaitGroup
+		for i := range selected {
+			wg.Add(1)
+			go func(slot int) {
+				defer wg.Done()
+				p := &selected[slot]
+				ok, ms, detail, resolvedURL, caps := indexer.TestConnection(ctx, p.Indexer)
+				if ok {
+					p.Indexer.Status = "online"
+				} else {
+					p.Indexer.Status = "offline"
+				}
+				p.Indexer.LatencyMs = ms
+				p.Indexer.LastCheckedAt = nowLabel
+				p.Indexer.LastMessage = detail
+				outcomes[slot] = model.PublicIndexerProbeOutcome{
+					ID:           p.ID,
+					Name:         p.Indexer.Name,
+					OK:           ok,
+					Status:       p.Indexer.Status,
+					LatencyMs:    ms,
+					Detail:       detail,
+					ResolvedURL:  resolvedURL,
+					Capabilities: caps,
+				}
+			}(i)
+		}
+		wg.Wait()
+	} else {
+		for i := range selected {
+			p := &selected[i]
+			p.Indexer.Status = "unverified"
+			p.Indexer.LatencyMs = 0
+			p.Indexer.LastCheckedAt = ""
+			p.Indexer.LastMessage = "尚未执行握手探测"
+			outcomes[i] = model.PublicIndexerProbeOutcome{
+				ID:     p.ID,
+				Name:   p.Indexer.Name,
+				OK:     false,
+				Status: "unverified",
+				Detail: p.Indexer.LastMessage,
+			}
+		}
+	}
+
+	for _, o := range outcomes {
+		if o.OK {
+			onlineCount++
+		}
+	}
+
+	normURLKey := func(raw string) string {
+		return strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/"))
+	}
+
+	s.mu.Lock()
+	for _, p := range selected {
+		incoming := p.Indexer
+		matchedIdx := -1
+		incomingURL := normURLKey(incoming.URL)
+		for idxPos, existing := range s.state.Workspace.Indexers {
+			if existing.ID == incoming.ID || (incomingURL != "" && normURLKey(existing.URL) == incomingURL) {
+				matchedIdx = idxPos
+				break
+			}
+		}
+		if matchedIdx >= 0 {
+			prev := s.state.Workspace.Indexers[matchedIdx]
+			incoming.ID = prev.ID
+			if prev.DownloadClientID != "" && incoming.DownloadClientID == "" {
+				incoming.DownloadClientID = prev.DownloadClientID
+			}
+			s.state.Workspace.Indexers[matchedIdx] = incoming
+			updatedCount++
+		} else {
+			s.state.Workspace.Indexers = append(s.state.Workspace.Indexers, incoming)
+			addedCount++
+		}
+	}
+	sort.SliceStable(s.state.Workspace.Indexers, func(i, j int) bool {
+		return s.state.Workspace.Indexers[i].Priority < s.state.Workspace.Indexers[j].Priority
+	})
+	s.pushNotificationLocked(
+		"system",
+		"公开索引源导入与真实握手完成",
+		fmt.Sprintf("新增 %d 个、更新 %d 个公开源，真实握手在线 %d/%d 个", addedCount, updatedCount, onlineCount, len(selected)),
+		"",
+	)
+	err = s.persistLocked()
+	s.mu.Unlock()
+	if err == nil {
+		s.broadcastState("workspace_updated", nil)
+	}
+	return addedCount, updatedCount, onlineCount, outcomes, err
 }

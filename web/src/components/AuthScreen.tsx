@@ -5,7 +5,6 @@ import {
   Check,
   Eye,
   EyeOff,
-  KeyRound,
   Lock,
   Mail,
   ShieldCheck,
@@ -97,15 +96,6 @@ export function AuthScreen({
     } finally {
       setSubmitting(false);
     }
-  };
-
-  const fillInitialExample = () => {
-    setError('');
-    setSetupUsername('admin');
-    setSetupDisplayName('林深');
-    setSetupEmail('admin@jumai.local');
-    setSetupPassword('jumai2026');
-    setSetupConfirm('jumai2026');
   };
 
   return (
@@ -454,25 +444,6 @@ export function AuthScreen({
                 <span>{submitting ? '正在创建...' : '完成初始化并进入控制台'}</span>
               </button>
             </form>
-          )}
-
-          {!isInitialized && (
-            <div className="mt-5 pt-4 border-t border-slate-900/10 flex items-center justify-between gap-3">
-              <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
-                <KeyRound
-                  className="h-3.5 w-3.5 text-sky-600 shrink-0"
-                  aria-hidden="true"
-                />
-                <span>快速测试</span>
-              </span>
-              <button
-                type="button"
-                onClick={fillInitialExample}
-                className="glass-control rounded-full px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 transition-colors whitespace-nowrap"
-              >
-                填入示例管理员信息
-              </button>
-            </div>
           )}
         </section>
       </div>

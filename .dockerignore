@@ -7,6 +7,7 @@ bin/
 jumai
 *.exe
 *.test
+**/*_test.go
 *.out
 coverage.txt
 coverage.html

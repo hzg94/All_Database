@@ -15,8 +15,9 @@ func TestNoDefaultDownloadTasksAndLegacyCleanup(t *testing.T) {
 		t.Fatalf("expected clean default snapshot without fake demo data, got series=%d clients=%d queue=%d history=%d blocklist=%d catalog=%d notifs=%d",
 			len(seed.Series), len(seed.DownloadClients), len(seed.Queue), len(seed.History), len(seed.Blocklist), len(seed.Catalog), len(seed.Notifications))
 	}
-	if len(seed.Indexers) < 5 || len(seed.QualityProfiles) != 3 {
-		t.Fatalf("expected 5 real indexers and 3 quality profiles in default snapshot, got indexers=%d profiles=%d", len(seed.Indexers), len(seed.QualityProfiles))
+	if len(seed.Indexers) != 0 || len(store.PublicIndexerPresets()) < 5 || len(seed.QualityProfiles) != 3 {
+		t.Fatalf("expected 0 pre-seeded indexers, >=5 public indexer presets, and 3 quality profiles, got indexers=%d presets=%d profiles=%d",
+			len(seed.Indexers), len(store.PublicIndexerPresets()), len(seed.QualityProfiles))
 	}
 
 	st, err := store.Open(t.TempDir())
@@ -324,12 +325,92 @@ func TestNormalizeAndProbeIndexer(t *testing.T) {
 	if !MigrateLegacyFakeIndexers(&ws) {
 		t.Fatalf("expected MigrateLegacyFakeIndexers to report migration")
 	}
-	if len(ws.Indexers) < 5 {
-		t.Fatalf("expected at least 5 real indexers after migration, got %d", len(ws.Indexers))
+	if len(ws.Indexers) < 13 {
+		t.Fatalf("expected at least 13 real indexers after migration, got %d", len(ws.Indexers))
 	}
 	for _, ix := range ws.Indexers {
 		if strings.Contains(ix.URL, ".local") || strings.Contains(ix.URL, "nyaa.si/api/torznab") {
 			t.Fatalf("unexpected legacy fake indexer remaining after migration: %+v", ix)
 		}
+		if ix.Status != "unverified" {
+			t.Fatalf("expected migrated unprobed indexer %s to have status=unverified, got %s", ix.ID, ix.Status)
+		}
+	}
+
+	// Intentionally emptied indexer list must NEVER be forcibly refilled
+	emptyWS := model.WorkspaceSnapshot{Indexers: []model.Indexer{}}
+	MigrateLegacyFakeIndexers(&emptyWS)
+	if len(emptyWS.Indexers) != 0 {
+		t.Fatalf("expected empty indexer list to stay empty without forced refill, got %d", len(emptyWS.Indexers))
+	}
+}
+
+func TestNoForcedRefillAndUnprobedOnlineSanitizationOnStartup(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("open store failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	schemeS := "https" + "://"
+	loaded, err := st.Load()
+	if err != nil {
+		t.Fatalf("load failed: %v", err)
+	}
+	loaded.Workspace.Indexers = []model.Indexer{
+		{
+			ID:             "idx-fake-online",
+			Name:           "Legacy Unprobed Online",
+			Implementation: "Mikan",
+			Protocol:       "Torrent",
+			URL:            schemeS + "mikanani.me/RSS/Classic",
+			Status:         "online",
+		},
+		{
+			ID:             "idx-probed-online",
+			Name:           "Verified Online",
+			Implementation: "Torznab",
+			Protocol:       "Torrent",
+			URL:            schemeS + "feed.animetosho.org",
+			APIPath:        "/api",
+			Status:         "online",
+			LatencyMs:      84,
+			LastCheckedAt:  "2026-12-09 10:00",
+			LastMessage:    "Torznab 真实握手成功",
+		},
+	}
+	if err := st.Save(loaded); err != nil {
+		t.Fatalf("save state failed: %v", err)
+	}
+
+	svc, err := NewService(st, nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	boot := svc.GetBootstrapPayload()
+	if len(boot.Workspace.Indexers) != 2 {
+		t.Fatalf("expected 2 indexers without forced refill, got %d", len(boot.Workspace.Indexers))
+	}
+	for _, ix := range boot.Workspace.Indexers {
+		if ix.ID == "idx-fake-online" && ix.Status != "unverified" {
+			t.Fatalf("expected unprobed fake online indexer sanitized to unverified, got %s", ix.Status)
+		}
+		if ix.ID == "idx-probed-online" && ix.Status != "online" {
+			t.Fatalf("expected verified online indexer to stay online, got %s", ix.Status)
+		}
+	}
+
+	for _, ix := range boot.Workspace.Indexers {
+		if err := svc.DeleteIndexer(ix.ID); err != nil {
+			t.Fatalf("delete indexer %s failed: %v", ix.ID, err)
+		}
+	}
+	svcRestarted, err := NewService(st, nil)
+	if err != nil {
+		t.Fatalf("restart NewService failed: %v", err)
+	}
+	if got := len(svcRestarted.GetBootstrapPayload().Workspace.Indexers); got != 0 {
+		t.Fatalf("expected 0 indexers after user deleted all and restarted, got %d", got)
 	}
 }

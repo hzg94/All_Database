@@ -40,7 +40,7 @@ const DEFAULT_AI_CONFIG: AIConfig = {
   model: 'gpt-4o-mini',
   httpProxy: '',
   timeoutSeconds: 60,
-  batchSize: 30,
+  batchSize: 1,
   autoScanOnSchedule: false,
   defaultImportMode: 'inplace',
 };
@@ -443,18 +443,18 @@ export function AISettingsPanel({
 
           <label className="block text-xs">
             <span className="text-slate-600 font-medium">
-              单批识别文件数 (Batch Size)
+              单次调用识别文件数（1 = 逐个扫描）
             </span>
             <input
               type="number"
-              min={5}
+              min={1}
               max={80}
               disabled={!isAdmin}
-              value={draft.batchSize ?? 30}
+              value={draft.batchSize ?? 1}
               onChange={(e) =>
                 setDraft({
                   ...draft,
-                  batchSize: Math.max(5, Math.min(80, Number(e.target.value) || 30)),
+                  batchSize: Math.max(1, Math.min(80, Number(e.target.value) || 1)),
                 })
               }
               className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"jumai/internal/ai"
+	"jumai/internal/indexer"
 	"jumai/internal/metadata"
 	"jumai/internal/model"
 	"jumai/internal/security"
@@ -83,6 +86,11 @@ func NewService(st store.Store, hub *sse.Hub) (*Service, error) {
 			migrated = true
 			continue
 		}
+		if q.ExternalID == "" && q.InfoHash == "" && q.SpeedMBps > 0 {
+			q.SpeedMBps = 0
+			q.EtaMinutes = 0
+			migrated = true
+		}
 		cleanedQueue = append(cleanedQueue, q)
 		activeQueueEpisodes[q.EpisodeID] = true
 	}
@@ -119,7 +127,12 @@ func NewService(st store.Store, hub *sse.Hub) (*Service, error) {
 		loaded.Accounts[i].Profile.Sessions = cleanSessions
 	}
 	for i := range loaded.Workspace.Indexers {
-		loaded.Workspace.Indexers[i] = NormalizeIndexer(loaded.Workspace.Indexers[i])
+		normIdx := NormalizeIndexer(loaded.Workspace.Indexers[i])
+		if normIdx.Status == "online" && normIdx.LastCheckedAt == "" && normIdx.LatencyMs == 0 && normIdx.LastMessage == "" {
+			normIdx.Status = "unverified"
+			migrated = true
+		}
+		loaded.Workspace.Indexers[i] = normIdx
 	}
 	for i := range loaded.Workspace.DownloadClients {
 		normDC := NormalizeDownloadClient(loaded.Workspace.DownloadClients[i])
@@ -1896,35 +1909,64 @@ func (s *Service) ListInteractiveReleases(seriesID, episodeID string) ([]model.R
 	return nil, ErrNotFound
 }
 
-func (s *Service) grabReleaseLocked(seriesIdx, seasonIdx, epIdx int, rel model.ReleaseCandidate, clientName string) model.QueueItem {
+func (s *Service) grabReleaseLocked(
+	seriesIdx, seasonIdx, epIdx int,
+	rel model.ReleaseCandidate,
+	client model.DownloadClient,
+	submitted SubmittedDownloadTask,
+) model.QueueItem {
 	ser := &s.state.Workspace.Series[seriesIdx]
 	ep := &ser.Seasons[seasonIdx].Episodes[epIdx]
 
 	nowLabel := FormatLocalTimestamp(time.Now())
-	speed := 24.5
-	qStatus := "downloading"
-	progress := 8.0
-	eta := int(math.Max(1, math.Round((rel.SizeGB*1024)/(speed*60))))
+	qStatus := submitted.Status
+	if qStatus == "" {
+		if client.InitialState == "paused" {
+			qStatus = "paused"
+		} else {
+			qStatus = "downloading"
+		}
+	}
+	sizeGB := submitted.SizeGB
+	if sizeGB <= 0 {
+		sizeGB = rel.SizeGB
+	}
+	infoHash := NormalizeInfoHash(submitted.InfoHash)
+	if infoHash == "" {
+		infoHash = NormalizeInfoHash(rel.InfoHash)
+	}
+	extID := strings.TrimSpace(submitted.ExternalID)
+	if extID == "" {
+		extID = infoHash
+	}
 
 	qItem := model.QueueItem{
-		ID:             security.GenerateID("q"),
-		SeriesID:       ser.ID,
-		SeriesTitle:    ser.Title,
-		EpisodeID:      ep.ID,
-		SeasonNumber:   ep.SeasonNumber,
-		EpisodeNumber:  ep.EpisodeNumber,
-		EpisodeTitle:   ep.Title,
-		ReleaseTitle:   rel.Title,
-		Quality:        rel.Quality,
-		Protocol:       rel.Protocol,
-		Indexer:        rel.Indexer,
-		DownloadClient: clientName,
-		SizeGB:         rel.SizeGB,
-		Progress:       progress,
-		SpeedMBps:      speed,
-		EtaMinutes:     eta,
-		Status:         qStatus,
-		AddedAt:        nowLabel,
+		ID:               security.GenerateID("q"),
+		SeriesID:         ser.ID,
+		SeriesTitle:      ser.Title,
+		EpisodeID:        ep.ID,
+		SeasonNumber:     ep.SeasonNumber,
+		EpisodeNumber:    ep.EpisodeNumber,
+		EpisodeTitle:     ep.Title,
+		ReleaseTitle:     rel.Title,
+		Quality:          rel.Quality,
+		Protocol:         normalizeReleaseProtocol(rel.Protocol),
+		Indexer:          rel.Indexer,
+		DownloadClient:   client.Name,
+		DownloadClientID: client.ID,
+		ExternalID:       extID,
+		InfoHash:         infoHash,
+		MagnetURL:        strings.TrimSpace(rel.MagnetURL),
+		DownloadURL:      strings.TrimSpace(rel.DownloadURL),
+		ContentPath:      strings.TrimSpace(submitted.ContentPath),
+		SavePath:         strings.TrimSpace(submitted.SavePath),
+		ClientState:      strings.TrimSpace(submitted.ClientState),
+		SizeGB:           sizeGB,
+		Progress:         submitted.Progress,
+		SpeedMBps:        submitted.SpeedMBps,
+		EtaMinutes:       submitted.EtaMinutes,
+		Status:           qStatus,
+		AddedAt:          nowLabel,
 	}
 
 	// Replace any existing queue item for the same episode
@@ -1938,6 +1980,15 @@ func (s *Service) grabReleaseLocked(seriesIdx, seasonIdx, epIdx int, rel model.R
 	s.state.Workspace.Queue = filteredQ
 	ep.Status = model.EpisodeDownloading
 
+	detail := fmt.Sprintf("从 %s 抓取资源并真实推送至 %s", rel.Indexer, client.Name)
+	if extID != "" {
+		shortID := extID
+		if len(shortID) > 12 {
+			shortID = shortID[:12]
+		}
+		detail = fmt.Sprintf("从 %s 抓取资源并真实推送至 %s (任务标识 %s)", rel.Indexer, client.Name, shortID)
+	}
+
 	hist := model.HistoryRecord{
 		ID:             security.GenerateID("hist"),
 		SeriesID:       ser.ID,
@@ -1949,9 +2000,9 @@ func (s *Service) grabReleaseLocked(seriesIdx, seasonIdx, epIdx int, rel model.R
 		Quality:        rel.Quality,
 		SourceTitle:    rel.Title,
 		Indexer:        rel.Indexer,
-		DownloadClient: clientName,
+		DownloadClient: client.Name,
 		Timestamp:      nowLabel,
-		Details:        fmt.Sprintf("从 %s 抓取资源并推送至 %s", rel.Indexer, clientName),
+		Details:        detail,
 	}
 	s.state.Workspace.History = append([]model.HistoryRecord{hist}, s.state.Workspace.History...)
 
@@ -1959,7 +2010,7 @@ func (s *Service) grabReleaseLocked(seriesIdx, seasonIdx, epIdx int, rel model.R
 	s.pushNotificationLocked(
 		"grab",
 		fmt.Sprintf("已抓取《%s》%s", ser.Title, code),
-		fmt.Sprintf("%s (%s) 已推送至 %s", rel.Title, rel.Quality, clientName),
+		fmt.Sprintf("%s (%s) 已通过 RPC 推送至 %s", rel.Title, rel.Quality, client.Name),
 		ser.ID,
 	)
 	return qItem
@@ -1997,9 +2048,17 @@ func (s *Service) GrabRelease(seriesID, episodeID string, rel model.ReleaseCandi
 		return model.QueueItem{}, err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	submitCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	submitted, err := SubmitDownloadTask(submitCtx, client, rel, seriesType)
+	cancel()
+	if err != nil {
+		return model.QueueItem{}, err
+	}
 
+	var postCleanup *postImportClientCleanup
+	s.mu.Lock()
+	var createdQ model.QueueItem
+	recorded := false
 	for i := range s.state.Workspace.Series {
 		if s.state.Workspace.Series[i].ID != seriesID {
 			continue
@@ -2007,17 +2066,37 @@ func (s *Service) GrabRelease(seriesID, episodeID string, rel model.ReleaseCandi
 		for j := range s.state.Workspace.Series[i].Seasons {
 			for k := range s.state.Workspace.Series[i].Seasons[j].Episodes {
 				if s.state.Workspace.Series[i].Seasons[j].Episodes[k].ID == episodeID {
-					q := s.grabReleaseLocked(i, j, k, rel, client.Name)
-					if err := s.persistLocked(); err != nil {
-						return model.QueueItem{}, err
+					createdQ = s.grabReleaseLocked(i, j, k, rel, client, submitted)
+					recorded = true
+					if createdQ.Status == "completed" && s.state.Workspace.Automation.AutoImportCompleted {
+						if cleanup, _, impErr := s.importQueueItemPhysicalLocked(createdQ.ID); impErr == nil {
+							postCleanup = cleanup
+						}
 					}
-					s.broadcastState("workspace_updated", map[string]any{"grabbed": q.ID})
-					return q, nil
+					break
 				}
 			}
+			if recorded {
+				break
+			}
 		}
+		break
 	}
-	return model.QueueItem{}, ErrNotFound
+	if !recorded {
+		s.mu.Unlock()
+		return model.QueueItem{}, ErrNotFound
+	}
+	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
+		return model.QueueItem{}, err
+	}
+	s.mu.Unlock()
+
+	if postCleanup != nil {
+		postCleanup.run()
+	}
+	s.broadcastState("workspace_updated", map[string]any{"grabbed": createdQ.ID})
+	return createdQ, nil
 }
 
 type episodeSearchTarget struct {
@@ -2091,6 +2170,15 @@ func (s *Service) autoSearchSingleTarget(target episodeSearchTarget, probedProto
 			continue
 		}
 
+		submitCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		submitted, submitErr := SubmitDownloadTask(submitCtx, client, c, serCopy.SeriesType)
+		cancel()
+		if submitErr != nil {
+			lastClientErr = submitErr
+			continue
+		}
+
+		var postCleanup *postImportClientCleanup
 		s.mu.Lock()
 		grabbedNow := false
 		for i := range s.state.Workspace.Series {
@@ -2101,8 +2189,13 @@ func (s *Service) autoSearchSingleTarget(target episodeSearchTarget, probedProto
 				for k := range s.state.Workspace.Series[i].Seasons[j].Episodes {
 					ep := &s.state.Workspace.Series[i].Seasons[j].Episodes[k]
 					if ep.ID == target.episodeID && ep.Status != model.EpisodeUpcoming && ep.Status != model.EpisodeDownloading {
-						s.grabReleaseLocked(i, j, k, c, client.Name)
+						q := s.grabReleaseLocked(i, j, k, c, client, submitted)
 						grabbedNow = true
+						if q.Status == "completed" && s.state.Workspace.Automation.AutoImportCompleted {
+							if cleanup, _, impErr := s.importQueueItemPhysicalLocked(q.ID); impErr == nil {
+								postCleanup = cleanup
+							}
+						}
 						break
 					}
 				}
@@ -2119,6 +2212,9 @@ func (s *Service) autoSearchSingleTarget(target episodeSearchTarget, probedProto
 			}
 		}
 		s.mu.Unlock()
+		if postCleanup != nil {
+			postCleanup.run()
+		}
 		if grabbedNow {
 			return true, c.Title, nil, true
 		}
@@ -2295,7 +2391,53 @@ func (s *Service) SearchAllCutoffUnmet() (int, error) {
 	return s.searchAndGrabEpisodes(targets)
 }
 
-func (s *Service) completeQueueImportLocked(queueID string) (bool, string) {
+func resolveClientForQueueItem(clients []model.DownloadClient, q model.QueueItem) (model.DownloadClient, bool) {
+	wantProto := normalizeReleaseProtocol(q.Protocol)
+	if q.DownloadClientID != "" {
+		for _, raw := range clients {
+			if raw.ID == q.DownloadClientID {
+				return NormalizeDownloadClient(raw), true
+			}
+		}
+	}
+	if q.DownloadClient != "" {
+		for _, raw := range clients {
+			if strings.EqualFold(strings.TrimSpace(raw.Name), strings.TrimSpace(q.DownloadClient)) {
+				return NormalizeDownloadClient(raw), true
+			}
+		}
+	}
+	_, protoMatched := filterDownloadClientsForProtocol(clients, wantProto)
+	if len(protoMatched) > 0 {
+		for _, c := range protoMatched {
+			if c.Status == "online" {
+				return c, true
+			}
+		}
+		return protoMatched[0], true
+	}
+	return model.DownloadClient{}, false
+}
+
+type postImportClientCleanup struct {
+	client      model.DownloadClient
+	externalID  string
+	infoHash    string
+	deleteFiles bool
+}
+
+func (c *postImportClientCleanup) run() {
+	if c == nil || (c.externalID == "" && c.infoHash == "") {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	_ = RemoveDownloadTask(ctx, c.client, c.externalID, c.infoHash, c.deleteFiles)
+}
+
+// importQueueItemPhysicalLocked locates the real downloaded video on disk, hardlinks/copies/moves it (plus sidecar subtitles)
+// into the series root folder using the configured naming template, and updates library state.
+func (s *Service) importQueueItemPhysicalLocked(queueID string) (*postImportClientCleanup, string, error) {
 	qIdx := -1
 	for i, q := range s.state.Workspace.Queue {
 		if q.ID == queueID {
@@ -2304,91 +2446,209 @@ func (s *Service) completeQueueImportLocked(queueID string) (bool, string) {
 		}
 	}
 	if qIdx == -1 {
-		return false, ""
+		return nil, "", ErrNotFound
 	}
 	item := s.state.Workspace.Queue[qIdx]
 
-	// Remove from queue
-	s.state.Workspace.Queue = append(s.state.Workspace.Queue[:qIdx], s.state.Workspace.Queue[qIdx+1:]...)
+	dc, hasClient := resolveClientForQueueItem(s.state.Workspace.DownloadClients, item)
 
-	nowLabel := FormatLocalTimestamp(time.Now())
-	grp := ExtractReleaseGroup(item.ReleaseTitle)
-
+	sIdx, seaIdx, epIdx := -1, -1, -1
 	for i := range s.state.Workspace.Series {
 		if s.state.Workspace.Series[i].ID != item.SeriesID {
 			continue
 		}
-		ser := &s.state.Workspace.Series[i]
-		for j := range ser.Seasons {
-			for k := range ser.Seasons[j].Episodes {
-				ep := &ser.Seasons[j].Episodes[k]
-				if ep.ID != item.EpisodeID {
-					continue
+		sIdx = i
+		for j := range s.state.Workspace.Series[i].Seasons {
+			for k := range s.state.Workspace.Series[i].Seasons[j].Episodes {
+				if s.state.Workspace.Series[i].Seasons[j].Episodes[k].ID == item.EpisodeID {
+					seaIdx = j
+					epIdx = k
+					break
 				}
-				isUpgrade := ep.Quality != "" && model.QualityRank[item.Quality] > model.QualityRank[ep.Quality]
-				oldQuality := ep.Quality
-				oldSize := ep.SizeGB
-
-				folderPath, fileName, fullPath := BuildEpisodeFilePath(*ser, *ep, item.Quality, grp, item.ReleaseTitle, s.state.Workspace.Naming)
-
-				ep.Status = model.EpisodeDownloaded
-				ep.Quality = item.Quality
-				ep.SizeGB = item.SizeGB
-				ep.ReleaseGroup = grp
-				ep.FilePath = fullPath
-
-				// Adjust simulated disk space
-				deltaGB := item.SizeGB - oldSize
-				for rfIdx := range s.state.Workspace.RootFolders {
-					if s.state.Workspace.RootFolders[rfIdx].Path == ser.RootFolder && s.state.Workspace.RootFolders[rfIdx].IsSimulated {
-						nextFree := math.Max(0, s.state.Workspace.RootFolders[rfIdx].FreeSpaceGB-deltaGB)
-						s.state.Workspace.RootFolders[rfIdx].FreeSpaceGB = math.Round(nextFree*100) / 100
-					}
-				}
-
-				evtType := model.HistoryImported
-				detail := fmt.Sprintf("下载完成，已重命名为 %s 并入库至 %s", fileName, folderPath)
-				ntfCat := "import"
-				ntfTitle := fmt.Sprintf("《%s》%s 已入库", ser.Title, FormatEpisodeCode(ep.SeasonNumber, ep.EpisodeNumber))
-				if isUpgrade {
-					evtType = model.HistoryUpgraded
-					detail = fmt.Sprintf("画质洗版升级 (%s → %s)，已重命名入库至 %s", oldQuality, item.Quality, folderPath)
-					ntfCat = "upgrade"
-					ntfTitle = fmt.Sprintf("《%s》%s 画质升级完成", ser.Title, FormatEpisodeCode(ep.SeasonNumber, ep.EpisodeNumber))
-				}
-
-				hist := model.HistoryRecord{
-					ID:             security.GenerateID("hist"),
-					SeriesID:       ser.ID,
-					SeriesTitle:    ser.Title,
-					SeasonNumber:   ep.SeasonNumber,
-					EpisodeNumber:  ep.EpisodeNumber,
-					EpisodeTitle:   ep.Title,
-					EventType:      evtType,
-					Quality:        item.Quality,
-					SourceTitle:    item.ReleaseTitle,
-					DownloadClient: item.DownloadClient,
-					Timestamp:      nowLabel,
-					Details:        detail,
-				}
-				s.state.Workspace.History = append([]model.HistoryRecord{hist}, s.state.Workspace.History...)
-				s.pushNotificationLocked(ntfCat, ntfTitle, detail, ser.ID)
-				return true, fullPath
+			}
+			if seaIdx != -1 {
+				break
 			}
 		}
+		break
 	}
-	return true, ""
+	if sIdx == -1 || seaIdx == -1 || epIdx == -1 {
+		// Orphaned queue item whose series/episode was deleted
+		s.state.Workspace.Queue = append(s.state.Workspace.Queue[:qIdx], s.state.Workspace.Queue[qIdx+1:]...)
+		return nil, "", nil
+	}
+
+	ser := &s.state.Workspace.Series[sIdx]
+	ep := &ser.Seasons[seaIdx].Episodes[epIdx]
+
+	if strings.TrimSpace(ser.RootFolder) == "" {
+		return nil, "", fmt.Errorf("%w: 剧集《%s》尚未配置媒体库存储根目录，无法归档入库", ErrValidation, ser.Title)
+	}
+
+	srcVideoPath, resolveErr := ResolveCompletedVideoFile(dc, item, *ser, *ep)
+	if resolveErr != nil {
+		if item.Progress < 99.9 && item.Status != "completed" {
+			return nil, "", fmt.Errorf("%w: 任务在 %s 中尚未下载完成（当前真实进度 %.1f%%），请等待下载 100%% 完成后再入库", ErrValidation, item.DownloadClient, item.Progress)
+		}
+		return nil, "", resolveErr
+	}
+
+	grp := ExtractReleaseGroup(item.ReleaseTitle)
+	if grp == "" || grp == "AUTO" || grp == "WEB" {
+		if fileGrp := indexer.ExtractReleaseGroup(filepath.Base(srcVideoPath)); fileGrp != "" && fileGrp != "WEB" {
+			grp = fileGrp
+		}
+	}
+	qual := item.Quality
+	if qual == "" {
+		qual = indexer.ParseQuality(filepath.Base(srcVideoPath))
+	}
+
+	naming, _ := NormalizeNamingConfig(s.state.Workspace.Naming, false)
+	folderPath, fileName, dstFullPath := BuildEpisodeFilePathWithExt(
+		*ser,
+		*ep,
+		qual,
+		grp,
+		filepath.Base(srcVideoPath),
+		filepath.Ext(srcVideoPath),
+		naming,
+	)
+
+	moveSource := hasClient && dc.RemoveCompletedDownloads
+	stopCleanupDir := ""
+	if hasClient && dc.SavePath != "" {
+		stopCleanupDir = MapDownloadClientPath(dc, dc.SavePath)
+	} else if item.SavePath != "" {
+		stopCleanupDir = MapDownloadClientPath(dc, item.SavePath)
+	}
+
+	methodUsed, sidecarsMoved, fileBytes, impErr := ImportCompletedVideoAndSidecars(
+		srcVideoPath,
+		dstFullPath,
+		moveSource,
+		naming.RenameSidecarFiles,
+		stopCleanupDir,
+	)
+	if impErr != nil {
+		return nil, "", impErr
+	}
+
+	oldFilePath := strings.TrimSpace(ep.FilePath)
+	isUpgrade := ep.Quality != "" && model.QualityRank[qual] > model.QualityRank[ep.Quality]
+	oldQuality := ep.Quality
+	if oldFilePath != "" && filepath.Clean(oldFilePath) != filepath.Clean(dstFullPath) {
+		_ = os.Remove(oldFilePath)
+	}
+
+	realSizeGB := computeFileSizeGB(fileBytes)
+	if realSizeGB <= 0 {
+		realSizeGB = item.SizeGB
+	}
+
+	// Remove completed item from queue
+	s.state.Workspace.Queue = append(s.state.Workspace.Queue[:qIdx], s.state.Workspace.Queue[qIdx+1:]...)
+
+	nowLabel := FormatLocalTimestamp(time.Now())
+	ep.Status = model.EpisodeDownloaded
+	ep.Quality = qual
+	ep.SizeGB = realSizeGB
+	ep.ReleaseGroup = grp
+	ep.FilePath = dstFullPath
+	ep.ManualInPlace = false
+	ser.LastRefreshedAt = nowLabel
+
+	// Refresh physical Statfs disk capacity on all root folders
+	for i := range s.state.Workspace.RootFolders {
+		s.state.Workspace.RootFolders[i] = ProbeRootFolder(s.state.Workspace.RootFolders[i], s.state.Workspace.Series)
+	}
+
+	sidecarNote := ""
+	if sidecarsMoved > 0 {
+		sidecarNote = fmt.Sprintf("（同步归档 %d 个外挂字幕/NFO）", sidecarsMoved)
+	}
+
+	evtType := model.HistoryImported
+	detail := fmt.Sprintf("下载完成，已通过%s重命名为 %s 并归档至 %s%s", methodUsed, fileName, folderPath, sidecarNote)
+	ntfCat := "import"
+	ntfTitle := fmt.Sprintf("《%s》%s 已真实入库", ser.Title, FormatEpisodeCode(ep.SeasonNumber, ep.EpisodeNumber))
+	if isUpgrade {
+		evtType = model.HistoryUpgraded
+		detail = fmt.Sprintf("画质洗版升级 (%s → %s)，已通过%s重命名入库至 %s%s", oldQuality, qual, methodUsed, folderPath, sidecarNote)
+		ntfCat = "upgrade"
+		ntfTitle = fmt.Sprintf("《%s》%s 画质升级完成", ser.Title, FormatEpisodeCode(ep.SeasonNumber, ep.EpisodeNumber))
+	}
+
+	hist := model.HistoryRecord{
+		ID:             security.GenerateID("hist"),
+		SeriesID:       ser.ID,
+		SeriesTitle:    ser.Title,
+		SeasonNumber:   ep.SeasonNumber,
+		EpisodeNumber:  ep.EpisodeNumber,
+		EpisodeTitle:   ep.Title,
+		EventType:      evtType,
+		Quality:        qual,
+		SourceTitle:    item.ReleaseTitle,
+		Indexer:        item.Indexer,
+		DownloadClient: item.DownloadClient,
+		Timestamp:      nowLabel,
+		Details:        detail,
+	}
+	s.state.Workspace.History = append([]model.HistoryRecord{hist}, s.state.Workspace.History...)
+	s.pushNotificationLocked(ntfCat, ntfTitle, detail, ser.ID)
+
+	var cleanup *postImportClientCleanup
+	if hasClient && dc.RemoveCompletedDownloads && (item.ExternalID != "" || item.InfoHash != "") {
+		cleanup = &postImportClientCleanup{
+			client:      dc,
+			externalID:  item.ExternalID,
+			infoHash:    item.InfoHash,
+			deleteFiles: true,
+		}
+	}
+	return cleanup, dstFullPath, nil
 }
 
 func (s *Service) CompleteQueueImport(queueID string) error {
+	// Poll live download client state first so ContentPath / Progress are up to date
+	_, _, _ = s.syncDownloadQueueInternal(false)
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	ok, _ := s.completeQueueImportLocked(queueID)
-	if !ok {
+	// Check if queueID still exists
+	exists := false
+	for _, q := range s.state.Workspace.Queue {
+		if q.ID == queueID {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		s.mu.Unlock()
 		return ErrNotFound
 	}
-	if err := s.persistLocked(); err != nil {
+
+	cleanup, _, err := s.importQueueItemPhysicalLocked(queueID)
+	if err != nil {
+		// Persist the diagnostic error message onto the queue item for UI visibility
+		for i := range s.state.Workspace.Queue {
+			if s.state.Workspace.Queue[i].ID == queueID {
+				s.state.Workspace.Queue[i].ErrorMessage = trimValidationPrefix(err.Error())
+				break
+			}
+		}
+		_ = s.persistLocked()
+		s.mu.Unlock()
+		s.broadcastState("queue_progress", s.state.Workspace.Queue)
 		return err
+	}
+	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	s.mu.Unlock()
+
+	if cleanup != nil {
+		cleanup.run()
 	}
 	s.broadcastState("workspace_updated", map[string]any{"imported": queueID})
 	return nil
@@ -2398,17 +2658,14 @@ func (s *Service) ToggleQueuePause(queueID string) error {
 	s.mu.RLock()
 	var (
 		found      bool
-		curStatus  string
-		protocol   string
-		indexer    string
+		qCopy      model.QueueItem
 		seriesType model.SeriesType
+		clients    []model.DownloadClient
 	)
 	for _, q := range s.state.Workspace.Queue {
 		if q.ID == queueID {
 			found = true
-			curStatus = q.Status
-			protocol = q.Protocol
-			indexer = q.Indexer
+			qCopy = q
 			for _, ser := range s.state.Workspace.Series {
 				if ser.ID == q.SeriesID {
 					seriesType = ser.SeriesType
@@ -2418,48 +2675,100 @@ func (s *Service) ToggleQueuePause(queueID string) error {
 			break
 		}
 	}
+	clients = append([]model.DownloadClient(nil), s.state.Workspace.DownloadClients...)
 	s.mu.RUnlock()
 	if !found {
 		return ErrNotFound
 	}
 
-	var resumedClientName string
-	if curStatus == "paused" || curStatus == "queued" {
-		client, err := s.ensureOnlineDownloadClient(protocol, seriesType, indexer, true)
+	wantResume := qCopy.Status == "paused" || qCopy.Status == "queued"
+	var targetClient model.DownloadClient
+	if wantResume {
+		// Verify an enabled online client is available for this protocol
+		onlineClient, err := s.ensureOnlineDownloadClient(qCopy.Protocol, seriesType, qCopy.Indexer, true)
 		if err != nil {
 			return err
 		}
-		resumedClientName = client.Name
+		if bound, ok := resolveClientForQueueItem(clients, qCopy); ok && bound.Enabled && bound.Protocol == normalizeReleaseProtocol(qCopy.Protocol) {
+			targetClient = bound
+		} else {
+			targetClient = onlineClient
+		}
+	} else {
+		bound, ok := resolveClientForQueueItem(clients, qCopy)
+		if !ok || !bound.Enabled {
+			return fmt.Errorf("%w: 关联的下载客户端未启用或不存在，无法暂停远端任务", ErrValidation)
+		}
+		targetClient = bound
+	}
+
+	if qCopy.ExternalID != "" || qCopy.InfoHash != "" {
+		rpcCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		err := SetDownloadTaskPaused(rpcCtx, targetClient, qCopy.ExternalID, qCopy.InfoHash, !wantResume)
+		cancel()
+		if err != nil {
+			return err
+		}
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.state.Workspace.Queue {
 		if s.state.Workspace.Queue[i].ID == queueID {
 			q := &s.state.Workspace.Queue[i]
-			if q.Status == "paused" || q.Status == "queued" {
-				if resumedClientName != "" {
-					q.DownloadClient = resumedClientName
-				}
+			if wantResume {
+				q.DownloadClient = targetClient.Name
+				q.DownloadClientID = targetClient.ID
 				q.Status = "downloading"
-				q.SpeedMBps = 22.8
-				remGB := q.SizeGB * (100 - q.Progress) / 100
-				q.EtaMinutes = int(math.Max(1, math.Round((remGB*1024)/(22.8*60))))
+				q.ErrorMessage = ""
 			} else {
 				q.Status = "paused"
 				q.SpeedMBps = 0
+				q.EtaMinutes = 0
 			}
 			if err := s.persistLocked(); err != nil {
+				s.mu.Unlock()
 				return err
 			}
-			s.broadcastState("queue_progress", s.state.Workspace.Queue)
+			queueSnap := append([]model.QueueItem(nil), s.state.Workspace.Queue...)
+			s.mu.Unlock()
+			s.broadcastState("queue_progress", queueSnap)
 			return nil
 		}
 	}
+	s.mu.Unlock()
 	return ErrNotFound
 }
 
 func (s *Service) RemoveQueueItem(queueID string, addToBlocklist bool) error {
+	s.mu.RLock()
+	var (
+		found   bool
+		qCopy   model.QueueItem
+		clients []model.DownloadClient
+	)
+	for _, q := range s.state.Workspace.Queue {
+		if q.ID == queueID {
+			found = true
+			qCopy = q
+			break
+		}
+	}
+	clients = append([]model.DownloadClient(nil), s.state.Workspace.DownloadClients...)
+	s.mu.RUnlock()
+	if !found {
+		return ErrNotFound
+	}
+
+	// Remove task from remote download client over real RPC before purging local queue entry
+	if (qCopy.ExternalID != "" || qCopy.InfoHash != "") {
+		if dc, ok := resolveClientForQueueItem(clients, qCopy); ok && dc.Enabled {
+			deleteFiles := dc.RemoveFailedDownloads || addToBlocklist || qCopy.Status != "completed"
+			rpcCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			_ = RemoveDownloadTask(rpcCtx, dc, qCopy.ExternalID, qCopy.InfoHash, deleteFiles)
+			cancel()
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -2492,9 +2801,9 @@ func (s *Service) RemoveQueueItem(queueID string, addToBlocklist bool) error {
 		s.state.Workspace.Blocklist = append([]model.BlocklistItem{blk}, s.state.Workspace.Blocklist...)
 	}
 
-	details := "已手动取消下载任务"
+	details := fmt.Sprintf("已取消下载任务并同步通知 %s 移除远端队列", item.DownloadClient)
 	if addToBlocklist {
-		details = "已从队列移除并加入黑名单"
+		details = fmt.Sprintf("已从 %s 移除远端任务并加入黑名单", item.DownloadClient)
 	}
 	hist := model.HistoryRecord{
 		ID:             security.GenerateID("hist"),
@@ -2520,7 +2829,7 @@ func (s *Service) RemoveQueueItem(queueID string, addToBlocklist bool) error {
 			for k := range s.state.Workspace.Series[i].Seasons[j].Episodes {
 				ep := &s.state.Workspace.Series[i].Seasons[j].Episodes[k]
 				if ep.ID == item.EpisodeID && ep.Status == model.EpisodeDownloading {
-					if ep.Quality != "" {
+					if ep.FilePath != "" || ep.Quality != "" {
 						ep.Status = model.EpisodeDownloaded
 					} else {
 						ep.Status = model.EpisodeMissing
@@ -2616,64 +2925,305 @@ func (s *Service) ClearBlocklist() error {
 	return nil
 }
 
-// TickQueueSimulation advances active downloading queue items when AutoDownloadSimulation is enabled.
-func (s *Service) TickQueueSimulation() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if !s.state.Workspace.Automation.AutoDownloadSimulation || len(s.state.Workspace.Queue) == 0 {
-		return
+func matchLiveDownloadTask(q model.QueueItem, tasks []LiveDownloadTask) (LiveDownloadTask, bool) {
+	wantExt := strings.ToLower(strings.TrimSpace(q.ExternalID))
+	wantHash := NormalizeInfoHash(q.InfoHash)
+	if wantHash == "" && len(wantExt) == 40 {
+		wantHash = wantExt
 	}
 
+	if wantExt != "" {
+		for _, t := range tasks {
+			if strings.EqualFold(strings.TrimSpace(t.ExternalID), wantExt) ||
+				(t.PreviousExternalID != "" && strings.EqualFold(strings.TrimSpace(t.PreviousExternalID), wantExt)) {
+				return t, true
+			}
+		}
+	}
+	if wantHash != "" {
+		for _, t := range tasks {
+			if NormalizeInfoHash(t.InfoHash) == wantHash || strings.EqualFold(strings.TrimSpace(t.ExternalID), wantHash) {
+				return t, true
+			}
+		}
+	}
+
+	wantTitle := strings.ToLower(strings.TrimSpace(q.ReleaseTitle))
+	if wantTitle != "" {
+		for _, t := range tasks {
+			tn := strings.ToLower(strings.TrimSpace(t.Name))
+			if tn == "" {
+				continue
+			}
+			if tn == wantTitle || strings.TrimSuffix(tn, filepath.Ext(tn)) == strings.TrimSuffix(wantTitle, filepath.Ext(wantTitle)) {
+				return t, true
+			}
+		}
+	}
+	return LiveDownloadTask{}, false
+}
+
+// SyncDownloadQueue polls all active download clients over real RPC, updates live progress/speed/paths,
+// and triggers physical file hardlink/move import when tasks complete and AutoImportCompleted is enabled.
+func (s *Service) SyncDownloadQueue() (syncedCount int, importedCount int, err error) {
+	return s.syncDownloadQueueInternal(true)
+}
+
+func (s *Service) syncDownloadQueueInternal(allowAutoImport bool) (syncedCount int, importedCount int, err error) {
+	s.mu.RLock()
+	if len(s.state.Workspace.Queue) == 0 {
+		s.mu.RUnlock()
+		return 0, 0, nil
+	}
+	queueSnap := append([]model.QueueItem(nil), s.state.Workspace.Queue...)
+	clientsSnap := append([]model.DownloadClient(nil), s.state.Workspace.DownloadClients...)
+	autoImport := allowAutoImport && s.state.Workspace.Automation.AutoImportCompleted
+	s.mu.RUnlock()
+
+	type clientPollGroup struct {
+		client model.DownloadClient
+		items  []model.QueueItem
+	}
+	groups := make(map[string]*clientPollGroup)
+	for _, q := range queueSnap {
+		dc, ok := resolveClientForQueueItem(clientsSnap, q)
+		if !ok || !dc.Enabled {
+			continue
+		}
+		key := dc.ID
+		if key == "" {
+			key = dc.Name
+		}
+		grp, exists := groups[key]
+		if !exists {
+			grp = &clientPollGroup{client: dc}
+			groups[key] = grp
+		}
+		grp.items = append(grp.items, q)
+	}
+
+	type pollResult struct {
+		tasks []LiveDownloadTask
+		err   error
+	}
+	results := make(map[string]pollResult, len(groups))
+	if len(groups) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+		var wg sync.WaitGroup
+		var resMu sync.Mutex
+		for key, grp := range groups {
+			wg.Add(1)
+			go func(k string, g *clientPollGroup) {
+				defer wg.Done()
+				tasks, qErr := QueryDownloadClientTasks(ctx, g.client, g.items)
+				resMu.Lock()
+				results[k] = pollResult{tasks: tasks, err: qErr}
+				resMu.Unlock()
+			}(key, grp)
+		}
+		wg.Wait()
+		cancel()
+	}
+
+	var cleanups []*postImportClientCleanup
+	s.mu.Lock()
 	changed := false
-	toImport := []string{}
+	statusChanged := false
+	toAutoImport := make([]string, 0)
 
 	for i := range s.state.Workspace.Queue {
 		q := &s.state.Workspace.Queue[i]
-		if q.Status != "downloading" {
+		dc, ok := resolveClientForQueueItem(s.state.Workspace.DownloadClients, *q)
+		if !ok || !dc.Enabled {
+			if q.Status == "downloading" || q.SpeedMBps != 0 {
+				q.Status = "paused"
+				q.SpeedMBps = 0
+				q.EtaMinutes = 0
+				q.ErrorMessage = "关联的下载客户端已停用或被移除"
+				changed = true
+				statusChanged = true
+			}
 			continue
 		}
-		if !s.hasOnlineEnabledClientLocked(q.Protocol) {
-			q.Status = "paused"
-			q.SpeedMBps = 0
-			q.EtaMinutes = 0
+
+		key := dc.ID
+		if key == "" {
+			key = dc.Name
+		}
+		pr, polled := results[key]
+		if !polled {
+			continue
+		}
+		if pr.err != nil {
+			errMsg := fmt.Sprintf("同步 %s 队列失败：%s", dc.Name, trimValidationPrefix(pr.err.Error()))
+			if q.Status == "downloading" || q.SpeedMBps != 0 || q.ErrorMessage != errMsg {
+				if q.Status == "downloading" {
+					q.Status = "paused"
+					statusChanged = true
+				}
+				q.SpeedMBps = 0
+				q.EtaMinutes = 0
+				q.ErrorMessage = errMsg
+				changed = true
+			}
+			continue
+		}
+
+		live, matched := matchLiveDownloadTask(*q, pr.tasks)
+		if !matched {
+			// Check if file already finished on disk (e.g. client auto-removed torrent after completion)
+			if q.ContentPath != "" || q.SavePath != "" {
+				var serMatch *model.Series
+				var epMatch *model.Episode
+				for si := range s.state.Workspace.Series {
+					if s.state.Workspace.Series[si].ID == q.SeriesID {
+						serMatch = &s.state.Workspace.Series[si]
+						for sj := range serMatch.Seasons {
+							for sk := range serMatch.Seasons[sj].Episodes {
+								if serMatch.Seasons[sj].Episodes[sk].ID == q.EpisodeID {
+									epMatch = &serMatch.Seasons[sj].Episodes[sk]
+								}
+							}
+						}
+					}
+				}
+				if serMatch != nil && epMatch != nil {
+					if _, rErr := ResolveCompletedVideoFile(dc, *q, *serMatch, *epMatch); rErr == nil {
+						if q.Status != "completed" || q.Progress != 100 {
+							q.Status = "completed"
+							q.Progress = 100
+							q.SpeedMBps = 0
+							q.EtaMinutes = 0
+							q.ErrorMessage = ""
+							changed = true
+							statusChanged = true
+						}
+						if autoImport {
+							toAutoImport = append(toAutoImport, q.ID)
+						}
+						syncedCount++
+						continue
+					}
+				}
+			}
+
+			missMsg := fmt.Sprintf("在 %s 队列中未找到该任务（可能已在下载器内被手动移除）", dc.Name)
+			if q.Status != "failed" || q.ErrorMessage != missMsg || q.SpeedMBps != 0 {
+				q.Status = "failed"
+				q.SpeedMBps = 0
+				q.EtaMinutes = 0
+				q.ErrorMessage = missMsg
+				changed = true
+				statusChanged = true
+			}
+			continue
+		}
+
+		syncedCount++
+		prevStatus := q.Status
+		if live.ExternalID != "" && q.ExternalID != live.ExternalID {
+			q.ExternalID = live.ExternalID
 			changed = true
-			continue
 		}
-		step := 7.5
-		if q.SizeGB > 10 {
-			step = 4.0
-		} else if q.SizeGB < 2 {
-			step = 11.0
+		if live.InfoHash != "" && q.InfoHash == "" {
+			q.InfoHash = live.InfoHash
+			changed = true
 		}
-		q.Progress = math.Min(100, math.Round((q.Progress+step)*10)/10)
-		remGB := q.SizeGB * (100 - q.Progress) / 100
-		if q.SpeedMBps <= 0 {
-			q.SpeedMBps = 24.0
+		if live.SavePath != "" && q.SavePath != live.SavePath {
+			q.SavePath = live.SavePath
+			changed = true
 		}
-		q.EtaMinutes = int(math.Max(0, math.Round((remGB*1024)/(q.SpeedMBps*60))))
-		changed = true
+		if live.ContentPath != "" && q.ContentPath != live.ContentPath {
+			q.ContentPath = live.ContentPath
+			changed = true
+		}
+		if live.ClientState != "" && q.ClientState != live.ClientState {
+			q.ClientState = live.ClientState
+			changed = true
+		}
+		if live.TotalBytes > 0 {
+			liveGB := computeFileSizeGB(live.TotalBytes)
+			if liveGB > 0 && math.Abs(q.SizeGB-liveGB) >= 0.01 {
+				q.SizeGB = liveGB
+				changed = true
+			}
+		}
+		if math.Abs(q.Progress-live.Progress) >= 0.1 {
+			q.Progress = live.Progress
+			changed = true
+		}
+		if math.Abs(q.SpeedMBps-live.SpeedMBps) >= 0.05 {
+			q.SpeedMBps = live.SpeedMBps
+			changed = true
+		}
+		if q.EtaMinutes != live.EtaMinutes {
+			q.EtaMinutes = live.EtaMinutes
+			changed = true
+		}
+		if q.Status != live.Status {
+			q.Status = live.Status
+			changed = true
+			statusChanged = true
+		}
+		// Preserve import path diagnostic error if already completed, otherwise use client's live error
+		if live.Status != "completed" && q.ErrorMessage != live.ErrorMessage {
+			q.ErrorMessage = live.ErrorMessage
+			changed = true
+		}
+		if prevStatus != "completed" && live.Status == "completed" {
+			q.ErrorMessage = ""
+		}
 
-		if q.Progress >= 100 && s.state.Workspace.Automation.AutoImportCompleted {
-			toImport = append(toImport, q.ID)
+		if q.Status == "completed" && autoImport {
+			toAutoImport = append(toAutoImport, q.ID)
 		}
 	}
 
-	importedAny := false
-	for _, id := range toImport {
-		if ok, _ := s.completeQueueImportLocked(id); ok {
-			importedAny = true
-		}
-	}
-
-	if changed || importedAny {
-		_ = s.persistLocked()
-		if importedAny {
-			s.broadcastState("workspace_updated", map[string]any{"autoImported": len(toImport)})
+	for _, id := range toAutoImport {
+		cleanup, _, impErr := s.importQueueItemPhysicalLocked(id)
+		if impErr == nil {
+			importedCount++
+			changed = true
+			statusChanged = true
+			if cleanup != nil {
+				cleanups = append(cleanups, cleanup)
+			}
 		} else {
-			s.broadcastState("queue_progress", s.state.Workspace.Queue)
+			errText := trimValidationPrefix(impErr.Error())
+			for i := range s.state.Workspace.Queue {
+				if s.state.Workspace.Queue[i].ID == id && s.state.Workspace.Queue[i].ErrorMessage != errText {
+					s.state.Workspace.Queue[i].ErrorMessage = errText
+					changed = true
+					break
+				}
+			}
 		}
 	}
+
+	var queueAfter []model.QueueItem
+	if changed {
+		_ = s.persistLocked()
+		queueAfter = append([]model.QueueItem(nil), s.state.Workspace.Queue...)
+	}
+	s.mu.Unlock()
+
+	for _, c := range cleanups {
+		c.run()
+	}
+
+	if changed {
+		if importedCount > 0 || statusChanged {
+			s.broadcastState("workspace_updated", map[string]any{"autoImported": importedCount})
+		} else {
+			s.broadcastState("queue_progress", queueAfter)
+		}
+	}
+	return syncedCount, importedCount, nil
+}
+
+// TickQueueSimulation delegates directly to real download client RPC synchronization (retaining method signature for compatibility).
+func (s *Service) TickQueueSimulation() {
+	_, _, _ = s.SyncDownloadQueue()
 }
 
 // ============================================================================
@@ -2755,19 +3305,72 @@ func (s *Service) DeleteQualityProfile(id string) error {
 }
 
 func (s *Service) SaveIndexer(idx model.Indexer) (model.Indexer, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	idx.Name = strings.TrimSpace(idx.Name)
 	idx.URL = strings.TrimSpace(idx.URL)
 	if idx.Name == "" || idx.URL == "" {
 		return model.Indexer{}, fmt.Errorf("%w: 请填写索引器名称与服务器地址", ErrValidation)
 	}
+	if rawProxy := strings.TrimSpace(idx.HttpProxy); rawProxy != "" {
+		_, normProxy, pErr := indexer.NormalizeProxyURL(rawProxy)
+		if pErr != nil {
+			return model.Indexer{}, fmt.Errorf("%w: %s", ErrValidation, pErr.Error())
+		}
+		idx.HttpProxy = normProxy
+	}
+
+	s.mu.RLock()
+	var prev *model.Indexer
+	if idx.ID != "" {
+		for i := range s.state.Workspace.Indexers {
+			if s.state.Workspace.Indexers[i].ID == idx.ID {
+				cp := s.state.Workspace.Indexers[i]
+				prev = &cp
+				break
+			}
+		}
+	}
+	s.mu.RUnlock()
+
+	if prev != nil && idx.APIKey == "" && prev.APIKey != "" {
+		idx.APIKey = prev.APIKey
+	}
+
 	idx = NormalizeIndexer(idx)
 	isNabImpl := idx.Implementation == "Torznab" || idx.Implementation == "Newznab" || idx.Implementation == "Prowlarr"
 	if isNabImpl && len(idx.Categories) == 0 && len(idx.AnimeCategories) == 0 {
 		return model.Indexer{}, fmt.Errorf("%w: 请至少配置一个剧集分类 (5000–5080) 或动漫番剧分类 (5070)", ErrValidation)
 	}
+
+	needLiveProbe := prev == nil ||
+		prev.Implementation != idx.Implementation ||
+		prev.URL != idx.URL ||
+		prev.APIPath != idx.APIPath ||
+		prev.APIKey != idx.APIKey ||
+		prev.HttpProxy != idx.HttpProxy ||
+		prev.VerifySsl != idx.VerifySsl ||
+		prev.AdditionalParameters != idx.AdditionalParameters
+
+	if needLiveProbe {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ok, ms, detail, _, _ := indexer.TestConnection(probeCtx, idx)
+		cancel()
+		if ok {
+			idx.Status = "online"
+		} else {
+			idx.Status = "offline"
+		}
+		idx.LatencyMs = ms
+		idx.LastCheckedAt = FormatLocalTimestamp(time.Now())
+		idx.LastMessage = detail
+	} else if prev != nil {
+		idx.Status = prev.Status
+		idx.LatencyMs = prev.LatencyMs
+		idx.LastCheckedAt = prev.LastCheckedAt
+		idx.LastMessage = prev.LastMessage
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	if idx.ID == "" {
 		idx.ID = security.GenerateID("idx")
@@ -2776,19 +3379,6 @@ func (s *Service) SaveIndexer(idx model.Indexer) (model.Indexer, error) {
 		updated := false
 		for i := range s.state.Workspace.Indexers {
 			if s.state.Workspace.Indexers[i].ID == idx.ID {
-				prev := s.state.Workspace.Indexers[i]
-				if idx.APIKey == "" && prev.APIKey != "" {
-					idx.APIKey = prev.APIKey
-				}
-				if idx.LastCheckedAt == "" {
-					idx.LastCheckedAt = prev.LastCheckedAt
-				}
-				if idx.LatencyMs == 0 {
-					idx.LatencyMs = prev.LatencyMs
-				}
-				if idx.LastMessage == "" && prev.URL == idx.URL {
-					idx.LastMessage = prev.LastMessage
-				}
 				s.state.Workspace.Indexers[i] = idx
 				updated = true
 				break

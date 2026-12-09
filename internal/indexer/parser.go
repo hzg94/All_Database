@@ -298,13 +298,22 @@ func containsCJK(s string) bool {
 	return false
 }
 
-// BuildEpisodeQuery constructs the primary search string for a given series, episode, and indexer locale preference.
+var releaseYearTokenRe = regexp.MustCompile(`\b(19\d{2}|20\d{2})\b`)
+
+// BuildEpisodeQuery constructs the primary search string for a given series/movie, episode, and indexer locale preference.
 func BuildEpisodeQuery(series model.Series, ep model.Episode, preferCJK bool) string {
 	baseTitle := strings.TrimSpace(series.OriginalTitle)
 	if preferCJK && strings.TrimSpace(series.Title) != "" {
 		baseTitle = strings.TrimSpace(series.Title)
 	} else if baseTitle == "" {
 		baseTitle = strings.TrimSpace(series.Title)
+	}
+
+	if strings.EqualFold(strings.TrimSpace(series.MediaType), "movie") {
+		if series.Year > 0 {
+			return fmt.Sprintf("%s %d", baseTitle, series.Year)
+		}
+		return baseTitle
 	}
 
 	switch series.SeriesType {
@@ -326,13 +335,36 @@ func BuildEpisodeQuery(series model.Series, ep model.Episode, preferCJK bool) st
 	}
 }
 
-// MatchesEpisode checks whether a real release title plausibly corresponds to the target series & episode.
+// MatchesEpisode checks whether a real release title plausibly corresponds to the target series/movie & episode.
 func MatchesEpisode(releaseTitle string, series model.Series, ep model.Episode) bool {
 	lower := strings.ToLower(releaseTitle)
 
-	// 1. Check series title token overlap (either OriginalTitle or Title)
+	// 1. Check series/movie title token overlap (either OriginalTitle or Title)
 	if !matchesAnySeriesTitle(lower, series.OriginalTitle, series.Title) {
 		return false
+	}
+
+	// Movie entries are stored as 1-season 1-episode items; match by title (+ optional year within ±1)
+	if strings.EqualFold(strings.TrimSpace(series.MediaType), "movie") {
+		if series.Year > 0 {
+			matches := releaseYearTokenRe.FindAllString(lower, -1)
+			if len(matches) > 0 {
+				yearMatched := false
+				for _, ym := range matches {
+					if y, err := strconv.Atoi(ym); err == nil {
+						diff := y - series.Year
+						if diff >= -1 && diff <= 1 {
+							yearMatched = true
+							break
+						}
+					}
+				}
+				if !yearMatched {
+					return false
+				}
+			}
+		}
+		return true
 	}
 
 	// 2. Check episode number pattern

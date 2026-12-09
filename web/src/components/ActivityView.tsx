@@ -1,11 +1,14 @@
 import { useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import {
+  AlertTriangle,
   Ban,
   CheckCircle2,
+  FolderOpen,
   Pause,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Trash2,
@@ -34,7 +37,8 @@ interface ActivityViewProps {
   onTogglePause: (queueItemId: string) => void;
   onCompleteImport: (queueItemId: string) => void;
   onRemoveQueue: (queueItemId: string, addToBlocklist: boolean) => void;
-  onToggleAutoSimulation: (enabled: boolean) => void;
+  onSyncQueue: () => Promise<void>;
+  onToggleAutoImport: (enabled: boolean) => void;
   onClearHistory: () => void;
   onAddBlocklist: (payload: {
     sourceTitle: string;
@@ -79,7 +83,8 @@ export function ActivityView({
   onTogglePause,
   onCompleteImport,
   onRemoveQueue,
-  onToggleAutoSimulation,
+  onSyncQueue,
+  onToggleAutoImport,
   onClearHistory,
   onAddBlocklist,
   onRemoveBlocklist,
@@ -95,6 +100,7 @@ export function ActivityView({
   const [historyDirection, setHistoryDirection] = useState<1 | -1>(1);
   const [hasSwitchedHistory, setHasSwitchedHistory] = useState(false);
   const [historyQuery, setHistoryQuery] = useState('');
+  const [syncingQueue, setSyncingQueue] = useState(false);
 
   // Manual blocklist addition form
   const [blkSource, setBlkSource] = useState('');
@@ -152,6 +158,16 @@ export function ActivityView({
       quality: blkQuality,
     });
     setBlkSource('');
+  };
+
+  const handleManualSync = async () => {
+    if (syncingQueue) return;
+    setSyncingQueue(true);
+    try {
+      await onSyncQueue();
+    } finally {
+      setSyncingQueue(false);
+    }
   };
 
   return (
@@ -225,24 +241,40 @@ export function ActivityView({
           })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3">
           {activeTab === 'queue' && canEdit && (
-            <button
-              type="button"
-              onClick={() =>
-                onToggleAutoSimulation(!automation.autoDownloadSimulation)
-              }
-              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all ${
-                automation.autoDownloadSimulation
-                  ? 'glass-nav-active text-sky-700 font-semibold'
-                  : 'glass-control text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Zap className="h-3.5 w-3.5" />
-              {automation.autoDownloadSimulation
-                ? 'SSE 实时下载推进：运行中'
-                : '开启后台自动下载与入库'}
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={syncingQueue}
+                onClick={handleManualSync}
+                className="glass-control inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] hover:text-slate-900 transition-all disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 text-sky-600 ${
+                    syncingQueue ? 'animate-spin' : ''
+                  }`}
+                />
+                {syncingQueue ? '同步下载器中...' : '立即同步下载器'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onToggleAutoImport(!automation.autoImportCompleted)
+                }
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all ${
+                  automation.autoImportCompleted
+                    ? 'glass-nav-active text-sky-700 font-semibold'
+                    : 'glass-control text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Zap className="h-3.5 w-3.5" />
+                {automation.autoImportCompleted
+                  ? '完成后自动硬链接入库：已开启'
+                  : '完成后自动硬链接入库：已关闭'}
+              </button>
+            </>
           )}
 
           {activeTab === 'queue' && queue.length > 0 && (
@@ -255,7 +287,7 @@ export function ActivityView({
                       acc + (q.status === 'downloading' ? q.speedMBps : 0),
                     0
                   )
-                  .toFixed(1)}{' '}
+                  .toFixed(2)}{' '}
                 MB/s
               </span>
             </p>
@@ -278,7 +310,7 @@ export function ActivityView({
                     当前下载队列为空
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
-                    当 RSS 自动订阅命中或在剧集详情页抓取资源时，下载任务会通过 SSE 实时同步至此。
+                    当在剧集详情页抓取资源或 RSS 订阅命中时，任务将真实推送至配置的下载客户端，并通过 RPC 与 SSE 实时同步进度与物理入库。
                   </p>
                 </div>
               ) : (
@@ -289,10 +321,10 @@ export function ActivityView({
                         剧集与分集
                       </th>
                       <th className="px-3 py-3.5 font-medium">
-                        发布文件名与客户端
+                        发布文件名与客户端状态
                       </th>
                       <th className="px-3 py-3.5 font-medium">画质</th>
-                      <th className="px-3 py-3.5 font-medium w-44">下载进度</th>
+                      <th className="px-3 py-3.5 font-medium w-48">下载进度</th>
                       <th className="px-3 py-3.5 font-medium text-right">
                         速率 / 剩余
                       </th>
@@ -307,12 +339,45 @@ export function ActivityView({
                         item.seasonNumber,
                         item.episodeNumber
                       );
+                      const isPaused = item.status === 'paused';
+                      const isQueued = item.status === 'queued';
+                      const isCompleted = item.status === 'completed';
+                      const isFailed = item.status === 'failed';
+
+                      const statusText = isCompleted
+                        ? '已完成 · 待入库'
+                        : isFailed
+                          ? '下载异常'
+                          : isPaused
+                            ? '已暂停'
+                            : isQueued
+                              ? '队列等待中'
+                              : `${item.progress.toFixed(1)}%`;
+
+                      const statusColor = isCompleted
+                        ? 'text-emerald-600 font-medium'
+                        : isFailed
+                          ? 'text-rose-600 font-medium'
+                          : isPaused || isQueued
+                            ? 'text-amber-600 font-medium'
+                            : 'text-sky-600 font-medium';
+
+                      const barClass = isCompleted
+                        ? 'bg-gradient-to-r from-emerald-600 to-emerald-400'
+                        : isFailed
+                          ? 'bg-gradient-to-r from-rose-600 to-rose-400'
+                          : isPaused || isQueued
+                            ? 'bg-gradient-to-r from-amber-500 to-amber-400'
+                            : 'bg-gradient-to-r from-sky-600 to-sky-400';
+
+                      const displayPath = item.contentPath || item.savePath;
+
                       return (
                         <tr
                           key={item.id}
                           className="hover:bg-slate-900/[0.03] transition-colors"
                         >
-                          <td className="py-3.5 pl-5 pr-3 whitespace-nowrap">
+                          <td className="py-3.5 pl-5 pr-3 whitespace-nowrap align-top">
                             <button
                               type="button"
                               onClick={() => onSelectSeries(item.seriesId)}
@@ -327,75 +392,124 @@ export function ActivityView({
                               · {item.episodeTitle}
                             </p>
                           </td>
-                          <td className="px-3 py-3.5 max-w-xs">
-                            <p className="font-mono text-xs text-slate-900 truncate">
+                          <td className="px-3 py-3.5 max-w-sm align-top">
+                            <p
+                              title={item.releaseTitle}
+                              className="font-mono text-xs text-slate-900 truncate"
+                            >
                               {item.releaseTitle}
                             </p>
                             <p className="mt-0.5 text-xs text-slate-500">
                               {item.downloadClient} · {item.indexer}
+                              {item.clientState ? (
+                                <span className="ml-1.5 font-mono text-[11px] text-slate-400">
+                                  ({item.clientState})
+                                </span>
+                              ) : null}
                             </p>
+                            {displayPath && (
+                              <p
+                                title={displayPath}
+                                className="mt-0.5 flex items-center gap-1 font-mono text-[11px] text-slate-400 truncate"
+                              >
+                                <FolderOpen className="h-3 w-3 shrink-0" />
+                                <span className="truncate">{displayPath}</span>
+                              </p>
+                            )}
+                            {item.errorMessage && (
+                              <p
+                                title={item.errorMessage}
+                                className="mt-1 flex items-start gap-1 text-[11px] text-rose-600 dark:text-rose-400 leading-snug"
+                              >
+                                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                                <span className="line-clamp-2">
+                                  {item.errorMessage}
+                                </span>
+                              </p>
+                            )}
                           </td>
-                          <td className="px-3 py-3.5 font-mono text-xs text-slate-700 whitespace-nowrap">
+                          <td className="px-3 py-3.5 font-mono text-xs text-slate-700 whitespace-nowrap align-top">
                             {item.quality}
                           </td>
-                          <td className="px-3 py-3.5">
+                          <td className="px-3 py-3.5 align-top">
                             <div className="flex items-center justify-between text-xs font-mono tabular-nums">
-                              <span
-                                className={
-                                  item.status === 'paused' || item.status === 'queued'
-                                    ? 'text-amber-600 font-medium'
-                                    : 'text-sky-600 font-medium'
-                                }
-                              >
-                                {item.status === 'paused' || item.status === 'queued'
-                                  ? '已暂停'
-                                  : `${item.progress.toFixed(0)}%`}
-                              </span>
+                              <span className={statusColor}>{statusText}</span>
                               <span className="text-slate-500">
-                                {item.sizeGB.toFixed(2)} GB
+                                {item.sizeGB > 0
+                                  ? `${item.sizeGB.toFixed(2)} GB`
+                                  : '—'}
                               </span>
                             </div>
                             <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-900/10">
                               <div
-                                className={`h-full rounded-full transition-all duration-500 ${
-                                  item.status === 'paused' || item.status === 'queued'
-                                    ? 'bg-gradient-to-r from-amber-500 to-amber-400'
-                                    : 'bg-gradient-to-r from-sky-600 to-sky-400'
-                                }`}
-                                style={{ width: `${item.progress}%` }}
+                                className={`h-full rounded-full transition-all duration-500 ${barClass}`}
+                                style={{
+                                  width: `${Math.min(100, Math.max(0, item.progress))}%`,
+                                }}
                               />
                             </div>
                           </td>
-                          <td className="px-3 py-3.5 text-right font-mono text-xs tabular-nums whitespace-nowrap">
-                            <p className="text-slate-900">
-                              {item.status === 'paused' || item.status === 'queued'
-                                ? '0.0 MB/s'
-                                : `${item.speedMBps.toFixed(1)} MB/s`}
-                            </p>
-                            <p className="text-slate-500">
-                              {item.status === 'paused' || item.status === 'queued'
-                                ? '—'
-                                : `约 ${item.etaMinutes} 分钟`}
-                            </p>
+                          <td className="px-3 py-3.5 text-right font-mono text-xs tabular-nums whitespace-nowrap align-top">
+                            {isCompleted ? (
+                              <>
+                                <p className="text-emerald-600 font-medium">
+                                  100% 完成
+                                </p>
+                                <p className="text-slate-500">等待磁盘归档</p>
+                              </>
+                            ) : isFailed ? (
+                              <>
+                                <p className="text-rose-600">0.00 MB/s</p>
+                                <p className="text-rose-500">任务异常</p>
+                              </>
+                            ) : isPaused || isQueued ? (
+                              <>
+                                <p className="text-slate-900">0.00 MB/s</p>
+                                <p className="text-slate-500">—</p>
+                              </>
+                            ) : (
+                              <>
+                                <p className="text-slate-900">
+                                  {item.speedMBps.toFixed(2)} MB/s
+                                </p>
+                                <p className="text-slate-500">
+                                  {item.etaMinutes > 0
+                                    ? `约 ${item.etaMinutes} 分钟`
+                                    : '测算中'}
+                                </p>
+                              </>
+                            )}
                           </td>
-                          <td className="py-3.5 pl-3 pr-5 text-right whitespace-nowrap">
+                          <td className="py-3.5 pl-3 pr-5 text-right whitespace-nowrap align-top">
                             {canEdit && (
                               <div className="inline-flex items-center gap-1.5">
+                                {!isCompleted && (
+                                  <button
+                                    type="button"
+                                    title={
+                                      isPaused
+                                        ? '在下载客户端恢复该任务'
+                                        : '在下载客户端暂停该任务'
+                                    }
+                                    onClick={() => onTogglePause(item.id)}
+                                    className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-900/[0.06] hover:text-slate-900 transition-colors"
+                                  >
+                                    {isPaused ? (
+                                      <Play className="h-4 w-4" />
+                                    ) : (
+                                      <Pause className="h-4 w-4" />
+                                    )}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
-                                  onClick={() => onTogglePause(item.id)}
-                                  className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-900/[0.06] hover:text-slate-900 transition-colors"
-                                >
-                                  {item.status === 'paused' || item.status === 'queued' ? (
-                                    <Play className="h-4 w-4" />
-                                  ) : (
-                                    <Pause className="h-4 w-4" />
-                                  )}
-                                </button>
-                                <button
-                                  type="button"
+                                  title="校验下载完成文件并硬链接/移动重命名至媒体库"
                                   onClick={() => onCompleteImport(item.id)}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/25 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-500/20 transition-colors whitespace-nowrap"
+                                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                                    isCompleted
+                                      ? 'border-emerald-600/35 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 font-semibold'
+                                      : 'border-emerald-600/25 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20'
+                                  }`}
                                 >
                                   <CheckCircle2 className="h-3.5 w-3.5" />
                                   立即入库
@@ -403,7 +517,7 @@ export function ActivityView({
                                 <button
                                   type="button"
                                   onClick={() => onRemoveQueue(item.id, true)}
-                                  title="移除任务并加入黑名单"
+                                  title="从下载器移除任务并加入黑名单"
                                   className="rounded-lg p-1.5 text-slate-500 hover:bg-red-50 dark:hover:bg-red-500/15 hover:text-red-600 dark:hover:text-red-400 transition-colors"
                                 >
                                   <Ban className="h-4 w-4" />
@@ -411,7 +525,7 @@ export function ActivityView({
                                 <button
                                   type="button"
                                   onClick={() => onRemoveQueue(item.id, false)}
-                                  title="仅取消任务"
+                                  title="从下载器取消并移除任务"
                                   className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-900/[0.06] hover:text-slate-900 transition-colors"
                                 >
                                   <Trash2 className="h-4 w-4" />

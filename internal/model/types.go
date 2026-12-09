@@ -169,11 +169,12 @@ type QualityProfile struct {
 type Indexer struct {
 	ID                        string   `json:"id"`
 	Name                      string   `json:"name"`
-	Implementation            string   `json:"implementation"` // "Torznab" | "Newznab" | "Prowlarr"
+	Implementation            string   `json:"implementation"` // "Torznab" | "Newznab" | "Prowlarr" | "EZTV" | "ShowRSS" | "YTS" | "Apibay" | "Nyaa" | "Mikan" | "DMHY" | "ACGRip" | "RSS"
 	Protocol                  string   `json:"protocol"`       // "Torrent" | "Usenet"
 	URL                       string   `json:"url"`
 	APIPath                   string   `json:"apiPath"`
 	APIKey                    string   `json:"apiKey,omitempty"`
+	HttpProxy                 string   `json:"httpProxy,omitempty"`
 	Categories                []int    `json:"categories"`
 	AnimeCategories           []int    `json:"animeCategories"`
 	AnimeStandardFormatSearch bool     `json:"animeStandardFormatSearch"`
@@ -195,10 +196,34 @@ type Indexer struct {
 	VerifySsl                 bool     `json:"verifySsl"`
 	TimeoutSeconds            int      `json:"timeoutSeconds"`
 	Tags                      []string `json:"tags,omitempty"`
-	Status                    string   `json:"status"` // "online" | "warning" | "offline"
+	Status                    string   `json:"status"` // "online" | "unverified" | "warning" | "offline"
 	LastCheckedAt             string   `json:"lastCheckedAt,omitempty"`
 	LatencyMs                 int      `json:"latencyMs,omitempty"`
 	LastMessage               string   `json:"lastMessage,omitempty"`
+}
+
+// PublicIndexerPreset describes a built-in real public indexer template selectable in the one-click import modal.
+type PublicIndexerPreset struct {
+	ID          string  `json:"id"`
+	Category    string  `json:"category"` // "tv" | "movie" | "all" | "anime"
+	Region      string  `json:"region"`   // "cn" | "global"
+	NeedsProxy  bool    `json:"needsProxy"`
+	Recommended bool    `json:"recommended"`
+	Subtitle    string  `json:"subtitle"`
+	SampleQuery string  `json:"sampleQuery,omitempty"`
+	Indexer     Indexer `json:"indexer"`
+}
+
+// PublicIndexerProbeOutcome captures the real live HTTP handshake result for a single preset during batch probe/import.
+type PublicIndexerProbeOutcome struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	OK           bool     `json:"ok"`
+	Status       string   `json:"status"`
+	LatencyMs    int      `json:"latencyMs"`
+	Detail       string   `json:"detail"`
+	ResolvedURL  string   `json:"resolvedUrl,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 type DownloadClient struct {
@@ -275,25 +300,33 @@ type AutomationConfig struct {
 }
 
 type QueueItem struct {
-	ID             string      `json:"id"`
-	SeriesID       string      `json:"seriesId"`
-	SeriesTitle    string      `json:"seriesTitle"`
-	EpisodeID      string      `json:"episodeId"`
-	SeasonNumber   int         `json:"seasonNumber"`
-	EpisodeNumber  int         `json:"episodeNumber"`
-	EpisodeTitle   string      `json:"episodeTitle"`
-	ReleaseTitle   string      `json:"releaseTitle"`
-	Quality        QualityTier `json:"quality"`
-	Protocol       string      `json:"protocol"`
-	Indexer        string      `json:"indexer"`
-	DownloadClient string      `json:"downloadClient"`
-	SizeGB         float64     `json:"sizeGB"`
-	Progress       float64     `json:"progress"` // 0-100
-	SpeedMBps      float64     `json:"speedMBps"`
-	EtaMinutes     int         `json:"etaMinutes"`
-	Status         string      `json:"status"` // "downloading" | "paused" | "queued" | "failed"
-	ErrorMessage   string      `json:"errorMessage,omitempty"`
-	AddedAt        string      `json:"addedAt"`
+	ID               string      `json:"id"`
+	SeriesID         string      `json:"seriesId"`
+	SeriesTitle      string      `json:"seriesTitle"`
+	EpisodeID        string      `json:"episodeId"`
+	SeasonNumber     int         `json:"seasonNumber"`
+	EpisodeNumber    int         `json:"episodeNumber"`
+	EpisodeTitle     string      `json:"episodeTitle"`
+	ReleaseTitle     string      `json:"releaseTitle"`
+	Quality          QualityTier `json:"quality"`
+	Protocol         string      `json:"protocol"`
+	Indexer          string      `json:"indexer"`
+	DownloadClient   string      `json:"downloadClient"`
+	DownloadClientID string      `json:"downloadClientId,omitempty"`
+	ExternalID       string      `json:"externalId,omitempty"`
+	InfoHash         string      `json:"infoHash,omitempty"`
+	MagnetURL        string      `json:"magnetUrl,omitempty"`
+	DownloadURL      string      `json:"downloadUrl,omitempty"`
+	ContentPath      string      `json:"contentPath,omitempty"`
+	SavePath         string      `json:"savePath,omitempty"`
+	ClientState      string      `json:"clientState,omitempty"`
+	SizeGB           float64     `json:"sizeGB"`
+	Progress         float64     `json:"progress"` // 0-100
+	SpeedMBps        float64     `json:"speedMBps"`
+	EtaMinutes       int         `json:"etaMinutes"`
+	Status           string      `json:"status"` // "downloading" | "paused" | "queued" | "completed" | "failed"
+	ErrorMessage     string      `json:"errorMessage,omitempty"`
+	AddedAt          string      `json:"addedAt"`
 }
 
 type HistoryEventType string

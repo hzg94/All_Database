@@ -9,6 +9,7 @@ import {
   KeyRound,
   Layers,
   Loader2,
+  Network,
   PlugZap,
   Plus,
   Radio,
@@ -176,6 +177,84 @@ export const REAL_PUBLIC_INDEXER_PRESETS: Array<
 
 const INDEXER_PRESETS: PresetTemplate[] = [
   {
+    id: 'eztv-tv',
+    label: 'EZTV 欧美剧集源',
+    subtitle: '欧美真人剧集 JSON API · 原生支持 IMDb ID 与季集做种解析',
+    implementation: 'EZTV',
+    protocol: 'Torrent',
+    sampleName: 'EZTV 欧美剧集源',
+    scheme: 'https',
+    sampleHostPath: 'eztvx.to/api/get-torrents',
+    apiPath: '/api/get-torrents',
+    categories: [5000, 5010, 5030, 5040, 5045],
+    animeCategories: [],
+    animeStandardFormatSearch: false,
+    additionalParameters: '',
+    priority: 12,
+    minimumSeeders: 2,
+    seedRatio: 1.0,
+    seedTimeMinutes: 720,
+    seasonPackSeedTimeMinutes: 1440,
+    freeleechOnly: false,
+    requiredFlags: [],
+    usenetDelayMinutes: 0,
+    queryLimit: 50,
+    grabLimit: 0,
+    tags: '欧美剧集, 真人剧, JSON',
+  },
+  {
+    id: 'yts-movie',
+    label: 'YTS 高清电影源',
+    subtitle: '1080p / 2160p 4K 电影 JSON API · 原生解析多清晰度磁力与做种数',
+    implementation: 'YTS',
+    protocol: 'Torrent',
+    sampleName: 'YTS 高清电影源',
+    scheme: 'https',
+    sampleHostPath: 'yts.mx/api/v2/list_movies.json',
+    apiPath: '/api/v2/list_movies.json',
+    categories: [2000, 2040, 2045, 5040, 5045],
+    animeCategories: [],
+    animeStandardFormatSearch: false,
+    additionalParameters: '',
+    priority: 14,
+    minimumSeeders: 2,
+    seedRatio: 1.0,
+    seedTimeMinutes: 720,
+    seasonPackSeedTimeMinutes: 1440,
+    freeleechOnly: false,
+    requiredFlags: [],
+    usenetDelayMinutes: 0,
+    queryLimit: 50,
+    grabLimit: 0,
+    tags: '高清电影, 4K, JSON',
+  },
+  {
+    id: 'mikan-rss',
+    label: '蜜柑计划 Mikan',
+    subtitle: '国内直连番剧源 · 支持中文剧名实时检索与字幕组 RSS',
+    implementation: 'Mikan',
+    protocol: 'Torrent',
+    sampleName: '蜜柑计划 Mikan',
+    scheme: 'https',
+    sampleHostPath: 'mikanani.me/RSS/Classic',
+    apiPath: '/RSS/Classic',
+    categories: [5070],
+    animeCategories: [5070],
+    animeStandardFormatSearch: true,
+    additionalParameters: '',
+    priority: 18,
+    minimumSeeders: 1,
+    seedRatio: 1.0,
+    seedTimeMinutes: 720,
+    seasonPackSeedTimeMinutes: 1440,
+    freeleechOnly: false,
+    requiredFlags: [],
+    usenetDelayMinutes: 0,
+    queryLimit: 50,
+    grabLimit: 0,
+    tags: '简繁字幕组, 番剧搜索',
+  },
+  {
     id: 'animetosho',
     label: 'AnimeTosho (免密钥)',
     subtitle: '真实在线 Torznab 接口 · 免 API Key 直连测试与检索',
@@ -200,84 +279,6 @@ const INDEXER_PRESETS: PresetTemplate[] = [
     queryLimit: 50,
     grabLimit: 0,
     tags: 'Torznab, 国际番剧',
-  },
-  {
-    id: 'nyaa-rss',
-    label: 'Nyaa.si 真实源',
-    subtitle: '真实在线 RSS 检索 · 原生解析做种数、InfoHash 与磁力链',
-    implementation: 'Nyaa',
-    protocol: 'Torrent',
-    sampleName: 'Nyaa.si (RSS)',
-    scheme: 'https',
-    sampleHostPath: 'nyaa.si/?page=rss',
-    apiPath: '/',
-    categories: [5030, 5040, 5070],
-    animeCategories: [5070],
-    animeStandardFormatSearch: true,
-    additionalParameters: '',
-    priority: 15,
-    minimumSeeders: 2,
-    seedRatio: 1.0,
-    seedTimeMinutes: 720,
-    seasonPackSeedTimeMinutes: 1440,
-    freeleechOnly: false,
-    requiredFlags: [],
-    usenetDelayMinutes: 0,
-    queryLimit: 50,
-    grabLimit: 0,
-    tags: 'RSS, 高做种源',
-  },
-  {
-    id: 'mikan-rss',
-    label: '蜜柑计划 Mikan',
-    subtitle: '国内直连番剧源 · 支持中文剧名实时检索与字幕组 RSS',
-    implementation: 'Mikan',
-    protocol: 'Torrent',
-    sampleName: '蜜柑计划 Mikan',
-    scheme: 'https',
-    sampleHostPath: 'mikanani.me/RSS/Classic',
-    apiPath: '/RSS/Classic',
-    categories: [5070],
-    animeCategories: [5070],
-    animeStandardFormatSearch: true,
-    additionalParameters: '',
-    priority: 20,
-    minimumSeeders: 1,
-    seedRatio: 1.0,
-    seedTimeMinutes: 720,
-    seasonPackSeedTimeMinutes: 1440,
-    freeleechOnly: false,
-    requiredFlags: [],
-    usenetDelayMinutes: 0,
-    queryLimit: 50,
-    grabLimit: 0,
-    tags: '简繁字幕组, 番剧搜索',
-  },
-  {
-    id: 'dmhy-rss',
-    label: '动漫花园 DMHY',
-    subtitle: '老牌华语 BT 字幕组发布站 · 支持关键词实时 RSS 查询',
-    implementation: 'DMHY',
-    protocol: 'Torrent',
-    sampleName: '动漫花园 DMHY',
-    scheme: 'https',
-    sampleHostPath: 'share.dmhy.org/topics/rss/rss.xml',
-    apiPath: '/topics/rss/rss.xml',
-    categories: [5030, 5040, 5070],
-    animeCategories: [5070],
-    animeStandardFormatSearch: true,
-    additionalParameters: '',
-    priority: 25,
-    minimumSeeders: 1,
-    seedRatio: 1.0,
-    seedTimeMinutes: 720,
-    seasonPackSeedTimeMinutes: 1440,
-    freeleechOnly: false,
-    requiredFlags: [],
-    usenetDelayMinutes: 0,
-    queryLimit: 50,
-    grabLimit: 0,
-    tags: 'BT花园, 字幕组',
   },
   {
     id: 'prowlarr-local',
@@ -314,9 +315,10 @@ const STANDARD_TV_CATEGORIES: { id: number; label: string; desc: string }[] = [
   { id: 5030, label: '5030 · TV/SD', desc: '标清 480p' },
   { id: 5040, label: '5040 · TV/HD', desc: '高清 720p/1080p' },
   { id: 5045, label: '5045 · TV/UHD', desc: '4K 2160p HDR' },
-  { id: 5050, label: '5050 · TV/Other', desc: '其他剧集包' },
-  { id: 5060, label: '5060 · Sport', desc: '体育赛事' },
-  { id: 5080, label: '5080 · Documentary', desc: '纪录片剧集' },
+  { id: 2000, label: '2000 · Movies 电影', desc: '电影主类' },
+  { id: 2040, label: '2040 · Movies/HD', desc: '1080p 高清电影' },
+  { id: 2045, label: '2045 · Movies/UHD', desc: '4K HDR 电影' },
+  { id: 5080, label: '5080 · Documentary', desc: '纪录片影视' },
 ];
 
 const ANIME_CATEGORIES: { id: number; label: string }[] = [
@@ -349,11 +351,27 @@ export function resolveIndexerDisplayUrl(
   const raw = (url || '').trim();
   if (!raw) return '';
   const impl = (implementation || '').toLowerCase();
+  const lowerRaw = raw.toLowerCase();
   const isDirect =
-    ['nyaa', 'mikan', 'dmhy', 'acgrip', 'rss', 'animetosho'].includes(impl) ||
+    [
+      'eztv',
+      'showrss',
+      'yts',
+      'apibay',
+      'internetarchive',
+      'bangumimoe',
+      'nyaa',
+      'mikan',
+      'dmhy',
+      'acgrip',
+      'rss',
+      'animetosho',
+    ].includes(impl) ||
     raw.includes('?') ||
-    raw.toLowerCase().endsWith('.xml') ||
-    raw.toLowerCase().endsWith('.rss');
+    lowerRaw.endsWith('.xml') ||
+    lowerRaw.endsWith('.rss') ||
+    lowerRaw.endsWith('.json') ||
+    lowerRaw.endsWith('.php');
   if (isDirect) {
     return raw;
   }
@@ -393,6 +411,7 @@ export function IndexerModal({
   const [apiPath, setApiPath] = useState(initialIndexer?.apiPath ?? '/api');
   const [apiKey, setApiKey] = useState(initialIndexer?.apiKey ?? '');
   const [showApiKey, setShowApiKey] = useState(false);
+  const [httpProxy, setHttpProxy] = useState(initialIndexer?.httpProxy ?? '');
   const [additionalParameters, setAdditionalParameters] = useState(
     initialIndexer?.additionalParameters ?? ''
   );
@@ -514,6 +533,12 @@ export function IndexerModal({
   };
 
   const isDirectRssKind = [
+    'EZTV',
+    'ShowRSS',
+    'YTS',
+    'Apibay',
+    'InternetArchive',
+    'BangumiMoe',
     'Nyaa',
     'Mikan',
     'DMHY',
@@ -590,8 +615,25 @@ export function IndexerModal({
     });
   }, [downloadClients, protocol]);
 
+  const sampleProxyPlaceholder = useMemo(
+    () => `${buildSampleUrl('http', '127.0.0.1:7890')} 或 ${['socks5', '://', '127.0.0.1:7890'].join('')}`,
+    []
+  );
+
   const urlPlaceholder = useMemo(() => {
     switch (implementation) {
+      case 'EZTV':
+        return buildSampleUrl('https', 'eztvx.to/api/get-torrents');
+      case 'ShowRSS':
+        return buildSampleUrl('https', 'showrss.info/other/all.rss');
+      case 'YTS':
+        return buildSampleUrl('https', 'yts.mx/api/v2/list_movies.json');
+      case 'Apibay':
+        return buildSampleUrl('https', 'apibay.org/q.php');
+      case 'InternetArchive':
+        return buildSampleUrl('https', 'archive.org/advancedsearch.php');
+      case 'BangumiMoe':
+        return buildSampleUrl('https', 'bangumi.moe/rss/latest');
       case 'Nyaa':
         return buildSampleUrl('https', 'nyaa.si/?page=rss');
       case 'Mikan':
@@ -625,8 +667,7 @@ export function IndexerModal({
         ? additionalParameters.trim()
         : `&${additionalParameters.trim()}`
       : '';
-    return `${resolved}?t=caps${keyPart}${extra}`;
-  }, [url, urlPlaceholder, apiPath, apiKey, additionalParameters]);
+    return `${resolved}?t=caps${keyPart}${extra}`;  }, [url, urlPlaceholder, apiPath, apiKey, additionalParameters, implementation, isDirectRssKind]);
 
   const buildPayload = (): Partial<Indexer> & { name: string; url: string } => {
     const parsedTags = tagsInput
@@ -646,6 +687,7 @@ export function IndexerModal({
       url: url.trim(),
       apiPath: isDirectRssKind ? apiPath.trim() : apiPath.trim() || '/api',
       apiKey: apiKey.trim(),
+      httpProxy: httpProxy.trim(),
       categories,
       animeCategories,
       animeStandardFormatSearch,
@@ -680,7 +722,7 @@ export function IndexerModal({
         ? testResult.ok
           ? 'online'
           : 'offline'
-        : initialIndexer?.status ?? 'online',
+        : initialIndexer?.status ?? 'unverified',
       latencyMs: testResult?.latencyMs ?? initialIndexer?.latencyMs,
       lastCheckedAt: initialIndexer?.lastCheckedAt,
       lastMessage: testResult?.detail ?? initialIndexer?.lastMessage,
@@ -884,8 +926,14 @@ export function IndexerModal({
                       className="w-full"
                       options={[
                         { value: 'Torznab', label: 'Torznab (标准 BT/PT / AnimeTosho)' },
+                        { value: 'EZTV', label: 'EZTV (欧美真人剧集 JSON API)' },
+                        { value: 'ShowRSS', label: 'ShowRSS (连载美剧 RSS 磁力流)' },
+                        { value: 'YTS', label: 'YTS (高清/4K 电影 JSON API)' },
+                        { value: 'Apibay', label: 'Apibay (综合剧集与电影 JSON 检索)' },
+                        { value: 'InternetArchive', label: 'Internet Archive (公版电影检索)' },
                         { value: 'Nyaa', label: 'Nyaa.si (真实 RSS + 做种解析)' },
                         { value: 'Mikan', label: 'Mikan (蜜柑计划 RSS + 搜索)' },
+                        { value: 'BangumiMoe', label: 'Bangumi.moe (萌番组 RSS + 标签搜索)' },
                         { value: 'DMHY', label: 'DMHY (动漫花园 RSS + 搜索)' },
                         { value: 'ACGRip', label: 'ACG.RIP (番剧 RSS + 搜索)' },
                         { value: 'RSS', label: '通用 RSS 2.0 / Atom 种子源' },
@@ -1119,14 +1167,38 @@ export function IndexerModal({
                 </label>
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-4">
+                <label className="sm:col-span-12 block text-xs">
+                  <span className="inline-flex items-center gap-1.5 text-slate-600 font-medium">
+                    <Network className="h-3.5 w-3.5 text-sky-600" />
+                    HTTP / SOCKS5 代理服务器（可选 · 海外公开源或 PT 站点加速）
+                  </span>
+                  <input
+                    type="text"
+                    value={httpProxy}
+                    onChange={(e) => {
+                      setHttpProxy(e.target.value);
+                      setTestResult(null);
+                    }}
+                    placeholder={`留空直连，或填写如 ${sampleProxyPlaceholder}`}
+                    className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500/25"
+                  />
+                </label>
+              </div>
+
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-900/10 bg-slate-900/[0.025] px-3.5 py-2.5 text-xs">
                 <div className="min-w-0 flex-1">
                   <span className="text-[11px] text-slate-500 mr-2">
-                    Capabilities 握手预览：
+                    真实 HTTP 握手预览：
                   </span>
                   <code className="font-mono text-[11px] text-sky-700 break-all">
                     GET {endpointPreview}
                   </code>
+                  {httpProxy.trim() && (
+                    <span className="ml-2 inline-flex items-center gap-1 rounded border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-700">
+                      代理 {httpProxy.trim()}
+                    </span>
+                  )}
                 </div>
                 <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer shrink-0">
                   <input

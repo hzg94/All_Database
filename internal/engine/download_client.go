@@ -220,8 +220,19 @@ func isSimulatedLANHost(host string) bool {
 	return false
 }
 
+// CustomDownloadTransport allows unit tests to intercept HTTP wire requests in restricted sandboxes without opening TCP listen sockets.
+// In production this is always nil and real TCP/TLS sockets are used.
+var CustomDownloadTransport http.RoundTripper
+
 func newDownloadClientHTTP(dc model.DownloadClient, timeout time.Duration) *http.Client {
 	jar, _ := cookiejar.New(nil)
+	if CustomDownloadTransport != nil {
+		return &http.Client{
+			Timeout:   timeout,
+			Transport: CustomDownloadTransport,
+			Jar:       jar,
+		}
+	}
 	dialer := &net.Dialer{
 		Timeout:   3 * time.Second,
 		KeepAlive: 15 * time.Second,

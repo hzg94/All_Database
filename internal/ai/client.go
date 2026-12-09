@@ -471,7 +471,57 @@ const mediaIdentifySystemPrompt = `你是一个专业的影视媒体库识别与
 8. confidence 只能是 "high"、"medium" 或 "low"。
 9. 必须为输入中的每一个 idx 返回对应记录。`
 
-// IdentifyMediaFiles sends local media file metadata in batches to the configured AI provider and returns structured classifications.
+// IdentifySingleMediaFile classifies a single local media file via the configured AI provider for real-time one-by-one scanning.
+func (c *Client) IdentifySingleMediaFile(
+	ctx context.Context,
+	cfg model.AIConfig,
+	file FilePromptItem,
+	existingHints []ExistingSeriesHint,
+) (IdentifiedFile, error) {
+	if err := ValidateConfig(cfg, true); err != nil {
+		return IdentifiedFile{}, err
+	}
+	if len(existingHints) > 80 {
+		existingHints = existingHints[:80]
+	}
+
+	reqBody := map[string]any{
+		"files": []FilePromptItem{file},
+	}
+	if len(existingHints) > 0 {
+		reqBody["existingLibrarySeries"] = existingHints
+	}
+	payloadBytes, err := json.Marshal(reqBody)
+	if err != nil {
+		return IdentifiedFile{}, err
+	}
+	userPrompt := "请识别以下单个本地路径扫描到的影视文件，并返回完整 JSON（确保 items 中包含该文件记录）：\n" + string(payloadBytes)
+
+	rawReply, err := c.invokeChat(ctx, cfg, mediaIdentifySystemPrompt, userPrompt, 1024)
+	if err != nil {
+		return IdentifiedFile{}, err
+	}
+
+	parsedList, parseErr := parseIdentifiedJSON(rawReply)
+	if parseErr != nil {
+		return IdentifiedFile{}, parseErr
+	}
+	if len(parsedList) == 0 {
+		return IdentifiedFile{}, errors.New("AI 未返回该文件的识别记录")
+	}
+
+	chosen := parsedList[0]
+	for _, item := range parsedList {
+		if item.Index == file.Index {
+			chosen = item
+			break
+		}
+	}
+	chosen.Index = file.Index
+	return normalizeIdentifiedItem(chosen, file), nil
+}
+
+// IdentifyMediaFiles sends local media file metadata in batches (or 1-by-1 when BatchSize <= 1) to the configured AI provider.
 func (c *Client) IdentifyMediaFiles(
 	ctx context.Context,
 	cfg model.AIConfig,
@@ -487,7 +537,7 @@ func (c *Client) IdentifyMediaFiles(
 
 	batchSize := cfg.BatchSize
 	if batchSize <= 0 {
-		batchSize = 30
+		batchSize = 1
 	}
 
 	if len(existingHints) > 80 {
@@ -505,6 +555,18 @@ func (c *Client) IdentifyMediaFiles(
 			end = len(files)
 		}
 		chunk := files[start:end]
+
+		if len(chunk) == 1 {
+			singleRes, err := c.IdentifySingleMediaFile(ctx, cfg, chunk[0], existingHints)
+			if err != nil {
+				lastErr = err
+				warnings = append(warnings, fmt.Sprintf("第 %d 个文件 (%s) AI 识别失败: %v", start+1, chunk[0].RelPath, err))
+				continue
+			}
+			successBatches++
+			results[chunk[0].Index] = singleRes
+			continue
+		}
 
 		reqBody := map[string]any{
 			"files": chunk,
@@ -612,6 +674,16 @@ func parseIdentifiedJSON(raw string) ([]IdentifiedFile, error) {
 	}
 	if len(wrapped.Files) > 0 {
 		return wrapped.Files, nil
+	}
+
+	// Fallback: handle direct single JSON object (e.g. {"idx":0,"title":"...","ignore":false})
+	var single struct {
+		IdentifiedFile
+		HasTitle  *string `json:"title"`
+		HasIgnore *bool   `json:"ignore"`
+	}
+	if err := json.Unmarshal([]byte(jsonText), &single); err == nil && (single.HasTitle != nil || single.HasIgnore != nil) {
+		return []IdentifiedFile{single.IdentifiedFile}, nil
 	}
 	return []IdentifiedFile{}, nil
 }

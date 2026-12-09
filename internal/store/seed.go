@@ -115,7 +115,7 @@ func DefaultAIConfig() model.AIConfig {
 		Model:             modelName,
 		HttpProxy:         firstNonEmptyEnv("JUMAI_AI_PROXY", "JUMAI_METADATA_PROXY"),
 		TimeoutSeconds:    60,
-		BatchSize:         30,
+		BatchSize:         1,
 		DefaultImportMode: model.ManualBindInPlace,
 	}
 }
@@ -162,9 +162,7 @@ func NormalizeAIConfig(cfg model.AIConfig) model.AIConfig {
 		cfg.TimeoutSeconds = 300
 	}
 	if cfg.BatchSize <= 0 {
-		cfg.BatchSize = 30
-	} else if cfg.BatchSize < 5 {
-		cfg.BatchSize = 5
+		cfg.BatchSize = 1
 	} else if cfg.BatchSize > 80 {
 		cfg.BatchSize = 80
 	}
@@ -176,7 +174,7 @@ func NormalizeAIConfig(cfg model.AIConfig) model.AIConfig {
 	return cfg
 }
 
-// DefaultWorkspaceSnapshot returns a clean initial workspace state with real public indexers and quality profiles, without fake demo content.
+// DefaultWorkspaceSnapshot returns a clean initial workspace state with quality profiles and empty indexers (loaded on demand via public presets or manual setup).
 func DefaultWorkspaceSnapshot() model.WorkspaceSnapshot {
 	return model.WorkspaceSnapshot{
 		QualityProfiles: []model.QualityProfile{
@@ -219,7 +217,7 @@ func DefaultWorkspaceSnapshot() model.WorkspaceSnapshot {
 			},
 		},
 		RootFolders:     []model.RootFolder{},
-		Indexers:        DefaultRealIndexers(),
+		Indexers:        []model.Indexer{},
 		DownloadClients: []model.DownloadClient{},
 		Naming: model.MediaNamingConfig{
 			RenameEpisodes:           true,

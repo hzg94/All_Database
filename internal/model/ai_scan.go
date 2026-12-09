@@ -31,6 +31,7 @@ type AIScanRequest struct {
 	SkipBound        bool            `json:"skipBound"`
 	SkipSamples      bool            `json:"skipSamples"`
 	MinFileSizeMB    float64         `json:"minFileSizeMB,omitempty"`
+	OneByOne         bool            `json:"oneByOne,omitempty"`
 	ImportMode       ManualBindMode  `json:"importMode,omitempty"`
 	TargetRootFolder string          `json:"targetRootFolder,omitempty"`
 	QualityProfileID string          `json:"qualityProfileId,omitempty"`
@@ -148,4 +149,29 @@ type AIScanApplyResult struct {
 	ImportMode         ManualBindMode            `json:"importMode"`
 	Groups             []AIScanApplyGroupOutcome `json:"groups"`
 	Errors             []string                  `json:"errors,omitempty"`
+}
+
+// AIScanStreamEvent represents one incremental progress or result frame during a streaming one-by-one AI scan.
+type AIScanStreamEvent struct {
+	Type              string                   `json:"type"`
+	Phase             string                   `json:"phase,omitempty"`
+	CurrentIndex      int                      `json:"currentIndex,omitempty"`
+	TotalCandidates   int                      `json:"totalCandidates,omitempty"`
+	TotalFilesFound   int                      `json:"totalFilesFound,omitempty"`
+	SkippedBoundFiles int                      `json:"skippedBoundFiles,omitempty"`
+	SkippedSamples    int                      `json:"skippedSamples,omitempty"`
+	IdentifiedFiles   int                      `json:"identifiedFiles,omitempty"`
+	IgnoredByAIFiles  int                      `json:"ignoredByAiFiles,omitempty"`
+	CurrentFilePath   string                   `json:"currentFilePath,omitempty"`
+	CurrentRelPath    string                   `json:"currentRelPath,omitempty"`
+	CurrentFileName   string                   `json:"currentFileName,omitempty"`
+	CurrentSizeGB     float64                  `json:"currentSizeGB,omitempty"`
+	Message           string                   `json:"message,omitempty"`
+	FileCandidate     *AIScanFileCandidate     `json:"fileCandidate,omitempty"`
+	Group             *AIScanWorkGroup         `json:"group,omitempty"`
+	Preview           *AIScanPreviewResult     `json:"preview,omitempty"`
+	ImportOutcome     *AIScanApplyGroupOutcome `json:"importOutcome,omitempty"`
+	ApplyResult       *AIScanApplyResult       `json:"applyResult,omitempty"`
+	Bootstrap         any                      `json:"bootstrap,omitempty"`
+	Error             string                   `json:"error,omitempty"`
 }

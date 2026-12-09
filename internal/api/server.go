@@ -788,6 +788,20 @@ func (s *Server) registerRoutes() {
 	}))
 
 	// Queue, History & Blocklist
+	s.mux.HandleFunc("POST /api/v3/queue/sync", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
+		synced, imported, err := s.svc.SyncDownloadQueue()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"syncedCount":   synced,
+			"importedCount": imported,
+			"bootstrap":     s.svc.GetBootstrapPayload(),
+		})
+	}))
+
 	s.mux.HandleFunc("POST /api/v3/queue/{id}/pause", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
 		if err := s.svc.ToggleQueuePause(r.PathValue("id")); err != nil {
 			writeError(w, err)
@@ -931,6 +945,68 @@ func (s *Server) registerRoutes() {
 			"onlineCount": onlineCount,
 			"totalCount":  totalCount,
 			"bootstrap":   s.svc.GetBootstrapPayload(),
+		})
+	}))
+
+	s.mux.HandleFunc("GET /api/v3/settings/indexers/public-presets", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
+		presets := s.svc.ListPublicIndexerPresets()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"presets": presets,
+		})
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/settings/indexers/public-presets/probe", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			PresetIDs  []string `json:"presetIds"`
+			HttpProxy  string   `json:"httpProxy"`
+			ProxyScope string   `json:"proxyScope"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		outcomes, onlineCount, err := s.svc.ProbePublicIndexerPresets(req.PresetIDs, req.HttpProxy, req.ProxyScope)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          true,
+			"onlineCount": onlineCount,
+			"totalCount":  len(outcomes),
+			"outcomes":    outcomes,
+		})
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/settings/indexers/public-presets/load", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			PresetIDs  []string `json:"presetIds"`
+			HttpProxy  string   `json:"httpProxy"`
+			ProxyScope string   `json:"proxyScope"`
+			ProbeLive  *bool    `json:"probeLive"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		probeLive := true
+		if req.ProbeLive != nil {
+			probeLive = *req.ProbeLive
+		}
+		added, updated, onlineCount, outcomes, err := s.svc.LoadPublicIndexerPresets(req.PresetIDs, req.HttpProxy, req.ProxyScope, probeLive)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"addedCount":   added,
+			"updatedCount": updated,
+			"onlineCount":  onlineCount,
+			"totalCount":   len(outcomes),
+			"outcomes":     outcomes,
+			"bootstrap":    s.svc.GetBootstrapPayload(),
 		})
 	}))
 
@@ -1394,6 +1470,60 @@ func (s *Server) registerRoutes() {
 			resp["bootstrap"] = s.svc.GetBootstrapPayload()
 		}
 		writeJSON(w, http.StatusOK, resp)
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/ai/scan/stream", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		var req model.AIScanRequest
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		req.OneByOne = true
+		if err := s.svc.ValidateAIScanRequest(req); err != nil {
+			writeError(w, err)
+			return
+		}
+
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+
+		writeFrame := func(ev model.AIScanStreamEvent) {
+			raw, mErr := json.Marshal(ev)
+			if mErr != nil {
+				return
+			}
+			_, _ = w.Write(raw)
+			_, _ = w.Write([]byte("\n"))
+			flusher.Flush()
+		}
+
+		preview, _, scanErr := s.svc.ScanPathsWithAIStream(r.Context(), req, writeFrame)
+		if scanErr != nil && r.Context().Err() == nil {
+			msg := scanErr.Error()
+			for _, prefix := range []string{
+				engine.ErrValidation.Error() + ": ",
+				engine.ErrUnauthorized.Error() + ": ",
+				engine.ErrForbidden.Error() + ": ",
+			} {
+				msg = strings.TrimPrefix(msg, prefix)
+			}
+			writeFrame(model.AIScanStreamEvent{
+				Type:    "error",
+				Phase:   "done",
+				Preview: &preview,
+				Error:   msg,
+				Message: msg,
+			})
+		}
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/ai/scan/apply", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {

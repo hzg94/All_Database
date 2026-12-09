@@ -14,6 +14,7 @@ import {
   HardDriveDownload,
   Loader2,
   Lock,
+  Network,
   Play,
   PlugZap,
   Plus,
@@ -54,9 +55,9 @@ import { GlassSelect } from './GlassSelect';
 import { IndexerLivePreviewModal } from './IndexerLivePreviewModal';
 import {
   IndexerModal,
-  REAL_PUBLIC_INDEXER_PRESETS,
   resolveIndexerDisplayUrl,
 } from './IndexerModal';
+import { PublicIndexerPresetsModal } from './PublicIndexerPresetsModal';
 import { MetadataSettingsPanel } from './MetadataSettingsPanel';
 import { AISettingsPanel } from './AISettingsPanel';
 
@@ -188,7 +189,7 @@ export function SettingsView({
   const [editingIndexer, setEditingIndexer] = useState<Indexer | null>(null);
   const [previewingIndexer, setPreviewingIndexer] = useState<Indexer | null>(null);
   const [probingAll, setProbingAll] = useState(false);
-  const [installingPresets, setInstallingPresets] = useState(false);
+  const [publicPresetsModalOpen, setPublicPresetsModalOpen] = useState(false);
 
   // Download client modal & testing state
   const [clientModalOpen, setClientModalOpen] = useState(false);
@@ -212,6 +213,10 @@ export function SettingsView({
   // Automation draft & backup file input
   const [autoDraft, setAutoDraft] = useState<AutomationConfig>(automation);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setAutoDraft(automation);
+  }, [automation]);
 
   const handleSelectTab = (next: SettingsTab) => {
     setTabDirection(
@@ -647,84 +652,29 @@ export function SettingsView({
                   </div>
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">
-                      真实在线索引源矩阵 (Torznab / RSS / Nyaa / Mikan / DMHY / Prowlarr)
+                      真实在线索引源矩阵 (Torznab / EZTV / YTS / Apibay / ShowRSS / Mikan / Nyaa / Prowlarr)
                     </h3>
                     <p className="mt-0.5 text-xs text-slate-500">
                       已启用 RSS 同步{' '}
                       <span className="font-mono font-semibold text-slate-800">
                         {indexers.filter((i) => i.enableRss).length}
                       </span>{' '}
-                      / {indexers.length} 个索引源 · 所有连通性探测与种子搜索均执行真实 HTTP 请求（无模拟握手）
+                      / {indexers.length} 个索引源 · 所有连通性探测与种子搜索均执行真实 HTTP 请求（无模拟握手与假在线状态）
                     </p>
                   </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {isAdmin &&
-                    REAL_PUBLIC_INDEXER_PRESETS.some(
-                      (p) =>
-                        !indexers.some(
-                          (ix) =>
-                            ix.id === p.id ||
-                            ix.url.replace(/\/+$/, '').toLowerCase() ===
-                              p.url.replace(/\/+$/, '').toLowerCase()
-                        )
-                    ) && (
-                      <button
-                        type="button"
-                        disabled={installingPresets}
-                        onClick={async () => {
-                          setInstallingPresets(true);
-                          try {
-                            for (const ix of indexers) {
-                              if (
-                                ix.url.includes('.local') ||
-                                ix.url.includes('nyaa.si/api/torznab')
-                              ) {
-                                await api.deleteIndexer(ix.id).catch(() => {});
-                              }
-                            }
-                            let lastBoot: BootstrapPayload | undefined;
-                            let added = 0;
-                            for (const preset of REAL_PUBLIC_INDEXER_PRESETS) {
-                              const exists = indexers.some(
-                                (ix) =>
-                                  !ix.url.includes('.local') &&
-                                  !ix.url.includes('nyaa.si/api/torznab') &&
-                                  (ix.id === preset.id ||
-                                    ix.url.replace(/\/+$/, '').toLowerCase() ===
-                                      preset.url.replace(/\/+$/, '').toLowerCase())
-                              );
-                              if (!exists) {
-                                const res = await api.saveIndexer(preset);
-                                lastBoot = res.bootstrap;
-                                added += 1;
-                              }
-                            }
-                            if (lastBoot && onBootstrapUpdated) {
-                              onBootstrapUpdated(lastBoot);
-                            }
-                            onNotify(`已接入 ${added} 个真实在线公开索引源`);
-                          } catch (err) {
-                            onNotify(
-                              err instanceof Error
-                                ? err.message
-                                : '导入真实公开索引源失败'
-                            );
-                          } finally {
-                            setInstallingPresets(false);
-                          }
-                        }}
-                        className="glass-control inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold text-emerald-700 hover:bg-white dark:hover:bg-white/[0.08] whitespace-nowrap disabled:opacity-50"
-                      >
-                        {installingPresets ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
-                        )}
-                        一键载入真实公开源
-                      </button>
-                    )}
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setPublicPresetsModalOpen(true)}
+                      className="glass-control inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold text-emerald-700 hover:bg-white dark:hover:bg-white/[0.08] whitespace-nowrap"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
+                      一键载入真实公开源
+                    </button>
+                  )}
 
                   {canEdit && indexers.length > 0 && (
                     <button
@@ -775,18 +725,28 @@ export function SettingsView({
                   <p className="text-sm font-medium text-slate-700">
                     当前尚未配置索引器
                   </p>
-                  <p className="text-xs text-slate-500">
-                    可点击上方「一键载入真实公开源」接入 AnimeTosho、Nyaa.si、蜜柑计划 Mikan、动漫花园 DMHY 与 ACG.RIP，或接入本地 Prowlarr / PT 私站。
+                  <p className="text-xs text-slate-500 max-w-2xl mx-auto">
+                    支持按分类勾选导入 EZTV、ShowRSS、YTS 4K、Apibay、Nyaa 真人区、蜜柑计划 Mikan、萌番组 Bangumi.moe、AnimeTosho 等 13 个真实公开源并并发执行 HTTP 握手测活，或手动接入本地 Prowlarr / PT 私站。
                   </p>
                   {isAdmin && (
-                    <button
-                      type="button"
-                      onClick={openCreateIndexerModal}
-                      className="glass-cta inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-white"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      接入首个真实索引器
-                    </button>
+                    <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setPublicPresetsModalOpen(true)}
+                        className="glass-control inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-emerald-700 hover:bg-white dark:hover:bg-white/[0.08]"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
+                        一键载入真实公开源
+                      </button>
+                      <button
+                        type="button"
+                        onClick={openCreateIndexerModal}
+                        className="glass-cta inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-white"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        手动新增索引器
+                      </button>
+                    </div>
                   )}
                 </div>
               ) : (
@@ -880,6 +840,15 @@ export function SettingsView({
                                 ) : (
                                   <span className="text-amber-600 font-medium">
                                     待验证
+                                  </span>
+                                )}
+                                {idx.httpProxy && (
+                                  <span
+                                    title={`代理: ${idx.httpProxy}`}
+                                    className="inline-flex items-center gap-0.5 rounded border border-sky-500/20 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-700"
+                                  >
+                                    <Network className="h-2.5 w-2.5" />
+                                    代理已配
                                   </span>
                                 )}
                                 {idx.apiKey && (
@@ -2021,26 +1990,16 @@ export function SettingsView({
                     }}
                     className="glass-panel rounded-2xl p-6 space-y-4"
                   >
-                    <h3 className="text-base font-semibold text-slate-900">
-                      自动化抓取与模拟引擎参数
-                    </h3>
+                    <div>
+                      <h3 className="text-base font-semibold text-slate-900">
+                        自动化抓取与入库参数
+                      </h3>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        Go 后台调度器每 2.5 秒通过原生 RPC 轮询在线下载器并经 SSE 推送真实进度
+                      </p>
+                    </div>
                     <label className="flex items-center justify-between gap-3 text-xs text-slate-700 cursor-pointer">
-                      <span>后台实时推进下载队列进度 (SSE)</span>
-                      <input
-                        type="checkbox"
-                        disabled={!canEdit}
-                        checked={autoDraft.autoDownloadSimulation}
-                        onChange={(e) =>
-                          setAutoDraft({
-                            ...autoDraft,
-                            autoDownloadSimulation: e.target.checked,
-                          })
-                        }
-                        className="h-4 w-4 rounded border-slate-300 accent-sky-600"
-                      />
-                    </label>
-                    <label className="flex items-center justify-between gap-3 text-xs text-slate-700 cursor-pointer">
-                      <span>下载进度达 100% 后自动硬链接重命名入库</span>
+                      <span>下载进度达 100% 后自动硬链接 / 移动重命名入库</span>
                       <input
                         type="checkbox"
                         disabled={!canEdit}
@@ -2183,6 +2142,19 @@ export function SettingsView({
               setEditingIndexer(null);
             }}
             onSave={onSaveIndexer}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {publicPresetsModalOpen && (
+          <PublicIndexerPresetsModal
+            key="public-indexer-presets-modal"
+            existingIndexers={indexers}
+            defaultHttpProxy={metadata?.httpProxy || ai?.httpProxy}
+            onClose={() => setPublicPresetsModalOpen(false)}
+            onBootstrapUpdated={onBootstrapUpdated}
+            onNotify={onNotify}
           />
         )}
       </AnimatePresence>

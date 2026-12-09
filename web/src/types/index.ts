@@ -128,6 +128,17 @@ export type IndexerImplementation =
   | 'Torznab'
   | 'Newznab'
   | 'Prowlarr'
+  | 'EZTV'
+  | 'ShowRSS'
+  | 'YTS'
+  | 'Apibay'
+  | 'InternetArchive'
+  | 'BangumiMoe'
+  | 'Nyaa'
+  | 'Mikan'
+  | 'DMHY'
+  | 'ACGRip'
+  | 'RSS'
   | (string & {});
 
 export interface Indexer {
@@ -138,6 +149,7 @@ export interface Indexer {
   url: string;
   apiPath?: string;
   apiKey?: string;
+  httpProxy?: string;
   categories?: number[];
   animeCategories?: number[];
   animeStandardFormatSearch?: boolean;
@@ -159,7 +171,7 @@ export interface Indexer {
   verifySsl?: boolean;
   timeoutSeconds?: number;
   tags?: string[];
-  status: 'online' | 'warning' | 'offline';
+  status: 'online' | 'unverified' | 'warning' | 'offline';
   lastCheckedAt?: string;
   latencyMs?: number;
   lastMessage?: string;
@@ -167,6 +179,31 @@ export interface Indexer {
 
 export interface IndexerTestResult {
   ok: boolean;
+  latencyMs: number;
+  detail: string;
+  resolvedUrl?: string;
+  capabilities?: string[];
+}
+
+export type PublicIndexerCategory = 'tv' | 'movie' | 'all' | 'anime';
+export type PublicIndexerProxyScope = 'recommended' | 'all' | 'none';
+
+export interface PublicIndexerPreset {
+  id: string;
+  category: PublicIndexerCategory | string;
+  region: 'cn' | 'global' | string;
+  needsProxy: boolean;
+  recommended: boolean;
+  subtitle: string;
+  sampleQuery?: string;
+  indexer: Indexer;
+}
+
+export interface PublicIndexerProbeOutcome {
+  id: string;
+  name: string;
+  ok: boolean;
+  status: 'online' | 'offline' | 'unverified' | string;
   latencyMs: number;
   detail: string;
   resolvedUrl?: string;
@@ -262,11 +299,19 @@ export interface QueueItem {
   protocol: 'Torrent' | 'Usenet';
   indexer: string;
   downloadClient: string;
+  downloadClientId?: string;
+  externalId?: string;
+  infoHash?: string;
+  magnetUrl?: string;
+  downloadUrl?: string;
+  contentPath?: string;
+  savePath?: string;
+  clientState?: string;
   sizeGB: number;
   progress: number;
   speedMBps: number;
   etaMinutes: number;
-  status: 'downloading' | 'paused' | 'queued' | 'failed';
+  status: 'downloading' | 'paused' | 'queued' | 'completed' | 'failed';
   errorMessage?: string;
   addedAt: string;
 }
@@ -685,6 +730,7 @@ export interface AIScanRequest {
   skipBound: boolean;
   skipSamples: boolean;
   minFileSizeMB?: number;
+  oneByOne?: boolean;
   importMode?: ManualBindMode;
   targetRootFolder?: string;
   qualityProfileId?: string;
@@ -794,4 +840,41 @@ export interface AIScanApplyResult {
   importMode: ManualBindMode;
   groups: AIScanApplyGroupOutcome[];
   errors?: string[];
+}
+
+export type AIScanStreamEventType =
+  | 'scan_started'
+  | 'file_discovered'
+  | 'ai_calling'
+  | 'file_identified'
+  | 'file_ignored'
+  | 'file_failed'
+  | 'metadata_matching'
+  | 'group_updated'
+  | 'importing'
+  | 'completed'
+  | 'error';
+
+export interface AIScanStreamEvent {
+  type: AIScanStreamEventType;
+  phase?: 'discovering' | 'identifying' | 'importing' | 'done' | string;
+  currentIndex?: number;
+  totalCandidates?: number;
+  totalFilesFound?: number;
+  skippedBoundFiles?: number;
+  skippedSamples?: number;
+  identifiedFiles?: number;
+  ignoredByAiFiles?: number;
+  currentFilePath?: string;
+  currentRelPath?: string;
+  currentFileName?: string;
+  currentSizeGB?: number;
+  message?: string;
+  fileCandidate?: AIScanFileCandidate;
+  group?: AIScanWorkGroup;
+  preview?: AIScanPreviewResult;
+  importOutcome?: AIScanApplyGroupOutcome;
+  applyResult?: AIScanApplyResult;
+  bootstrap?: BootstrapPayload;
+  error?: string;
 }

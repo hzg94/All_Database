@@ -142,7 +142,44 @@ func TestAIScanAPIEndpointsEndToEnd(t *testing.T) {
 		t.Fatalf("PUT /api/v3/settings/ai failed: %s", recSave.Body.String())
 	}
 
-	// 3. Scan preview endpoint
+	// 3. Stream scan preview endpoint (NDJSON one-by-one events)
+	recStream := doReq(t, srv, http.MethodPost, "/api/v3/ai/scan/stream", auth.Token, "", model.AIScanRequest{
+		Paths:         []string{scanDir},
+		Recursive:     true,
+		SkipBound:     true,
+		SkipSamples:   true,
+		MatchMetadata: false,
+		AutoImport:    false,
+	})
+	if recStream.Code != http.StatusOK {
+		t.Fatalf("POST /api/v3/ai/scan/stream failed: %s", recStream.Body.String())
+	}
+	lines := strings.Split(strings.TrimSpace(recStream.Body.String()), "\n")
+	var streamCalling, streamIdentified int
+	var finalStreamPreview *model.AIScanPreviewResult
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var ev model.AIScanStreamEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("invalid NDJSON frame %q: %v", line, err)
+		}
+		if ev.Type == "ai_calling" {
+			streamCalling++
+		}
+		if ev.Type == "file_identified" {
+			streamIdentified++
+		}
+		if ev.Type == "completed" && ev.Preview != nil {
+			finalStreamPreview = ev.Preview
+		}
+	}
+	if streamCalling != 2 || streamIdentified != 2 || finalStreamPreview == nil || len(finalStreamPreview.Groups) != 2 {
+		t.Fatalf("unexpected stream frames: calling=%d identified=%d finalPreview=%+v", streamCalling, streamIdentified, finalStreamPreview)
+	}
+
+	// 4. Synchronous scan preview endpoint
 	recScan := doReq(t, srv, http.MethodPost, "/api/v3/ai/scan", auth.Token, "", model.AIScanRequest{
 		Paths:         []string{scanDir},
 		Recursive:     true,

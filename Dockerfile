@@ -3,15 +3,16 @@
 # ------------------------------------------------------------------------------
 # Stage 1: Build React + Vite frontend
 # ------------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM oven/bun:1-alpine AS web-builder
 
 WORKDIR /src/web
 
-COPY web/package.json ./
-RUN npm install --no-audit --no-fund
+COPY web/package.json web/bun.lock ./
+RUN --mount=type=cache,target=/root/.bun/install/cache \
+    bun install --frozen-lockfile
 
 COPY web/ ./
-RUN npm run build
+RUN bun run --bun build
 
 # ------------------------------------------------------------------------------
 # Stage 2: Build Go backend with native SQLite3 (CGO + WAL)
@@ -19,8 +20,6 @@ RUN npm run build
 FROM golang:1.24-bookworm AS go-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    libc6-dev \
     libsqlite3-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -32,7 +31,8 @@ RUN if [ -f go.sum ]; then go mod download; fi
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/jumai ./cmd/jumai
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/jumai ./cmd/jumai
 
 # ------------------------------------------------------------------------------
 # Stage 3: Production runtime image

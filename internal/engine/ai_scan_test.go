@@ -252,22 +252,44 @@ func TestAIScanPathsPreviewAndAutoImport(t *testing.T) {
 		t.Fatalf("UpdateAIConfig failed: %v", err)
 	}
 
-	// 1. Preview scan first
-	preview, applyRes, err := svc.ScanPathsWithAI(context.Background(), model.AIScanRequest{
+	// 1. Preview scan first (default BatchSize=1 scans and calls AI one file at a time)
+	var streamEvents []model.AIScanStreamEvent
+	preview, applyRes, err := svc.ScanPathsWithAIStream(context.Background(), model.AIScanRequest{
 		Recursive:     true,
 		SkipBound:     true,
 		SkipSamples:   true,
 		MatchMetadata: true,
 		AutoImport:    false,
+	}, func(ev model.AIScanStreamEvent) {
+		streamEvents = append(streamEvents, ev)
 	})
 	if err != nil {
-		t.Fatalf("ScanPathsWithAI preview failed: %v", err)
+		t.Fatalf("ScanPathsWithAIStream preview failed: %v", err)
 	}
 	if applyRes != nil {
 		t.Fatalf("expected nil applyRes on preview")
 	}
-	if aiCalls != 1 {
-		t.Fatalf("expected 1 batched AI call, got %d", aiCalls)
+	if aiCalls != 5 {
+		t.Fatalf("expected 5 one-by-one AI calls for 5 candidate files, got %d", aiCalls)
+	}
+	aiCallingCount := 0
+	fileIdentifiedCount := 0
+	fileIgnoredCount := 0
+	completedCount := 0
+	for _, ev := range streamEvents {
+		switch ev.Type {
+		case "ai_calling":
+			aiCallingCount++
+		case "file_identified":
+			fileIdentifiedCount++
+		case "file_ignored":
+			fileIgnoredCount++
+		case "completed":
+			completedCount++
+		}
+	}
+	if aiCallingCount != 5 || fileIdentifiedCount != 4 || fileIgnoredCount != 1 || completedCount != 1 {
+		t.Fatalf("unexpected stream event counts: calling=%d identified=%d ignored=%d completed=%d", aiCallingCount, fileIdentifiedCount, fileIgnoredCount, completedCount)
 	}
 	if preview.SkippedBoundFiles != 1 || preview.SkippedSamples != 1 {
 		t.Fatalf("expected 1 skipped bound and 1 skipped sample, got bound=%d sample=%d", preview.SkippedBoundFiles, preview.SkippedSamples)

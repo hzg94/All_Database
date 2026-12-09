@@ -3,12 +3,10 @@ package api
 import (
 	"bytes"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -161,25 +159,25 @@ func TestEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("login with TOTP failed: %s", recLoginOTP.Body.String())
 	}
 
-	// Register a real reachable local test qBittorrent stub so download client checks succeed
-	qbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Register a real reachable local test qBittorrent stub via CustomDownloadTransport so download client checks succeed in sandbox
+	tr := installAPIMockTransport(t)
+	tr.register("127.0.0.1:18099", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v2/app/version":
 			_, _ = w.Write([]byte("v4.6.5"))
 		case "/api/v2/app/webapiVersion":
 			_, _ = w.Write([]byte("2.9.3"))
+		case "/api/v2/torrents/info":
+			_, _ = w.Write([]byte("[]"))
 		default:
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
-	defer qbSrv.Close()
-	qbHost, qbPortStr, _ := net.SplitHostPort(strings.TrimPrefix(qbSrv.URL, "http://"))
-	qbPort, _ := strconv.Atoi(qbPortStr)
 	recClient := doReq(t, srv, http.MethodPost, "/api/v3/settings/download-clients", setupData.Token, "", map[string]any{
 		"name":           "Test qBittorrent",
 		"implementation": "qBittorrent",
-		"host":           qbHost,
-		"port":           qbPort,
+		"host":           "127.0.0.1",
+		"port":           18099,
 		"enabled":        true,
 	})
 	if recClient.Code != http.StatusOK {

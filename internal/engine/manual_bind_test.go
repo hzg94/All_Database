@@ -86,12 +86,14 @@ func TestManualBindInPlaceHardlinkMoveAndSlotCreation(t *testing.T) {
 
 	// Put ep1 in active download queue to verify manual bind clears redundant queue task
 	_, err = svc.GrabRelease(created.ID, ep1ID, model.ReleaseCandidate{
-		ID:       "rel-test",
-		Title:    "Starlight.Voyagers.S01E01.720p.WEB.mkv",
-		Indexer:  "TestIdx",
-		Protocol: "Torrent",
-		Quality:  model.QualityWEBDL720p,
-		SizeGB:   1.2,
+		ID:        "rel-test",
+		Title:     "Starlight.Voyagers.S01E01.720p.WEB.mkv",
+		Indexer:   "TestIdx",
+		Protocol:  "Torrent",
+		Quality:   model.QualityWEBDL720p,
+		SizeGB:    1.2,
+		InfoHash:  "0123456789abcdef0123456789abcdef01234567",
+		MagnetURL: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Starlight.Voyagers.S01E01",
 	})
 	if err != nil {
 		t.Fatalf("GrabRelease failed: %v", err)

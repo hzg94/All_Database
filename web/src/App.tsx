@@ -814,41 +814,58 @@ export function App() {
                             setData(res.bootstrap);
                           }, '切换下载任务状态失败')
                         }
-                        onCompleteImport={async (id) => {
-                          const target = ws.queue.find((q) => q.id === id);
-                          const res = await api.completeQueueImport(id);
-                          setData(res.bootstrap);
-                          if (target) {
-                            const code = formatEpisodeCode(
-                              target.seasonNumber,
-                              target.episodeNumber
-                            );
+                        onCompleteImport={(id) =>
+                          void runWithNotify(async () => {
+                            const target = ws.queue.find((q) => q.id === id);
+                            const res = await api.completeQueueImport(id);
+                            setData(res.bootstrap);
+                            if (target) {
+                              const code = formatEpisodeCode(
+                                target.seasonNumber,
+                                target.episodeNumber
+                              );
+                              notify(
+                                `《${target.seriesTitle}》${code} 已完成磁盘文件归档入库`
+                              );
+                            }
+                          }, '文件入库失败，请检查下载状态或远程路径映射')
+                        }
+                        onRemoveQueue={(id, addToBlocklist) =>
+                          void runWithNotify(async () => {
+                            const res = await api.removeQueue(id, addToBlocklist);
+                            setData(res.bootstrap);
                             notify(
-                              `《${target.seriesTitle}》${code} 已重命名并导入媒体库`
+                              addToBlocklist
+                                ? '已从下载器移除任务并加入黑名单'
+                                : '已从下载器取消并移除任务'
                             );
-                          }
+                          }, '移除下载任务失败')
+                        }
+                        onSyncQueue={async () => {
+                          await runWithNotify(async () => {
+                            const res = await api.syncQueue();
+                            setData(res.bootstrap);
+                            notify(
+                              res.importedCount > 0
+                                ? `已同步 ${res.syncedCount} 个远端任务，并自动入库 ${res.importedCount} 集`
+                                : `已与下载客户端同步（当前追踪 ${res.syncedCount} 个任务）`
+                            );
+                          }, '同步下载客户端队列失败');
                         }}
-                        onRemoveQueue={async (id, addToBlocklist) => {
-                          const res = await api.removeQueue(id, addToBlocklist);
-                          setData(res.bootstrap);
-                          notify(
-                            addToBlocklist
-                              ? '已移除下载任务并加入黑名单'
-                              : '已取消该下载任务'
-                          );
-                        }}
-                        onToggleAutoSimulation={async (enabled) => {
-                          const res = await api.updateAutomation({
-                            ...ws.automation,
-                            autoDownloadSimulation: enabled,
-                          });
-                          setData(res.bootstrap);
-                          notify(
-                            enabled
-                              ? '已开启 Go 后台实时下载进度推进与自动入库'
-                              : '已暂停后台下载进度模拟'
-                          );
-                        }}
+                        onToggleAutoImport={(enabled) =>
+                          void runWithNotify(async () => {
+                            const res = await api.updateAutomation({
+                              ...ws.automation,
+                              autoImportCompleted: enabled,
+                            });
+                            setData(res.bootstrap);
+                            notify(
+                              enabled
+                                ? '已开启下载完成后自动硬链接 / 移动重命名入库'
+                                : '已关闭自动入库（下载完成后需手动点击「立即入库」）'
+                            );
+                          }, '更新自动入库配置失败')
+                        }
                         onClearHistory={async () => {
                           const res = await api.clearHistory();
                           setData(res.bootstrap);
@@ -1038,7 +1055,7 @@ export function App() {
                         onSaveAutomation={async (cfg) => {
                           const res = await api.updateAutomation(cfg);
                           setData(res.bootstrap);
-                          notify('自动化抓取与模拟参数已保存');
+                          notify('自动化抓取与入库参数已保存');
                         }}
                         onSaveMetadata={async (cfg) => {
                           const res = await api.updateMetadataConfig(cfg);
