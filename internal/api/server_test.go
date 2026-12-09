@@ -850,3 +850,106 @@ func TestLanguageAndTimezonePersistenceAndICSFeed(t *testing.T) {
 	}
 }
 
+func TestBootstrapSlicesNeverSerializeAsNull(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	recSetup := doReq(t, srv, http.MethodPost, "/api/v3/auth/setup", "", "", map[string]any{
+		"username":        "admin",
+		"displayName":     "Admin",
+		"email":           "admin@jumai.local",
+		"password":        "jumai2026",
+		"confirmPassword": "jumai2026",
+		"rememberMe":      true,
+	})
+	if recSetup.Code != http.StatusOK {
+		t.Fatalf("setup failed: %d %s", recSetup.Code, recSetup.Body.String())
+	}
+	var setupResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(recSetup.Body.Bytes(), &setupResp)
+
+	assertJSONArrayField := func(obj map[string]any, key string) []any {
+		t.Helper()
+		val, exists := obj[key]
+		if !exists {
+			t.Fatalf("expected key %q to exist in JSON object", key)
+		}
+		arr, ok := val.([]any)
+		if !ok || arr == nil {
+			t.Fatalf("expected %q to serialize as JSON array [], got %T (%v)", key, val, val)
+		}
+		return arr
+	}
+
+	// Empty /api/v3/series must be [] rather than null
+	recSeries := doReq(t, srv, http.MethodGet, "/api/v3/series", setupResp.Token, "", nil)
+	if recSeries.Code != http.StatusOK {
+		t.Fatalf("GET /api/v3/series failed: %d", recSeries.Code)
+	}
+	if strings.TrimSpace(recSeries.Body.String()) != "[]" {
+		t.Fatalf("expected empty /api/v3/series to be [], got %s", recSeries.Body.String())
+	}
+
+	// Fresh /api/v3/bootstrap must have non-null arrays for all collection fields (especially queue/notifications/history)
+	recBoot := doReq(t, srv, http.MethodGet, "/api/v3/bootstrap", setupResp.Token, "", nil)
+	if recBoot.Code != http.StatusOK {
+		t.Fatalf("GET /api/v3/bootstrap failed: %d %s", recBoot.Code, recBoot.Body.String())
+	}
+	var rawBoot map[string]any
+	if err := json.Unmarshal(recBoot.Body.Bytes(), &rawBoot); err != nil {
+		t.Fatalf("unmarshal bootstrap failed: %v", err)
+	}
+	ws, ok := rawBoot["workspace"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing workspace map in bootstrap")
+	}
+	for _, key := range []string{
+		"series",
+		"qualityProfiles",
+		"indexers",
+		"downloadClients",
+		"rootFolders",
+		"queue",
+		"history",
+		"blocklist",
+		"catalog",
+		"notifications",
+		"scheduledTasks",
+	} {
+		assertJSONArrayField(ws, key)
+	}
+	sys, ok := rawBoot["systemStatus"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing systemStatus map in bootstrap")
+	}
+	assertJSONArrayField(sys, "healthChecks")
+	assertJSONArrayField(sys, "scheduledTasks")
+
+	// Add a series without genres and verify nested arrays remain non-null []
+	recAdd := doReq(t, srv, http.MethodPost, "/api/v3/series", setupResp.Token, "", map[string]any{
+		"catalogItem": map[string]any{
+			"title":      "无标签测试剧集",
+			"year":       2026,
+			"status":     "continuing",
+			"seriesType": "standard",
+		},
+		"qualityProfileId": "qp-1080-web",
+		"rootFolder":       "/media/tv",
+		"monitorStrategy":  "none",
+	})
+	if recAdd.Code != http.StatusCreated {
+		t.Fatalf("add series failed: %d %s", recAdd.Code, recAdd.Body.String())
+	}
+	var addResp map[string]any
+	_ = json.Unmarshal(recAdd.Body.Bytes(), &addResp)
+	createdSer := addResp["createdSeries"].(map[string]any)
+	assertJSONArrayField(createdSer, "genres")
+	seasons := assertJSONArrayField(createdSer, "seasons")
+	if len(seasons) == 0 {
+		t.Fatalf("expected non-empty seasons on created series")
+	}
+	firstSeason := seasons[0].(map[string]any)
+	assertJSONArrayField(firstSeason, "episodes")
+}
+

@@ -225,7 +225,7 @@ function PosterWallTile({
   const cleanMeta =
     net && !GENERIC_NETWORKS.has(net)
       ? net
-      : item.genres.length > 0
+      : (item.genres ?? []).length > 0
         ? localizeText(item.genres[0])
         : shortType;
 
@@ -417,7 +417,7 @@ function PosterWallTile({
             <div className="pointer-events-none absolute inset-x-2.5 bottom-2 flex items-center justify-between gap-2">
               <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] font-medium text-white/90 backdrop-blur-md opacity-0 group-hover:opacity-100 transition-opacity duration-200 truncate">
                 {shortType}
-                {item.genres[0] ? ` · ${localizeText(item.genres[0])}` : ''}
+                {item.genres?.[0] ? ` · ${localizeText(item.genres[0])}` : ''}
               </span>
               {stats.totalEpisodes > 0 && (
                 <span className="ml-auto font-mono text-[10px] font-medium text-white/85 tabular-nums drop-shadow-sm">
@@ -567,7 +567,7 @@ export function SeriesLibraryView({
       } else {
         tvCount += 1;
       }
-      for (const g of item.genres) {
+      for (const g of item.genres ?? []) {
         const clean = g.trim();
         if (clean) {
           genreCounts.set(clean, (genreCounts.get(clean) ?? 0) + 1);

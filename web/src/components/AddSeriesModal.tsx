@@ -274,7 +274,7 @@ export function AddSeriesModal({
         item.title.toLowerCase().includes(q) ||
         item.originalTitle.toLowerCase().includes(q) ||
         item.network.toLowerCase().includes(q) ||
-        item.genres.some((g) => g.toLowerCase().includes(q))
+        (item.genres ?? []).some((g) => g.toLowerCase().includes(q))
     );
   }, [catalog, searchTerm]);
 
@@ -840,7 +840,7 @@ export function AddSeriesModal({
                                     {item.year}
                                   </span>{' '}
                                   · {item.seriesType === 'anime' ? '动漫' : '标准剧集'} ·{' '}
-                                  {item.genres.join(' / ')} · 共 {item.seasonsCount} 季
+                                  {(item.genres ?? []).join(' / ')} · 共 {item.seasonsCount} 季
                                 </p>
                               </div>
                               {alreadyAdded ? (

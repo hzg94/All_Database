@@ -176,6 +176,10 @@ func NewService(st store.Store, hub *sse.Hub) (*Service, error) {
 	if ReconcileScheduledTasksLocked(&loaded.Workspace) {
 		migrated = true
 	}
+	normalizeWorkspaceSnapshotSlices(&loaded.Workspace)
+	if loaded.Accounts == nil {
+		loaded.Accounts = []model.UserAccount{}
+	}
 	svc := &Service{
 		autoTaskInFlight: make(map[string]bool),
 		taskLastRun:      make(map[string]time.Time),
@@ -1211,35 +1215,82 @@ type FullBootstrapPayload struct {
 	SystemStatus model.SystemStatus      `json:"systemStatus"`
 }
 
+func cloneNonNilSlice[T any](src []T) []T {
+	if len(src) == 0 {
+		return []T{}
+	}
+	out := make([]T, len(src))
+	copy(out, src)
+	return out
+}
+
+func normalizeSeriesSlices(ser *model.Series) {
+	if ser == nil {
+		return
+	}
+	ser.Genres = cloneNonNilSlice(ser.Genres)
+	if len(ser.Seasons) == 0 {
+		ser.Seasons = []model.Season{}
+		return
+	}
+	seasons := make([]model.Season, len(ser.Seasons))
+	for j, sea := range ser.Seasons {
+		seaCopy := sea
+		seaCopy.Episodes = cloneNonNilSlice(sea.Episodes)
+		seasons[j] = seaCopy
+	}
+	ser.Seasons = seasons
+}
+
+func normalizeWorkspaceSnapshotSlices(ws *model.WorkspaceSnapshot) {
+	if ws == nil {
+		return
+	}
+	ws.QualityProfiles = cloneNonNilSlice(ws.QualityProfiles)
+	for i := range ws.QualityProfiles {
+		ws.QualityProfiles[i].AllowedQualities = cloneNonNilSlice(ws.QualityProfiles[i].AllowedQualities)
+	}
+	ws.Indexers = cloneNonNilSlice(ws.Indexers)
+	for i := range ws.Indexers {
+		ws.Indexers[i].Categories = cloneNonNilSlice(ws.Indexers[i].Categories)
+		ws.Indexers[i].AnimeCategories = cloneNonNilSlice(ws.Indexers[i].AnimeCategories)
+		if len(ws.Indexers[i].RequiredFlags) > 0 {
+			ws.Indexers[i].RequiredFlags = cloneNonNilSlice(ws.Indexers[i].RequiredFlags)
+		}
+		if len(ws.Indexers[i].Tags) > 0 {
+			ws.Indexers[i].Tags = cloneNonNilSlice(ws.Indexers[i].Tags)
+		}
+	}
+	ws.DownloadClients = cloneNonNilSlice(ws.DownloadClients)
+	for i := range ws.DownloadClients {
+		if len(ws.DownloadClients[i].Tags) > 0 {
+			ws.DownloadClients[i].Tags = cloneNonNilSlice(ws.DownloadClients[i].Tags)
+		}
+	}
+	ws.RootFolders = cloneNonNilSlice(ws.RootFolders)
+	ws.Queue = cloneNonNilSlice(ws.Queue)
+	for i := range ws.Queue {
+		if len(ws.Queue[i].TaskFiles) > 0 {
+			ws.Queue[i].TaskFiles = cloneNonNilSlice(ws.Queue[i].TaskFiles)
+		}
+	}
+	ws.History = cloneNonNilSlice(ws.History)
+	ws.Blocklist = cloneNonNilSlice(ws.Blocklist)
+	ws.Catalog = cloneNonNilSlice(ws.Catalog)
+	for i := range ws.Catalog {
+		ws.Catalog[i].Genres = cloneNonNilSlice(ws.Catalog[i].Genres)
+	}
+	ws.Notifications = cloneNonNilSlice(ws.Notifications)
+	ws.ScheduledTasks = cloneNonNilSlice(ws.ScheduledTasks)
+	ws.Series = cloneNonNilSlice(ws.Series)
+	for i := range ws.Series {
+		normalizeSeriesSlices(&ws.Series[i])
+	}
+}
+
 func cloneWorkspaceSnapshotForRead(src model.WorkspaceSnapshot) model.WorkspaceSnapshot {
 	ws := src
-	ws.QualityProfiles = append([]model.QualityProfile(nil), src.QualityProfiles...)
-	ws.Indexers = append([]model.Indexer(nil), src.Indexers...)
-	ws.DownloadClients = append([]model.DownloadClient(nil), src.DownloadClients...)
-	ws.RootFolders = append([]model.RootFolder(nil), src.RootFolders...)
-	ws.Queue = append([]model.QueueItem(nil), src.Queue...)
-	ws.History = append([]model.HistoryRecord(nil), src.History...)
-	ws.Blocklist = append([]model.BlocklistItem(nil), src.Blocklist...)
-	ws.Catalog = append([]model.CatalogSeriesItem(nil), src.Catalog...)
-	ws.Notifications = append([]model.NotificationItem(nil), src.Notifications...)
-	ws.ScheduledTasks = append([]model.ScheduledTaskInfo(nil), src.ScheduledTasks...)
-	if len(src.Series) > 0 {
-		ws.Series = make([]model.Series, len(src.Series))
-		for i, ser := range src.Series {
-			serCopy := ser
-			if len(ser.Seasons) > 0 {
-				serCopy.Seasons = make([]model.Season, len(ser.Seasons))
-				for j, sea := range ser.Seasons {
-					seaCopy := sea
-					seaCopy.Episodes = append([]model.Episode(nil), sea.Episodes...)
-					serCopy.Seasons[j] = seaCopy
-				}
-			}
-			ws.Series[i] = serCopy
-		}
-	} else {
-		ws.Series = []model.Series{}
-	}
+	normalizeWorkspaceSnapshotSlices(&ws)
 	ws.RssSync.SeenItemsCount = len(src.RssSync.SeenItems)
 	ws.RssSync.SeenItems = nil
 	if len(src.RssSync.Cursors) > 0 {
@@ -1251,8 +1302,16 @@ func cloneWorkspaceSnapshotForRead(src model.WorkspaceSnapshot) model.WorkspaceS
 	}
 	if src.RssSync.LastReport != nil {
 		repCopy := *src.RssSync.LastReport
-		repCopy.GrabbedItems = append([]model.RssGrabbedItemSummary(nil), src.RssSync.LastReport.GrabbedItems...)
-		repCopy.IndexerSummaries = append([]model.RssIndexerSyncSummary(nil), src.RssSync.LastReport.IndexerSummaries...)
+		if len(src.RssSync.LastReport.GrabbedItems) > 0 {
+			repCopy.GrabbedItems = cloneNonNilSlice(src.RssSync.LastReport.GrabbedItems)
+		} else {
+			repCopy.GrabbedItems = nil
+		}
+		if len(src.RssSync.LastReport.IndexerSummaries) > 0 {
+			repCopy.IndexerSummaries = cloneNonNilSlice(src.RssSync.LastReport.IndexerSummaries)
+		} else {
+			repCopy.IndexerSummaries = nil
+		}
 		ws.RssSync.LastReport = &repCopy
 	}
 	return ws
@@ -1272,7 +1331,8 @@ func (s *Service) GetBootstrapPayload() FullBootstrapPayload {
 
 func (s *Service) buildSystemStatusLocked() model.SystemStatus {
 	loc, _ := s.primaryLocationLocked()
-	tasksCopy := append([]model.ScheduledTaskInfo(nil), s.state.Workspace.ScheduledTasks...)
+	tasksCopy := cloneNonNilSlice(s.state.Workspace.ScheduledTasks)
+	healthChecks := cloneNonNilSlice(ComputeHealthChecksWithStore(s.state.Workspace, s.store.Path()))
 	return model.SystemStatus{
 		Version:        "2.4.0",
 		GoVersion:      runtime.Version(),
@@ -1281,7 +1341,7 @@ func (s *Service) buildSystemStatusLocked() model.SystemStatus {
 		UptimeSeconds:  int64(time.Since(s.startedAt).Seconds()),
 		StartedAt:      FormatLocalTimestamp(s.startedAt.In(loc)),
 		ServerTime:     FormatLocalTimestamp(time.Now().In(loc)),
-		HealthChecks:   ComputeHealthChecksWithStore(s.state.Workspace, s.store.Path()),
+		HealthChecks:   healthChecks,
 		ScheduledTasks: tasksCopy,
 	}
 }
@@ -1483,7 +1543,7 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 		QualityProfileID: input.QualityProfileID,
 		RootFolder:       input.RootFolder,
 		RuntimeMinutes:   cat.RuntimeMinutes,
-		Genres:           cat.Genres,
+		Genres:           cloneNonNilSlice(cat.Genres),
 		Overview:         cat.Overview,
 		PosterKey:        posterKey,
 		AccentHue:        cat.AccentHue,
@@ -3978,7 +4038,7 @@ func (s *Service) syncDownloadQueueInternal(allowAutoImport bool) (syncedCount i
 	var queueAfter []model.QueueItem
 	if changed {
 		_ = s.persistLocked()
-		queueAfter = append([]model.QueueItem(nil), s.state.Workspace.Queue...)
+		queueAfter = cloneNonNilSlice(s.state.Workspace.Queue)
 	}
 	s.mu.Unlock()
 
@@ -4854,7 +4914,10 @@ func (s *Service) SendTestNotificationForUser(userID, tokenHash string) (model.N
 func (s *Service) ExportWorkspaceBackup() model.WorkspaceSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.state.Workspace
+	ws := cloneWorkspaceSnapshotForRead(s.state.Workspace)
+	ws.RssSync.SeenItems = cloneNonNilSlice(s.state.Workspace.RssSync.SeenItems)
+	ws.RssSync.SeenItemsCount = len(ws.RssSync.SeenItems)
+	return ws
 }
 
 func (s *Service) ImportWorkspaceBackup(snapshot model.WorkspaceSnapshot) error {
@@ -4863,9 +4926,7 @@ func (s *Service) ImportWorkspaceBackup(snapshot model.WorkspaceSnapshot) error 
 		s.mu.Unlock()
 		return fmt.Errorf("%w: 备份文件缺少必要的画质方案配置", ErrValidation)
 	}
-	if snapshot.RootFolders == nil {
-		snapshot.RootFolders = []model.RootFolder{}
-	}
+	normalizeWorkspaceSnapshotSlices(&snapshot)
 	for i := range snapshot.Indexers {
 		snapshot.Indexers[i] = NormalizeIndexer(snapshot.Indexers[i])
 	}

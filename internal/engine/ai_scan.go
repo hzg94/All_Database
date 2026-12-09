@@ -756,10 +756,10 @@ func (s *Service) ValidateAIScanRequest(req model.AIScanRequest) error {
 
 func cloneAIScanWorkGroup(grp *model.AIScanWorkGroup) model.AIScanWorkGroup {
 	if grp == nil {
-		return model.AIScanWorkGroup{}
+		return model.AIScanWorkGroup{Files: []model.AIScanFileCandidate{}}
 	}
 	out := *grp
-	out.Files = append([]model.AIScanFileCandidate(nil), grp.Files...)
+	out.Files = cloneNonNilSlice(grp.Files)
 	return out
 }
 
@@ -800,7 +800,7 @@ func (s *Service) ScanPathsWithAIStream(
 
 	snapshotPreview := func() model.AIScanPreviewResult {
 		snap := preview
-		snap.ScannedPaths = append([]string(nil), preview.ScannedPaths...)
+		snap.ScannedPaths = cloneNonNilSlice(preview.ScannedPaths)
 		snap.UnidentifiedFiles = append([]string(nil), preview.UnidentifiedFiles...)
 		snap.IgnoredItems = append([]model.AIScanFileCandidate(nil), preview.IgnoredItems...)
 		snap.Warnings = append([]string(nil), preview.Warnings...)
@@ -1919,7 +1919,7 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 		QualityProfileID: input.QualityProfileID,
 		RootFolder:       input.RootFolder,
 		RuntimeMinutes:   cat.RuntimeMinutes,
-		Genres:           cat.Genres,
+		Genres:           cloneNonNilSlice(cat.Genres),
 		Overview:         cat.Overview,
 		PosterKey:        posterKey,
 		AccentHue:        cat.AccentHue,

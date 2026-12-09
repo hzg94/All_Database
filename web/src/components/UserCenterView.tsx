@@ -1529,7 +1529,7 @@ export function UserCenterView({
                     </h2>
                   </div>
                   <span className="font-mono text-xs text-slate-500 tabular-nums">
-                    共 {user.sessions.length} 个会话
+                    共 {(user.sessions ?? []).length} 个会话
                   </span>
                 </div>
                 <div className="overflow-x-auto">
@@ -1546,7 +1546,7 @@ export function UserCenterView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-900/6">
-                      {user.sessions.map((session) => (
+                      {(user.sessions ?? []).map((session) => (
                         <tr
                           key={session.id}
                           className="hover:bg-slate-900/[0.02] transition-colors"
@@ -2490,7 +2490,7 @@ export function UserCenterView({
                         <span>
                           {resetPwdMember.id === user.id
                             ? '同时注销除当前设备外的其他登录会话'
-                            : `强制下线该成员已登录的设备会话（当前 ${resetPwdMember.sessions.length} 个会话）`}
+                            : `强制下线该成员已登录的设备会话（当前 ${(resetPwdMember.sessions ?? []).length} 个会话）`}
                         </span>
                       </label>
 

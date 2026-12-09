@@ -38,6 +38,7 @@ import type {
   SeriesStatus,
   SeriesType,
   SetupOwnerPayload,
+  SystemStatus,
   TOTPSetupPayload,
   UserProfile,
   UserRole,
@@ -112,6 +113,126 @@ export class ApiError extends Error {
   }
 }
 
+function normalizeSeries(s: Series): Series {
+  return {
+    ...s,
+    genres: Array.isArray(s.genres) ? s.genres : [],
+    seasons: Array.isArray(s.seasons)
+      ? s.seasons.map((sea) => ({
+          ...sea,
+          episodes: Array.isArray(sea.episodes) ? sea.episodes : [],
+        }))
+      : [],
+  };
+}
+
+function normalizeUserProfile(u: UserProfile): UserProfile {
+  return {
+    ...u,
+    sessions: Array.isArray(u.sessions) ? u.sessions : [],
+  };
+}
+
+function normalizeWorkspaceSnapshot(ws: WorkspaceSnapshot): WorkspaceSnapshot {
+  return {
+    ...ws,
+    series: Array.isArray(ws.series) ? ws.series.map(normalizeSeries) : [],
+    qualityProfiles: Array.isArray(ws.qualityProfiles)
+      ? ws.qualityProfiles.map((p) => ({
+          ...p,
+          allowedQualities: Array.isArray(p.allowedQualities)
+            ? p.allowedQualities
+            : [],
+        }))
+      : [],
+    indexers: Array.isArray(ws.indexers)
+      ? ws.indexers.map((idx) => ({
+          ...idx,
+          categories: Array.isArray(idx.categories) ? idx.categories : [],
+          animeCategories: Array.isArray(idx.animeCategories)
+            ? idx.animeCategories
+            : [],
+        }))
+      : [],
+    downloadClients: Array.isArray(ws.downloadClients)
+      ? ws.downloadClients
+      : [],
+    rootFolders: Array.isArray(ws.rootFolders) ? ws.rootFolders : [],
+    queue: Array.isArray(ws.queue) ? ws.queue : [],
+    history: Array.isArray(ws.history) ? ws.history : [],
+    blocklist: Array.isArray(ws.blocklist) ? ws.blocklist : [],
+    catalog: Array.isArray(ws.catalog)
+      ? ws.catalog.map((c) => ({
+          ...c,
+          genres: Array.isArray(c.genres) ? c.genres : [],
+        }))
+      : [],
+    notifications: Array.isArray(ws.notifications) ? ws.notifications : [],
+    scheduledTasks: Array.isArray(ws.scheduledTasks) ? ws.scheduledTasks : [],
+  };
+}
+
+function normalizeSystemStatus(sys: SystemStatus): SystemStatus {
+  return {
+    ...sys,
+    healthChecks: Array.isArray(sys.healthChecks) ? sys.healthChecks : [],
+    scheduledTasks: Array.isArray(sys.scheduledTasks) ? sys.scheduledTasks : [],
+  };
+}
+
+export function normalizeBootstrapPayload(
+  payload: BootstrapPayload
+): BootstrapPayload {
+  return {
+    workspace: normalizeWorkspaceSnapshot(
+      payload.workspace ?? ({} as WorkspaceSnapshot)
+    ),
+    systemStatus: normalizeSystemStatus(
+      payload.systemStatus ?? ({} as SystemStatus)
+    ),
+  };
+}
+
+function normalizeApiResponse(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return raw;
+  const obj = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...obj };
+
+  if (obj.workspace && obj.systemStatus) {
+    return normalizeBootstrapPayload(obj as unknown as BootstrapPayload);
+  }
+  if (
+    'qualityProfiles' in obj &&
+    'series' in obj &&
+    'queue' in obj &&
+    !('workspace' in obj)
+  ) {
+    return normalizeWorkspaceSnapshot(obj as unknown as WorkspaceSnapshot);
+  }
+  if (obj.bootstrap && typeof obj.bootstrap === 'object') {
+    out.bootstrap = normalizeBootstrapPayload(obj.bootstrap as BootstrapPayload);
+  }
+  if (obj.user && typeof obj.user === 'object') {
+    out.user = normalizeUserProfile(obj.user as UserProfile);
+  }
+  if (obj.currentUser && typeof obj.currentUser === 'object') {
+    out.currentUser = normalizeUserProfile(obj.currentUser as UserProfile);
+  }
+  if (obj.member && typeof obj.member === 'object') {
+    out.member = normalizeUserProfile(obj.member as UserProfile);
+  }
+  if (Array.isArray(obj.members)) {
+    out.members = (obj.members as UserProfile[]).map(normalizeUserProfile);
+  }
+  if (obj.series && typeof obj.series === 'object' && !Array.isArray(obj.series)) {
+    out.series = normalizeSeries(obj.series as Series);
+  }
+  if (obj.createdSeries && typeof obj.createdSeries === 'object') {
+    out.createdSeries = normalizeSeries(obj.createdSeries as Series);
+  }
+  return out;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getStoredToken();
   const headers = new Headers(init?.headers || {});
@@ -137,7 +258,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       data.totpRequired
     );
   }
-  return data as T;
+  return normalizeApiResponse(data) as T;
 }
 
 export const api = {
@@ -448,7 +569,7 @@ export const api = {
         data.code
       );
     }
-    return data as {
+    return normalizeApiResponse(data) as {
       ok: boolean;
       posterUrl: string;
       series?: Series;
@@ -1039,7 +1160,9 @@ export const api = {
     const flushLine = (rawLine: string) => {
       const trimmed = rawLine.trim();
       if (!trimmed) return;
-      const parsed = JSON.parse(trimmed) as AIScanStreamEvent;
+      const parsed = normalizeApiResponse(
+        JSON.parse(trimmed)
+      ) as AIScanStreamEvent;
       onEvent(parsed);
     };
 

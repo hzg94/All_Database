@@ -40,8 +40,8 @@ export function computeSeriesStats(series: Series): SeriesComputedStats {
   let sizeGB = 0;
   let nextAirDate: string | null = null;
 
-  for (const season of series.seasons) {
-    for (const ep of season.episodes) {
+  for (const season of series.seasons ?? []) {
+    for (const ep of season.episodes ?? []) {
       totalEpisodes += 1;
       if (ep.monitored) monitoredEpisodes += 1;
       if (ep.status === 'downloaded') {
@@ -81,7 +81,7 @@ export function filterAndSortSeries(
 
   const filtered = seriesList.filter((item) => {
     if (q) {
-      const haystack = `${item.title} ${item.originalTitle} ${item.network} ${item.year} ${item.genres.join(' ')} ${(item.tags ?? []).join(' ')} ${(item.directors ?? []).join(' ')} ${(item.cast ?? []).join(' ')}`.toLowerCase();
+      const haystack = `${item.title} ${item.originalTitle} ${item.network} ${item.year} ${(item.genres ?? []).join(' ')} ${(item.tags ?? []).join(' ')} ${(item.directors ?? []).join(' ')} ${(item.cast ?? []).join(' ')}`.toLowerCase();
       if (!haystack.includes(q)) return false;
     }
 
@@ -94,7 +94,7 @@ export function filterAndSortSeries(
         if (item.seriesType !== 'anime') return false;
       } else if (genreFilter === '__standard__') {
         if (item.seriesType !== 'standard') return false;
-      } else if (!item.genres.includes(genreFilter)) {
+      } else if (!(item.genres ?? []).includes(genreFilter)) {
         return false;
       }
     }
@@ -145,10 +145,10 @@ export interface EpisodeWithSeries {
 
 export function getMissingEpisodes(seriesList: Series[]): EpisodeWithSeries[] {
   const result: EpisodeWithSeries[] = [];
-  for (const series of seriesList) {
+  for (const series of seriesList ?? []) {
     if (!series.monitored) continue;
-    for (const season of series.seasons) {
-      for (const episode of season.episodes) {
+    for (const season of series.seasons ?? []) {
+      for (const episode of season.episodes ?? []) {
         if (episode.monitored && episode.status === 'missing') {
           result.push({ series, episode });
         }
@@ -168,17 +168,17 @@ export function getCutoffUnmetEpisodes(
   seriesList: Series[],
   profiles: QualityProfile[]
 ): CutoffUnmetItem[] {
-  const profileMap = new Map(profiles.map((p) => [p.id, p]));
+  const profileMap = new Map((profiles ?? []).map((p) => [p.id, p]));
   const result: CutoffUnmetItem[] = [];
 
-  for (const series of seriesList) {
+  for (const series of seriesList ?? []) {
     if (!series.monitored) continue;
     const profile = profileMap.get(series.qualityProfileId);
     if (!profile || !profile.upgradeAllowed) continue;
     const cutoffRank = QUALITY_RANK[profile.cutoff];
 
-    for (const season of series.seasons) {
-      for (const episode of season.episodes) {
+    for (const season of series.seasons ?? []) {
+      for (const episode of season.episodes ?? []) {
         if (
           episode.monitored &&
           episode.status === 'downloaded' &&

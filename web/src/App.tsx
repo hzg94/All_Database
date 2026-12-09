@@ -195,13 +195,14 @@ function AppShell() {
 
   // Subscribe to real-time SSE updates from Go server
   const handleQueueProgress = useCallback((queue: QueueItem[]) => {
+    const safeQueue = Array.isArray(queue) ? queue : [];
     setData((prev) =>
       prev
         ? {
             ...prev,
             workspace: {
               ...prev.workspace,
-              queue,
+              queue: safeQueue,
             },
           }
         : prev
@@ -355,17 +356,17 @@ function AppShell() {
     activeUser?.role === 'admin' || activeUser?.role === 'curator';
   const isAdmin = activeUser?.role === 'admin';
 
-  const missingCount = ws ? getMissingEpisodes(ws.series).length : 0;
+  const missingCount = ws ? getMissingEpisodes(ws.series ?? []).length : 0;
   const unreadNotifs = ws
-    ? ws.notifications.filter((n) => !n.read).length
+    ? (ws.notifications ?? []).filter((n) => !n.read).length
     : 0;
   const healthWarnings = sys
-    ? sys.healthChecks.filter((h) => h.severity !== 'ok').length
+    ? (sys.healthChecks ?? []).filter((h) => h.severity !== 'ok').length
     : 0;
 
   const selectedSeries =
     ws && selectedSeriesId
-      ? ws.series.find((s) => s.id === selectedSeriesId) ?? null
+      ? (ws.series ?? []).find((s) => s.id === selectedSeriesId) ?? null
       : null;
 
   const workspaceStats = (ws?.series ?? []).reduce(
@@ -378,9 +379,9 @@ function AppShell() {
     },
     {
       monitoredSeries: 0,
-      totalSeries: ws?.series.length ?? 0,
+      totalSeries: ws?.series?.length ?? 0,
       downloadedEpisodes: 0,
-      activeQueue: ws?.queue.length ?? 0,
+      activeQueue: ws?.queue?.length ?? 0,
       storageGB: 0,
     }
   );
@@ -540,8 +541,8 @@ function AppShell() {
               <SidebarNav
                 activeSection={activeSection}
                 onNavigate={handleNavigate}
-                seriesCount={ws.series.length}
-                queueCount={ws.queue.length}
+                seriesCount={ws.series?.length ?? 0}
+                queueCount={ws.queue?.length ?? 0}
                 missingCount={missingCount}
                 healthWarnings={healthWarnings}
                 currentUser={activeUser}
@@ -927,7 +928,7 @@ function AppShell() {
                         }
                         onCompleteImport={(id) =>
                           void runWithNotify(async () => {
-                            const target = ws.queue.find((q) => q.id === id);
+                            const target = (ws.queue ?? []).find((q) => q.id === id);
                             const res = await api.completeQueueImport(id);
                             setData(res.bootstrap);
                             if (target) {
@@ -1283,7 +1284,7 @@ function AppShell() {
 
         <AnimatePresence>
           {posterPickerSeriesId && ws && (() => {
-            const targetSeries = ws.series.find(
+            const targetSeries = (ws.series ?? []).find(
               (s) => s.id === posterPickerSeriesId
             );
             if (!targetSeries) return null;
@@ -1444,7 +1445,7 @@ function AppShell() {
               key="interactive-search-modal"
               series={interactiveSearchTarget.series}
               episode={interactiveSearchTarget.episode}
-              qualityProfile={ws.qualityProfiles.find(
+              qualityProfile={(ws.qualityProfiles ?? []).find(
                 (p) =>
                   p.id === interactiveSearchTarget.series.qualityProfileId
               )}

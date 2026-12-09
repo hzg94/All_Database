@@ -1273,10 +1273,10 @@ export function ManualBindModal({
                                     if (!nextSer) {
                                       return { ...cur, seriesId: nextSerId };
                                     }
-                                    const sea = nextSer.seasons.find(
+                                    const sea = (nextSer.seasons ?? []).find(
                                       (s) => s.seasonNumber === cur.seasonNumber
                                     );
-                                    const ep = sea?.episodes.find(
+                                    const ep = sea?.episodes?.find(
                                       (e) =>
                                         e.episodeNumber === cur.episodeNumber
                                     );
@@ -1289,7 +1289,7 @@ export function ManualBindModal({
                                       };
                                     }
                                     const fallback =
-                                      nextSer.seasons[0]?.episodes[0];
+                                      nextSer.seasons?.[0]?.episodes?.[0];
                                     if (fallback && !cur.useCustomSlot) {
                                       return {
                                         ...cur,

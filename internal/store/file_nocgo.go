@@ -61,6 +61,42 @@ func (f *FileStore) Load() (model.FullDatabaseState, error) {
 	st.Workspace.Metadata = NormalizeMetadataConfig(st.Workspace.Metadata)
 	st.Workspace.AI = NormalizeAIConfig(st.Workspace.AI)
 	st.Workspace.RssSync.SeenItemsCount = len(st.Workspace.RssSync.SeenItems)
+	if st.Workspace.Series == nil {
+		st.Workspace.Series = []model.Series{}
+	}
+	if st.Workspace.QualityProfiles == nil {
+		st.Workspace.QualityProfiles = []model.QualityProfile{}
+	}
+	if st.Workspace.Indexers == nil {
+		st.Workspace.Indexers = []model.Indexer{}
+	}
+	if st.Workspace.DownloadClients == nil {
+		st.Workspace.DownloadClients = []model.DownloadClient{}
+	}
+	if st.Workspace.RootFolders == nil {
+		st.Workspace.RootFolders = []model.RootFolder{}
+	}
+	if st.Workspace.Queue == nil {
+		st.Workspace.Queue = []model.QueueItem{}
+	}
+	if st.Workspace.History == nil {
+		st.Workspace.History = []model.HistoryRecord{}
+	}
+	if st.Workspace.Blocklist == nil {
+		st.Workspace.Blocklist = []model.BlocklistItem{}
+	}
+	if st.Workspace.Catalog == nil {
+		st.Workspace.Catalog = []model.CatalogSeriesItem{}
+	}
+	if st.Workspace.Notifications == nil {
+		st.Workspace.Notifications = []model.NotificationItem{}
+	}
+	if st.Workspace.ScheduledTasks == nil {
+		st.Workspace.ScheduledTasks = []model.ScheduledTaskInfo{}
+	}
+	if st.Accounts == nil {
+		st.Accounts = []model.UserAccount{}
+	}
 	return st, nil
 }
 

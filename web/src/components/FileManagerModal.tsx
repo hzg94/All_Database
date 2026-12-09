@@ -959,9 +959,9 @@ export function FileManagerModal({
 
     const items: ManualBindItemInput[] = activeRows.map((r) => {
       const ser = series.find((s) => s.id === r.seriesId);
-      const exactEp = ser?.seasons
+      const exactEp = (ser?.seasons ?? [])
         .find((sea) => sea.seasonNumber === r.seasonNumber)
-        ?.episodes.find((ep) => ep.episodeNumber === r.episodeNumber);
+        ?.episodes?.find((ep) => ep.episodeNumber === r.episodeNumber);
       return {
         filePath: r.filePath,
         seriesId: r.seriesId,
