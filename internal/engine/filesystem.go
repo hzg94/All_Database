@@ -820,3 +820,449 @@ func (s *Service) DeleteFileSystemEntries(rawPaths []string) (int, bool, error) 
 	}
 	return deleted, wsChanged, nil
 }
+
+// DeleteMediaStats summarizes physical disk files, sidecars, and directories removed during episode or series deletion.
+type DeleteMediaStats struct {
+	DeletedFiles    int `json:"deletedFiles"`
+	DeletedSidecars int `json:"deletedSidecars"`
+	DeletedDirs     int `json:"deletedDirs"`
+}
+
+func hasPathOrDescendantInSet(dirPath string, pathSet map[string]bool) bool {
+	if len(pathSet) == 0 {
+		return false
+	}
+	cleanDir := filepath.Clean(dirPath)
+	if pathSet[cleanDir] {
+		return true
+	}
+	prefix := cleanDir + "/"
+	for p := range pathSet {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isInsideAnyRootSet(target string, roots map[string]bool) bool {
+	clean := filepath.Clean(target)
+	for r := range roots {
+		if r == "" || r == "/" {
+			continue
+		}
+		if strings.HasPrefix(clean, r+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isScrapOrArtworkSidecarFile(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == ".ds_store" || lower == "thumbs.db" || lower == "desktop.ini" || strings.HasPrefix(lower, "._") {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(lower))
+	if recognizedSidecarExts[ext] {
+		return true
+	}
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".webp", ".tbn":
+		stem := strings.TrimSuffix(lower, ext)
+		for _, prefix := range []string{
+			"poster", "fanart", "banner", "landscape", "clearlogo", "clearart",
+			"logo", "thumb", "folder", "cover", "backdrop", "disc", "season",
+		} {
+			if stem == prefix || strings.HasPrefix(stem, prefix+"-") || strings.HasPrefix(stem, prefix+"_") || strings.HasPrefix(stem, "season0") || strings.HasPrefix(stem, "season1") || strings.HasPrefix(stem, "season2") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func directoryHasOnlyScrapMetadata(dirPath string) bool {
+	info, err := os.Lstat(dirPath)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	baseDepth := strings.Count(filepath.Clean(dirPath), string(os.PathSeparator))
+	onlyScrap := true
+	walkErr := filepath.WalkDir(dirPath, func(p string, d os.DirEntry, wErr error) error {
+		if wErr != nil {
+			onlyScrap = false
+			return filepath.SkipAll
+		}
+		if p == dirPath {
+			return nil
+		}
+		if strings.Count(filepath.Clean(p), string(os.PathSeparator))-baseDepth > 3 {
+			onlyScrap = false
+			return filepath.SkipAll
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			onlyScrap = false
+			return filepath.SkipAll
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if IsMediaVideoFile(d.Name()) || !isScrapOrArtworkSidecarFile(d.Name()) {
+			onlyScrap = false
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return walkErr == nil && onlyScrap
+}
+
+func countMediaVideosInDir(dirPath string) int {
+	count := 0
+	_ = filepath.WalkDir(dirPath, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if IsMediaVideoFile(d.Name()) {
+			count++
+		}
+		return nil
+	})
+	return count
+}
+
+func pruneEmptyMediaParentDirs(startDir, seriesRoot, dbPath string, protectedRoots map[string]bool, allowedContainingRoots map[string]bool) int {
+	removed := 0
+	cleanSeriesRoot := ""
+	if strings.TrimSpace(seriesRoot) != "" && strings.HasPrefix(strings.TrimSpace(seriesRoot), "/") {
+		cleanSeriesRoot = filepath.Clean(strings.TrimSpace(seriesRoot))
+	}
+	cur := filepath.Clean(startDir)
+	for range 5 {
+		if cur == "" || cur == "." || cur == "/" {
+			break
+		}
+		if isProtectedSystemPath(cur, dbPath) || hasPathOrDescendantInSet(cur, protectedRoots) {
+			break
+		}
+		inAllowedTree := (cleanSeriesRoot != "" && strings.HasPrefix(cur, cleanSeriesRoot+"/")) ||
+			isInsideAnyRootSet(cur, allowedContainingRoots)
+		if !inAllowedTree {
+			break
+		}
+		entries, err := os.ReadDir(cur)
+		if err != nil {
+			break
+		}
+		realEntries := 0
+		var junkFiles []string
+		for _, e := range entries {
+			lower := strings.ToLower(e.Name())
+			if !e.IsDir() && (lower == ".ds_store" || lower == "thumbs.db" || lower == "desktop.ini") {
+				junkFiles = append(junkFiles, filepath.Join(cur, e.Name()))
+				continue
+			}
+			realEntries++
+		}
+		if realEntries > 0 {
+			break
+		}
+		for _, jf := range junkFiles {
+			_ = os.Remove(jf)
+		}
+		if err := os.Remove(cur); err != nil {
+			break
+		}
+		removed++
+		cur = filepath.Dir(cur)
+	}
+	return removed
+}
+
+func candidateDedicatedSeriesDirs(ser model.Series, naming model.MediaNamingConfig) []string {
+	rawRoot := strings.TrimSpace(ser.RootFolder)
+	if rawRoot == "" || !strings.HasPrefix(rawRoot, "/") {
+		return nil
+	}
+	cleanRoot := filepath.Clean(rawRoot)
+	if cleanRoot == "/" || cleanRoot == "." {
+		return nil
+	}
+
+	seen := make(map[string]bool)
+	out := make([]string, 0, 6)
+	addCandidate := func(rel string) {
+		rel = strings.TrimSpace(rel)
+		if rel == "" || rel == "." || rel == ".." {
+			return
+		}
+		full := filepath.Clean(filepath.Join(cleanRoot, rel))
+		if full == cleanRoot || !strings.HasPrefix(full, cleanRoot+"/") || seen[full] {
+			return
+		}
+		seen[full] = true
+		out = append(out, full)
+	}
+
+	addCandidate(FormatSeriesFolder(naming.SeriesFolderFormat, ser, naming.ReplaceIllegalCharacters))
+
+	cleanTitle := sanitizeSinglePathSegment(ser.Title, naming.ReplaceIllegalCharacters)
+	if cleanTitle != "" {
+		addCandidate(cleanTitle)
+		if ser.Year > 0 {
+			addCandidate(fmt.Sprintf("%s (%d)", cleanTitle, ser.Year))
+			addCandidate(fmt.Sprintf("%s(%d)", cleanTitle, ser.Year))
+		}
+	}
+
+	cleanOrig := sanitizeSinglePathSegment(ser.OriginalTitle, naming.ReplaceIllegalCharacters)
+	if cleanOrig != "" && !strings.EqualFold(cleanOrig, cleanTitle) {
+		addCandidate(cleanOrig)
+		if ser.Year > 0 {
+			addCandidate(fmt.Sprintf("%s (%d)", cleanOrig, ser.Year))
+			addCandidate(fmt.Sprintf("%s(%d)", cleanOrig, ser.Year))
+		}
+	}
+
+	return out
+}
+
+// deleteSingleEpisodePhysicalFileLocked removes a bound episode video file, its matching sidecars, and empty season/series parent folders.
+func (s *Service) deleteSingleEpisodePhysicalFileLocked(
+	rawVideoPath string,
+	seriesRoot string,
+	stillReferencedFiles map[string]bool,
+	protectedRoots map[string]bool,
+	mountedRoots map[string]bool,
+) (stats DeleteMediaStats, sharedWithOtherEpisode bool, fileExisted bool, err error) {
+	trimmed := strings.TrimSpace(rawVideoPath)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") {
+		return stats, false, false, nil
+	}
+	cleanVideo := filepath.Clean(trimmed)
+	if stillReferencedFiles[cleanVideo] {
+		return stats, true, true, nil
+	}
+
+	dbPath := s.store.Path()
+	if isProtectedSystemPath(cleanVideo, dbPath) || protectedRoots[cleanVideo] {
+		return stats, false, false, fmt.Errorf("%w: 目标路径受系统或媒体库根目录保护，禁止删除 (%s)", ErrValidation, cleanVideo)
+	}
+
+	info, lErr := os.Lstat(cleanVideo)
+	if lErr != nil {
+		if errors.Is(lErr, os.ErrNotExist) {
+			return stats, false, false, nil
+		}
+		return stats, false, false, fmt.Errorf("%w: 访问磁盘物理文件失败（%v）", ErrValidation, lErr)
+	}
+	if info.IsDir() {
+		return stats, false, true, fmt.Errorf("%w: 分集文件路径指向了文件夹而非视频文件，已中止删除 (%s)", ErrValidation, cleanVideo)
+	}
+
+	sidecars := FindSidecarFiles(cleanVideo)
+	if rmErr := os.Remove(cleanVideo); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return stats, false, true, fmt.Errorf("%w: 删除磁盘物理视频文件失败（%v）", ErrValidation, rmErr)
+	}
+	stats.DeletedFiles++
+
+	videoDir := filepath.Dir(cleanVideo)
+	for _, scName := range sidecars {
+		scPath := filepath.Clean(filepath.Join(videoDir, scName))
+		if stillReferencedFiles[scPath] || isProtectedSystemPath(scPath, dbPath) || protectedRoots[scPath] {
+			continue
+		}
+		if scErr := os.Remove(scPath); scErr == nil {
+			stats.DeletedSidecars++
+		}
+	}
+
+	stats.DeletedDirs += pruneEmptyMediaParentDirs(videoDir, seriesRoot, dbPath, protectedRoots, mountedRoots)
+	return stats, false, true, nil
+}
+
+// deleteSeriesPhysicalFilesLocked removes all physical episode video files, sidecars, and dedicated series directories for deletedSeries.
+func (s *Service) deleteSeriesPhysicalFilesLocked(deletedSeries []model.Series, remainingSeries []model.Series) (DeleteMediaStats, error) {
+	var total DeleteMediaStats
+	if len(deletedSeries) == 0 {
+		return total, nil
+	}
+
+	dbPath := s.store.Path()
+	naming, _ := NormalizeNamingConfig(s.state.Workspace.Naming, false)
+
+	mountedRoots := make(map[string]bool, len(s.state.Workspace.RootFolders))
+	protectedRoots := make(map[string]bool, len(s.state.Workspace.RootFolders)+len(deletedSeries)+len(remainingSeries))
+	for _, rf := range s.state.Workspace.RootFolders {
+		if clean := filepath.Clean(strings.TrimSpace(rf.Path)); clean != "" && strings.HasPrefix(clean, "/") {
+			mountedRoots[clean] = true
+			protectedRoots[clean] = true
+		}
+	}
+	for _, ser := range deletedSeries {
+		if raw := strings.TrimSpace(ser.RootFolder); raw != "" && strings.HasPrefix(raw, "/") {
+			clean := filepath.Clean(raw)
+			protectedRoots[clean] = true
+			mountedRoots[clean] = true
+		}
+	}
+	for _, ser := range remainingSeries {
+		if raw := strings.TrimSpace(ser.RootFolder); raw != "" && strings.HasPrefix(raw, "/") {
+			clean := filepath.Clean(raw)
+			protectedRoots[clean] = true
+			mountedRoots[clean] = true
+		}
+	}
+
+	stillReferencedFiles := make(map[string]bool)
+	remainingProtectedDirs := make(map[string]bool)
+	for _, ser := range remainingSeries {
+		for _, d := range candidateDedicatedSeriesDirs(ser, naming) {
+			remainingProtectedDirs[d] = true
+		}
+		for _, sea := range ser.Seasons {
+			for _, ep := range sea.Episodes {
+				rawFP := strings.TrimSpace(ep.FilePath)
+				if rawFP == "" || !strings.HasPrefix(rawFP, "/") {
+					continue
+				}
+				cleanFP := filepath.Clean(rawFP)
+				stillReferencedFiles[cleanFP] = true
+				remainingProtectedDirs[filepath.Dir(cleanFP)] = true
+			}
+		}
+	}
+
+	type epFileTarget struct {
+		path       string
+		seriesRoot string
+		series     model.Series
+	}
+	seenFiles := make(map[string]bool)
+	fileTargets := make([]epFileTarget, 0)
+
+	for _, ser := range deletedSeries {
+		for _, sea := range ser.Seasons {
+			for _, ep := range sea.Episodes {
+				rawFP := strings.TrimSpace(ep.FilePath)
+				if rawFP == "" || !strings.HasPrefix(rawFP, "/") {
+					continue
+				}
+				cleanFP := filepath.Clean(rawFP)
+				if seenFiles[cleanFP] || stillReferencedFiles[cleanFP] {
+					continue
+				}
+				if isProtectedSystemPath(cleanFP, dbPath) || protectedRoots[cleanFP] {
+					return total, fmt.Errorf("%w: 分集路径受系统或媒体库根目录保护，禁止删除 (%s)", ErrValidation, cleanFP)
+				}
+				if info, err := os.Lstat(cleanFP); err == nil && info.IsDir() {
+					return total, fmt.Errorf("%w: 分集路径异常指向了文件夹而非视频文件，已中止删除 (%s)", ErrValidation, cleanFP)
+				}
+				seenFiles[cleanFP] = true
+				fileTargets = append(fileTargets, epFileTarget{
+					path:       cleanFP,
+					seriesRoot: ser.RootFolder,
+					series:     ser,
+				})
+			}
+		}
+	}
+
+	// 1. Delete all bound episode video files & matching sidecars
+	inPlaceParentDirs := make([]epFileTarget, 0, len(fileTargets))
+	for _, ft := range fileTargets {
+		st, _, _, err := s.deleteSingleEpisodePhysicalFileLocked(
+			ft.path,
+			ft.seriesRoot,
+			stillReferencedFiles,
+			protectedRoots,
+			mountedRoots,
+		)
+		if err != nil {
+			return total, err
+		}
+		total.DeletedFiles += st.DeletedFiles
+		total.DeletedSidecars += st.DeletedSidecars
+		total.DeletedDirs += st.DeletedDirs
+		inPlaceParentDirs = append(inPlaceParentDirs, epFileTarget{
+			path:       filepath.Dir(ft.path),
+			seriesRoot: ft.seriesRoot,
+			series:     ft.series,
+		})
+	}
+
+	// 2. Remove dedicated series folders under each deleted series's RootFolder
+	seenDirs := make(map[string]bool)
+	for _, ser := range deletedSeries {
+		cleanRoot := ""
+		if raw := strings.TrimSpace(ser.RootFolder); raw != "" && strings.HasPrefix(raw, "/") {
+			cleanRoot = filepath.Clean(raw)
+		}
+		for _, candDir := range candidateDedicatedSeriesDirs(ser, naming) {
+			if seenDirs[candDir] {
+				continue
+			}
+			seenDirs[candDir] = true
+
+			if isProtectedSystemPath(candDir, dbPath) ||
+				hasPathOrDescendantInSet(candDir, protectedRoots) ||
+				hasPathOrDescendantInSet(candDir, stillReferencedFiles) ||
+				hasPathOrDescendantInSet(candDir, remainingProtectedDirs) {
+				continue
+			}
+
+			info, err := os.Lstat(candDir)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return total, fmt.Errorf("%w: 访问剧集目录「%s」失败（%v）", ErrValidation, candDir, err)
+			}
+			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+
+			extraVideos := countMediaVideosInDir(candDir)
+			if rmErr := os.RemoveAll(candDir); rmErr != nil {
+				return total, fmt.Errorf("%w: 删除剧集物理目录「%s」失败（%v）", ErrValidation, candDir, rmErr)
+			}
+			total.DeletedFiles += extraVideos
+			total.DeletedDirs++
+			total.DeletedDirs += pruneEmptyMediaParentDirs(filepath.Dir(candDir), cleanRoot, dbPath, protectedRoots, mountedRoots)
+		}
+	}
+
+	// 3. Clean up non-canonical in-place release folders if only scrap metadata/artwork remains (zero other video files)
+	for _, pd := range inPlaceParentDirs {
+		curDir := filepath.Clean(pd.path)
+		if seenDirs[curDir] || curDir == "" || curDir == "." || curDir == "/" {
+			continue
+		}
+		seenDirs[curDir] = true
+
+		cleanRoot := ""
+		if raw := strings.TrimSpace(pd.seriesRoot); raw != "" && strings.HasPrefix(raw, "/") {
+			cleanRoot = filepath.Clean(raw)
+		}
+		inRoot := cleanRoot != "" && strings.HasPrefix(curDir, cleanRoot+"/")
+		matchesTitle := filenameMatchesSeriesTitle(filepath.Base(curDir), pd.series)
+		if !inRoot && !matchesTitle {
+			continue
+		}
+		if isProtectedSystemPath(curDir, dbPath) ||
+			hasPathOrDescendantInSet(curDir, protectedRoots) ||
+			hasPathOrDescendantInSet(curDir, stillReferencedFiles) ||
+			hasPathOrDescendantInSet(curDir, remainingProtectedDirs) {
+			continue
+		}
+		if directoryHasOnlyScrapMetadata(curDir) {
+			if err := os.RemoveAll(curDir); err == nil {
+				total.DeletedDirs++
+				total.DeletedDirs += pruneEmptyMediaParentDirs(filepath.Dir(curDir), cleanRoot, dbPath, protectedRoots, mountedRoots)
+			}
+		}
+	}
+
+	return total, nil
+}
+

@@ -523,3 +523,330 @@ func TestAutoRenameAPIEndpoints(t *testing.T) {
 		t.Fatalf("expected migrated video on disk at %s: %v", migratedTarget, err)
 	}
 }
+
+func TestMemberRoleEditAndPasswordReset(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	// 1. Setup initial admin owner
+	recSetup := doReq(t, srv, http.MethodPost, "/api/v3/auth/setup", "", "", map[string]any{
+		"username":        "owner",
+		"displayName":     "主管理员",
+		"email":           "owner@jumai.local",
+		"password":        "OwnerPass!2026",
+		"confirmPassword": "OwnerPass!2026",
+		"rememberMe":      true,
+	})
+	if recSetup.Code != http.StatusOK {
+		t.Fatalf("setup failed: %d %s", recSetup.Code, recSetup.Body.String())
+	}
+	var ownerAuth struct {
+		Token string            `json:"token"`
+		User  model.UserProfile `json:"user"`
+	}
+	_ = json.Unmarshal(recSetup.Body.Bytes(), &ownerAuth)
+
+	// 2. Create a viewer member
+	recCreate := doReq(t, srv, http.MethodPost, "/api/v3/members", ownerAuth.Token, "", map[string]any{
+		"username":    "collab01",
+		"displayName": "协作成员",
+		"email":       "collab01@jumai.local",
+		"password":    "InitialPass123",
+		"role":        "viewer",
+	})
+	if recCreate.Code != http.StatusOK {
+		t.Fatalf("create member failed: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var createResp struct {
+		Member  model.UserProfile   `json:"member"`
+		Members []model.UserProfile `json:"members"`
+	}
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &createResp)
+	memberID := createResp.Member.ID
+
+	// 3. Login as viewer member and verify viewer cannot edit members or add series
+	recLogin1 := doReq(t, srv, http.MethodPost, "/api/v3/auth/login", "", "", map[string]any{
+		"identifier": "collab01",
+		"password":   "InitialPass123",
+	})
+	if recLogin1.Code != http.StatusOK {
+		t.Fatalf("member initial login failed: %d %s", recLogin1.Code, recLogin1.Body.String())
+	}
+	var memberAuth1 struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(recLogin1.Body.Bytes(), &memberAuth1)
+
+	// Viewer attempting to promote themselves must receive 403 Forbidden
+	recSelfEscalate := doReq(t, srv, http.MethodPatch, "/api/v3/members/"+memberID, memberAuth1.Token, "", map[string]any{
+		"role": "admin",
+	})
+	if recSelfEscalate.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer calling PATCH /api/v3/members, got %d", recSelfEscalate.Code)
+	}
+
+	// Viewer attempting to add series must receive 403 Forbidden
+	recViewerAddSeries := doReq(t, srv, http.MethodPost, "/api/v3/series", memberAuth1.Token, "", map[string]any{
+		"catalogItem": map[string]any{
+			"title":             "权限校验测试剧",
+			"year":              2026,
+			"seasonsCount":      1,
+			"episodesPerSeason": 2,
+		},
+		"qualityProfileId": "qp-1080-web",
+		"rootFolder":       "/media/tv",
+		"monitorStrategy":  "all",
+	})
+	if recViewerAddSeries.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer adding series, got %d", recViewerAddSeries.Code)
+	}
+
+	// 4. Admin promotes member from viewer -> curator and updates displayName & email
+	recPromote := doReq(t, srv, http.MethodPatch, "/api/v3/members/"+memberID, ownerAuth.Token, "", map[string]any{
+		"role":        "curator",
+		"displayName": "资深策展员",
+		"email":       "curator01@jumai.local",
+	})
+	if recPromote.Code != http.StatusOK {
+		t.Fatalf("promote member failed: %d %s", recPromote.Code, recPromote.Body.String())
+	}
+	var promoteResp struct {
+		OK     bool              `json:"ok"`
+		Member model.UserProfile `json:"member"`
+	}
+	_ = json.Unmarshal(recPromote.Body.Bytes(), &promoteResp)
+	if promoteResp.Member.Role != model.RoleCurator || promoteResp.Member.DisplayName != "资深策展员" || promoteResp.Member.Email != "curator01@jumai.local" {
+		t.Fatalf("unexpected updated member profile: %+v", promoteResp.Member)
+	}
+
+	// Promoted curator can now add series immediately using their active session
+	recCuratorAddSeries := doReq(t, srv, http.MethodPost, "/api/v3/series", memberAuth1.Token, "", map[string]any{
+		"catalogItem": map[string]any{
+			"title":             "权限校验测试剧",
+			"year":              2026,
+			"seasonsCount":      1,
+			"episodesPerSeason": 2,
+		},
+		"qualityProfileId": "qp-1080-web",
+		"rootFolder":       "/media/tv",
+		"monitorStrategy":  "all",
+	})
+	if recCuratorAddSeries.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for promoted curator adding series, got %d: %s", recCuratorAddSeries.Code, recCuratorAddSeries.Body.String())
+	}
+
+	// Curator STILL cannot reset another member's password (admin only -> 403)
+	recCuratorResetForbidden := doReq(t, srv, http.MethodPost, "/api/v3/members/"+ownerAuth.User.ID+"/password", memberAuth1.Token, "", map[string]any{
+		"newPassword":     "Hacked123!",
+		"confirmPassword": "Hacked123!",
+	})
+	if recCuratorResetForbidden.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for curator resetting password, got %d", recCuratorResetForbidden.Code)
+	}
+
+	// 5. Admin self-demotion protection & invalid role / duplicate email validation
+	recSelfDemote := doReq(t, srv, http.MethodPatch, "/api/v3/members/"+ownerAuth.User.ID, ownerAuth.Token, "", map[string]any{
+		"role": "curator",
+	})
+	if recSelfDemote.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 preventing admin self-demotion, got %d: %s", recSelfDemote.Code, recSelfDemote.Body.String())
+	}
+
+	recInvalidRole := doReq(t, srv, http.MethodPatch, "/api/v3/members/"+memberID, ownerAuth.Token, "", map[string]any{
+		"role": "superroot",
+	})
+	if recInvalidRole.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid role, got %d", recInvalidRole.Code)
+	}
+
+	recDupEmail := doReq(t, srv, http.MethodPatch, "/api/v3/members/"+memberID, ownerAuth.Token, "", map[string]any{
+		"email": "owner@jumai.local",
+	})
+	if recDupEmail.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on duplicate email, got %d", recDupEmail.Code)
+	}
+
+	// 6. Enable TOTP on collab01, then test admin password reset + session revocation + optional TOTP reset
+	recTotpSetup := doReq(t, srv, http.MethodPost, "/api/v3/auth/totp/setup", memberAuth1.Token, "", nil)
+	var totpData struct {
+		Setup engine.TOTPSetupPayload `json:"setup"`
+	}
+	_ = json.Unmarshal(recTotpSetup.Body.Bytes(), &totpData)
+	recTotpVerify := doReq(t, srv, http.MethodPost, "/api/v3/auth/totp/verify", memberAuth1.Token, "", map[string]any{
+		"code": totpData.Setup.SampleCode,
+	})
+	if recTotpVerify.Code != http.StatusOK {
+		t.Fatalf("member totp verify failed: %d %s", recTotpVerify.Code, recTotpVerify.Body.String())
+	}
+
+	// Password reset validation errors (short password & mismatched confirmation)
+	recShortPwd := doReq(t, srv, http.MethodPost, "/api/v3/members/"+memberID+"/password", ownerAuth.Token, "", map[string]any{
+		"newPassword":     "123",
+		"confirmPassword": "123",
+	})
+	if recShortPwd.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on short password reset, got %d", recShortPwd.Code)
+	}
+
+	recMismatchPwd := doReq(t, srv, http.MethodPost, "/api/v3/members/"+memberID+"/password", ownerAuth.Token, "", map[string]any{
+		"newPassword":     "ResetPass!2026",
+		"confirmPassword": "DifferentPass!2026",
+	})
+	if recMismatchPwd.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on mismatched password confirmation, got %d", recMismatchPwd.Code)
+	}
+
+	// Admin resets member password with revokeSessions=true and resetTotp=true
+	recResetPwd := doReq(t, srv, http.MethodPost, "/api/v3/members/"+memberID+"/password", ownerAuth.Token, "", map[string]any{
+		"newPassword":     "ResetPass!2026",
+		"confirmPassword": "ResetPass!2026",
+		"revokeSessions":  true,
+		"resetTotp":       true,
+	})
+	if recResetPwd.Code != http.StatusOK {
+		t.Fatalf("reset member password failed: %d %s", recResetPwd.Code, recResetPwd.Body.String())
+	}
+
+	// Old session token of collab01 must now be revoked (401 Unauthorized)
+	recOldSession := doReq(t, srv, http.MethodGet, "/api/v3/bootstrap", memberAuth1.Token, "", nil)
+	if recOldSession.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked member session after password reset, got %d", recOldSession.Code)
+	}
+
+	// Old password must fail (401 Unauthorized)
+	recOldPwdLogin := doReq(t, srv, http.MethodPost, "/api/v3/auth/login", "", "", map[string]any{
+		"identifier": "collab01",
+		"password":   "InitialPass123",
+	})
+	if recOldPwdLogin.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 logging in with old password, got %d", recOldPwdLogin.Code)
+	}
+
+	// New password must succeed directly without TOTP (since resetTotp=true unbound 2FA)
+	recNewPwdLogin := doReq(t, srv, http.MethodPost, "/api/v3/auth/login", "", "", map[string]any{
+		"identifier": "curator01@jumai.local",
+		"password":   "ResetPass!2026",
+	})
+	if recNewPwdLogin.Code != http.StatusOK {
+		t.Fatalf("expected 200 logging in with reset password and updated email, got %d: %s", recNewPwdLogin.Code, recNewPwdLogin.Body.String())
+	}
+}
+
+func TestLanguageAndTimezonePersistenceAndICSFeed(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	recSetup := doReq(t, srv, http.MethodPost, "/api/v3/auth/setup", "", "", map[string]any{
+		"username":        "owner",
+		"displayName":     "管理员",
+		"email":           "owner@jumai.local",
+		"password":        "OwnerPass!2026",
+		"confirmPassword": "OwnerPass!2026",
+		"rememberMe":      true,
+	})
+	if recSetup.Code != http.StatusOK {
+		t.Fatalf("setup failed: %d %s", recSetup.Code, recSetup.Body.String())
+	}
+	var ownerAuth struct {
+		Token string            `json:"token"`
+		User  model.UserProfile `json:"user"`
+	}
+	_ = json.Unmarshal(recSetup.Body.Bytes(), &ownerAuth)
+
+	// Invalid timezone and language must return 400 Bad Request
+	recBadTZ := doReq(t, srv, http.MethodPatch, "/api/v3/auth/profile", ownerAuth.Token, "", map[string]any{
+		"timezone": "Mars/Olympus_Mons",
+	})
+	if recBadTZ.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid timezone, got %d", recBadTZ.Code)
+	}
+
+	recBadLang := doReq(t, srv, http.MethodPatch, "/api/v3/auth/profile", ownerAuth.Token, "", map[string]any{
+		"language": "de-DE",
+	})
+	if recBadLang.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported language, got %d", recBadLang.Code)
+	}
+
+	// Update profile timezone to Asia/Tokyo and language to en-US
+	recUpdate := doReq(t, srv, http.MethodPatch, "/api/v3/auth/profile", ownerAuth.Token, "", map[string]any{
+		"timezone": "Asia/Tokyo",
+		"language": "en-US",
+	})
+	if recUpdate.Code != http.StatusOK {
+		t.Fatalf("update profile failed: %d %s", recUpdate.Code, recUpdate.Body.String())
+	}
+	var profResp struct {
+		User model.UserProfile `json:"user"`
+	}
+	_ = json.Unmarshal(recUpdate.Body.Bytes(), &profResp)
+	if profResp.User.Timezone != "Asia/Tokyo" || profResp.User.Language != "en-US" {
+		t.Fatalf("unexpected saved user prefs: tz=%s lang=%s", profResp.User.Timezone, profResp.User.Language)
+	}
+
+	// Add a US series with an explicit episode airDate so we can verify timezone conversion in ICS feed
+	recAdd := doReq(t, srv, http.MethodPost, "/api/v3/series", ownerAuth.Token, "", map[string]any{
+		"catalogItem": map[string]any{
+			"title":         "人生切割术",
+			"originalTitle": "Severance",
+			"year":          2025,
+			"originCountry": "US",
+			"network":       "Apple TV+",
+			"status":        "continuing",
+			"seriesType":    "standard",
+			"seasons": []map[string]any{
+				{
+					"seasonNumber": 2,
+					"monitored":    true,
+					"episodes": []map[string]any{
+						{
+							"seasonNumber":  2,
+							"episodeNumber": 1,
+							"title":         "Hello, Ms. Cobel",
+							"airDate":       "2026-12-06",
+						},
+					},
+				},
+			},
+		},
+		"qualityProfileId": "qp-4k-hdr",
+		"rootFolder":       "/media/tv",
+		"monitorStrategy":  "all",
+	})
+	if recAdd.Code != http.StatusCreated {
+		t.Fatalf("add series failed: %d %s", recAdd.Code, recAdd.Body.String())
+	}
+
+	// 1. Default calendar.ics uses authenticated user's saved prefs (Asia/Tokyo + en-US)
+	// US 2026-12-06 21:00 ET -> 2026-12-07 11:00 Asia/Tokyo
+	recICS := doReq(t, srv, http.MethodGet, "/api/v3/feed/calendar.ics?apikey="+ownerAuth.User.APIKey, "", "", nil)
+	if recICS.Code != http.StatusOK {
+		t.Fatalf("calendar.ics failed: %d", recICS.Code)
+	}
+	icsBody := recICS.Body.String()
+	for _, needle := range []string{
+		"X-WR-CALNAME:Jumai · TV Broadcast Schedule",
+		"X-WR-TIMEZONE:Asia/Tokyo",
+		"DTSTART;TZID=Asia/Tokyo:20261207T110000",
+		"SUMMARY:Severance - S02E01 - Hello\\, Ms. Cobel",
+	} {
+		if !strings.Contains(icsBody, needle) {
+			t.Fatalf("expected %q in user-localized ICS feed, got:\n%s", needle, icsBody)
+		}
+	}
+
+	// 2. Query override (?tz=America/New_York&lang=zh-TW) overrides profile prefs cleanly
+	recOverride := doReq(t, srv, http.MethodGet, "/api/v3/feed/calendar.ics?apikey="+ownerAuth.User.APIKey+"&tz=America/New_York&lang=zh-TW", "", "", nil)
+	if recOverride.Code != http.StatusOK {
+		t.Fatalf("calendar.ics override failed: %d", recOverride.Code)
+	}
+	overrideBody := recOverride.Body.String()
+	for _, needle := range []string{
+		"X-WR-CALNAME:劇脈 · 劇集播出排期",
+		"X-WR-TIMEZONE:America/New_York",
+		"DTSTART;TZID=America/New_York:20261206T210000",
+	} {
+		if !strings.Contains(overrideBody, needle) {
+			t.Fatalf("expected %q in overridden ICS feed, got:\n%s", needle, overrideBody)
+		}
+	}
+}
+

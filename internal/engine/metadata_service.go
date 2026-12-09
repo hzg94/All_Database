@@ -68,6 +68,7 @@ func (s *Service) UpdateMetadataConfig(cfg model.MetadataConfig) (model.Metadata
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	prev := store.NormalizeMetadataConfig(s.state.Workspace.Metadata)
 	normalized := store.NormalizeMetadataConfig(cfg)
 	// Preserve explicitly cleared APIKey/HttpProxy/DoubanCookie if user cleared them
 	normalized.TmdbAPIKey = strings.TrimSpace(cfg.TmdbAPIKey)
@@ -83,6 +84,38 @@ func (s *Service) UpdateMetadataConfig(cfg model.MetadataConfig) (model.Metadata
 		normalized.PreferSource = model.MetadataSourceHybrid
 	}
 
+	if normalized.TmdbEnabled &&
+		normalized.TmdbAPIKey != "" &&
+		prev.TmdbBaseURL == normalized.TmdbBaseURL &&
+		strings.TrimSpace(s.state.Workspace.Metadata.TmdbAPIKey) == normalized.TmdbAPIKey &&
+		prev.HttpProxy == normalized.HttpProxy {
+		normalized.TmdbStatus = s.state.Workspace.Metadata.TmdbStatus
+		normalized.TmdbLatencyMs = s.state.Workspace.Metadata.TmdbLatencyMs
+		normalized.TmdbLastMessage = s.state.Workspace.Metadata.TmdbLastMessage
+		normalized.TmdbLastCheckedAt = s.state.Workspace.Metadata.TmdbLastCheckedAt
+	} else {
+		normalized.TmdbStatus = ""
+		normalized.TmdbLatencyMs = 0
+		normalized.TmdbLastMessage = ""
+		normalized.TmdbLastCheckedAt = ""
+	}
+
+	if normalized.DoubanEnabled &&
+		prev.DoubanBaseURL == normalized.DoubanBaseURL &&
+		prev.DoubanMobileURL == normalized.DoubanMobileURL &&
+		strings.TrimSpace(s.state.Workspace.Metadata.DoubanCookie) == normalized.DoubanCookie &&
+		prev.HttpProxy == normalized.HttpProxy {
+		normalized.DoubanStatus = s.state.Workspace.Metadata.DoubanStatus
+		normalized.DoubanLatencyMs = s.state.Workspace.Metadata.DoubanLatencyMs
+		normalized.DoubanLastMessage = s.state.Workspace.Metadata.DoubanLastMessage
+		normalized.DoubanLastCheckedAt = s.state.Workspace.Metadata.DoubanLastCheckedAt
+	} else {
+		normalized.DoubanStatus = ""
+		normalized.DoubanLatencyMs = 0
+		normalized.DoubanLastMessage = ""
+		normalized.DoubanLastCheckedAt = ""
+	}
+
 	s.state.Workspace.Metadata = normalized
 	s.meta.ClearCache()
 
@@ -94,7 +127,8 @@ func (s *Service) UpdateMetadataConfig(cfg model.MetadataConfig) (model.Metadata
 }
 
 func (s *Service) TestMetadataProvider(ctx context.Context, target string, draft *model.MetadataConfig) (bool, int, string) {
-	cfg := s.getMetadataConfigSnapshot()
+	saved := s.getMetadataConfigSnapshot()
+	cfg := saved
 	if draft != nil {
 		savedKey := cfg.TmdbAPIKey
 		savedCookie := cfg.DoubanCookie
@@ -110,14 +144,66 @@ func (s *Service) TestMetadataProvider(ctx context.Context, target string, draft
 		cfg.HttpProxy = strings.TrimSpace(draft.HttpProxy)
 	}
 
-	switch strings.ToLower(strings.TrimSpace(target)) {
+	normTarget := strings.ToLower(strings.TrimSpace(target))
+	var (
+		okT, okD     bool
+		msT, msD     int
+		msgT, msgD   string
+		ranT, ranD   bool
+	)
+	switch normTarget {
 	case "tmdb":
-		return s.meta.TestTMDB(ctx, cfg)
+		okT, msT, msgT = s.meta.TestTMDB(ctx, cfg)
+		ranT = true
 	case "douban":
-		return s.meta.TestDouban(ctx, cfg)
+		okD, msD, msgD = s.meta.TestDouban(ctx, cfg)
+		ranD = true
 	default:
-		okT, msT, msgT := s.meta.TestTMDB(ctx, cfg)
-		okD, msD, msgD := s.meta.TestDouban(ctx, cfg)
+		okT, msT, msgT = s.meta.TestTMDB(ctx, cfg)
+		okD, msD, msgD = s.meta.TestDouban(ctx, cfg)
+		ranT, ranD = true, true
+	}
+
+	nowLabel := FormatLocalTimestamp(time.Now())
+	s.mu.Lock()
+	cur := store.NormalizeMetadataConfig(s.state.Workspace.Metadata)
+	changed := false
+	if ranT && cur.TmdbBaseURL == cfg.TmdbBaseURL && strings.TrimSpace(cur.TmdbAPIKey) == strings.TrimSpace(cfg.TmdbAPIKey) && cur.HttpProxy == cfg.HttpProxy {
+		st := "offline"
+		if okT {
+			st = "online"
+		}
+		s.state.Workspace.Metadata.TmdbStatus = st
+		s.state.Workspace.Metadata.TmdbLatencyMs = msT
+		s.state.Workspace.Metadata.TmdbLastMessage = msgT
+		s.state.Workspace.Metadata.TmdbLastCheckedAt = nowLabel
+		changed = true
+	}
+	if ranD && cur.DoubanBaseURL == cfg.DoubanBaseURL && cur.HttpProxy == cfg.HttpProxy {
+		st := "offline"
+		if okD {
+			st = "online"
+		}
+		s.state.Workspace.Metadata.DoubanStatus = st
+		s.state.Workspace.Metadata.DoubanLatencyMs = msD
+		s.state.Workspace.Metadata.DoubanLastMessage = msgD
+		s.state.Workspace.Metadata.DoubanLastCheckedAt = nowLabel
+		changed = true
+	}
+	if changed {
+		_ = s.persistLocked()
+	}
+	s.mu.Unlock()
+	if changed {
+		s.broadcastState("workspace_updated", nil)
+	}
+
+	switch normTarget {
+	case "tmdb":
+		return okT, msT, msgT
+	case "douban":
+		return okD, msD, msgD
+	default:
 		return okT || okD, msT + msD, fmt.Sprintf("TMDB: %s | 豆瓣: %s", msgT, msgD)
 	}
 }

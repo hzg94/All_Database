@@ -9,17 +9,17 @@ import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, Monitor, Moon, RotateCcw, Sun } from 'lucide-react';
 import { ACCENT_THEMES, useTheme } from '@/hooks/useTheme';
-import type { ThemeMode } from '@/types';
+import { useI18n } from '@/i18n/context';
+import type { AccentTheme, ThemeMode } from '@/types';
 
-const MODE_ITEMS: Array<{
-  id: ThemeMode;
-  label: string;
-  icon: typeof Sun;
-}> = [
-  { id: 'light', label: '浅色', icon: Sun },
-  { id: 'dark', label: '夜间', icon: Moon },
-  { id: 'system', label: '系统', icon: Monitor },
-];
+const ACCENT_EN_NAMES: Record<AccentTheme, string> = {
+  sky: 'Sky Cyan',
+  indigo: 'Indigo Glass',
+  violet: 'Nebula Violet',
+  emerald: 'Jade Emerald',
+  amber: 'Warm Amber',
+  rose: 'Coral Rose',
+};
 
 interface ThemeSwitcherProps {
   compact?: boolean;
@@ -35,13 +35,31 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
     toggleNightMode,
     resetTheme,
   } = useTheme();
+  const { locale, tr } = useI18n();
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
+  const modeItems: Array<{
+    id: ThemeMode;
+    label: string;
+    icon: typeof Sun;
+  }> = [
+    { id: 'light', label: tr('浅色', 'Light'), icon: Sun },
+    { id: 'dark', label: tr('夜间', 'Dark'), icon: Moon },
+    { id: 'system', label: tr('系统', 'Auto'), icon: Monitor },
+  ];
+
+  const getAccentLabel = (id: AccentTheme, zhName: string) =>
+    locale === 'en-US' ? ACCENT_EN_NAMES[id] ?? zhName : tr(zhName, zhName);
+
   const activeAccentMeta =
     ACCENT_THEMES.find((t) => t.id === accent) ?? ACCENT_THEMES[0];
+  const activeAccentLabel = getAccentLabel(
+    activeAccentMeta.id,
+    activeAccentMeta.name
+  );
 
   const updatePosition = useCallback(() => {
     const trigger = triggerRef.current;
@@ -97,12 +115,19 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
 
   return (
     <div className="inline-flex items-center gap-1.5">
-      {/* 1-Click Quick Night Mode Toggle */}
       <button
         type="button"
         onClick={toggleNightMode}
-        aria-label={isDark ? '切换至浅色模式' : '切换至夜间模式'}
-        title={isDark ? '当前：夜间模式（点击切换浅色）' : '当前：浅色模式（点击开启夜间模式）'}
+        aria-label={
+          isDark
+            ? tr('切换至浅色模式', 'Switch to light mode')
+            : tr('切换至夜间模式', 'Switch to dark mode')
+        }
+        title={
+          isDark
+            ? tr('当前：夜间模式（点击切换浅色）', 'Dark mode active (click for light)')
+            : tr('当前：浅色模式（点击开启夜间模式）', 'Light mode active (click for dark)')
+        }
         className="glass-control relative rounded-full p-2 text-slate-600 hover:text-slate-900 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
       >
         <AnimatePresence mode="wait" initial={false}>
@@ -132,15 +157,14 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
         </AnimatePresence>
       </button>
 
-      {/* Theme Studio Popover Trigger */}
       <button
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-haspopup="dialog"
-        aria-label="打开主题与外观面板"
-        title={`主题配色：${activeAccentMeta.name}`}
+        aria-label={tr('打开主题与外观面板', 'Open theme studio')}
+        title={`${tr('主题配色', 'Accent')}: ${activeAccentLabel}`}
         className={`glass-control inline-flex items-center gap-1.5 rounded-full ${
           compact ? 'p-2' : 'px-2.5 py-2 sm:px-3'
         } text-xs font-medium text-slate-700 hover:text-slate-900 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500`}
@@ -153,7 +177,9 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
           }}
         />
         {!compact && (
-          <span className="hidden sm:inline whitespace-nowrap">主题</span>
+          <span className="hidden sm:inline whitespace-nowrap">
+            {tr('主题', 'Theme')}
+          </span>
         )}
       </button>
 
@@ -164,7 +190,7 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
               <motion.div
                 ref={popoverRef}
                 role="dialog"
-                aria-label="外观模式与主题配色"
+                aria-label={tr('外观模式与主题配色', 'Appearance & Accent Theme')}
                 initial={{ opacity: 0, y: -8, scale: 0.96 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: -6, scale: 0.96 }}
@@ -184,7 +210,7 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
               >
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-900">
-                    外观与主题
+                    {tr('外观与主题', 'Appearance & Theme')}
                   </span>
                   {(mode !== 'system' || accent !== 'sky') && (
                     <button
@@ -193,22 +219,21 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
                       className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-900 transition-colors"
                     >
                       <RotateCcw className="h-3 w-3" />
-                      默认
+                      {tr('默认', 'Reset')}
                     </button>
                   )}
                 </div>
 
-                {/* Mode Selector */}
                 <div className="space-y-1.5">
                   <p className="text-[11px] font-medium text-slate-500">
-                    外观模式
+                    {tr('外观模式', 'Color Mode')}
                   </p>
                   <div
                     role="radiogroup"
-                    aria-label="外观模式"
+                    aria-label={tr('外观模式', 'Color Mode')}
                     className="glass-control grid grid-cols-3 gap-1 rounded-xl p-1"
                   >
-                    {MODE_ITEMS.map((item) => {
+                    {modeItems.map((item) => {
                       const Icon = item.icon;
                       const active = mode === item.id;
                       return (
@@ -232,19 +257,18 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
                   </div>
                 </div>
 
-                {/* Accent Swatches */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
                     <p className="text-[11px] font-medium text-slate-500">
-                      液态玻璃主题色
+                      {tr('液态玻璃主题色', 'Liquid Glass Accent')}
                     </p>
                     <span className="text-[11px] font-medium text-sky-700">
-                      {activeAccentMeta.name}
+                      {activeAccentLabel}
                     </span>
                   </div>
                   <div
                     role="radiogroup"
-                    aria-label="液态玻璃主题色"
+                    aria-label={tr('液态玻璃主题色', 'Liquid Glass Accent')}
                     className="grid grid-cols-2 gap-1.5"
                   >
                     {ACCENT_THEMES.map((item) => {
@@ -270,7 +294,9 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
                                 background: `linear-gradient(135deg, ${item.secondaryHex} 0%, ${item.primaryHex} 100%)`,
                               }}
                             />
-                            <span className="truncate">{item.name}</span>
+                            <span className="truncate">
+                              {getAccentLabel(item.id, item.name)}
+                            </span>
                           </span>
                           {selected && (
                             <Check

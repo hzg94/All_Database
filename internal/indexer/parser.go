@@ -18,6 +18,20 @@ var (
 	btihRegex        = regexp.MustCompile(`(?i)xt=urn:btih:([a-zA-Z0-9]{32,40})`)
 	trailingHashRe   = regexp.MustCompile(`\[[0-9A-Fa-f]{6,10}\]$`)
 	wordSplitRe      = regexp.MustCompile(`[^\p{L}\p{N}]+`)
+	releaseYearTokenRe = regexp.MustCompile(`\b(19\d{2}|20\d{2})\b`)
+	// Matches S01E02, S1E02, S01.E02, S01E01E02, S01E01-E03, S01E01-02, or 1x02
+	seMultiPatternRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])s(\d{1,2})[._\s-]*e(\d{1,4})(?:(?:\s*[-~]\s*e?(\d{1,4}))|(?:[._\s]*e(\d{1,4}))+)?(?:[^0-9]|$)`)
+	seAllTokensRe    = regexp.MustCompile(`(?i)e(\d{1,4})`)
+	xEpisodeRe       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d{1,2})x(\d{1,4})(?:\s*-\s*(\d{1,4}))?(?:[^0-9]|$)`)
+	explicitSeasonRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:s(\d{1,2})(?:[^a-z0-9e]|$)|season\s*(\d{1,2})(?:[^0-9]|$)|(\d{1,2})(?:nd|rd|th)\s+season)`)
+	cjkSeasonMap     = map[string]int{
+		"第一季": 1, "第1季": 1,
+		"第二季": 2, "第2季": 2,
+		"第三季": 3, "第3季": 3,
+		"第四季": 4, "第4季": 4,
+		"第五季": 5, "第5季": 5,
+		"第六季": 6, "第6季": 6,
+	}
 	openTrackersList = []string{
 		"udp://tracker.opentrackr.org:1337/announce",
 		"udp://open.stealth.si:80/announce",
@@ -298,8 +312,6 @@ func containsCJK(s string) bool {
 	return false
 }
 
-var releaseYearTokenRe = regexp.MustCompile(`\b(19\d{2}|20\d{2})\b`)
-
 // BuildEpisodeQuery constructs the primary search string for a given series/movie, episode, and indexer locale preference.
 func BuildEpisodeQuery(series model.Series, ep model.Episode, preferCJK bool) string {
 	baseTitle := strings.TrimSpace(series.OriginalTitle)
@@ -335,6 +347,86 @@ func BuildEpisodeQuery(series model.Series, ep model.Episode, preferCJK bool) st
 	}
 }
 
+func matchesStandardSeasonEpisode(lower string, wantSeason, wantEpisode int) (matched bool, sawAnySE bool) {
+	for _, m := range seMultiPatternRe.FindAllStringSubmatch(lower, -1) {
+		if len(m) < 5 {
+			continue
+		}
+		sawAnySE = true
+		sn, err1 := strconv.Atoi(m[1])
+		epStart, err2 := strconv.Atoi(m[2])
+		if err1 != nil || err2 != nil || sn != wantSeason {
+			continue
+		}
+		if m[3] != "" {
+			if epEnd, errEnd := strconv.Atoi(m[3]); errEnd == nil && epEnd >= epStart && epEnd-epStart <= 4 {
+				if wantEpisode >= epStart && wantEpisode <= epEnd {
+					return true, true
+				}
+			}
+			continue
+		}
+		if m[4] != "" {
+			epTokens := seAllTokensRe.FindAllStringSubmatch(m[0], -1)
+			if len(epTokens) > 0 && len(epTokens) <= 4 {
+				for _, em := range epTokens {
+					if len(em) == 2 {
+						if epN, errN := strconv.Atoi(em[1]); errN == nil && epN == wantEpisode {
+							return true, true
+						}
+					}
+				}
+			}
+			continue
+		}
+		if epStart == wantEpisode {
+			return true, true
+		}
+	}
+
+	for _, xm := range xEpisodeRe.FindAllStringSubmatch(lower, -1) {
+		if len(xm) < 4 {
+			continue
+		}
+		sawAnySE = true
+		sn, err1 := strconv.Atoi(xm[1])
+		epStart, err2 := strconv.Atoi(xm[2])
+		if err1 != nil || err2 != nil || sn != wantSeason {
+			continue
+		}
+		if xm[3] != "" {
+			if epEnd, errEnd := strconv.Atoi(xm[3]); errEnd == nil && epEnd >= epStart && epEnd-epStart <= 4 {
+				if wantEpisode >= epStart && wantEpisode <= epEnd {
+					return true, true
+				}
+			}
+			continue
+		}
+		if epStart == wantEpisode {
+			return true, true
+		}
+	}
+	return false, sawAnySE
+}
+
+func detectExplicitAnimeSeason(lower string) int {
+	for label, sn := range cjkSeasonMap {
+		if strings.Contains(lower, label) {
+			return sn
+		}
+	}
+	for _, m := range explicitSeasonRe.FindAllStringSubmatch(lower, -1) {
+		for idx := 1; idx <= 3 && idx < len(m); idx++ {
+			if m[idx] != "" {
+				if sn, err := strconv.Atoi(m[idx]); err == nil && sn > 0 {
+					return sn
+				}
+			}
+		}
+	}
+	return 0
+}
+
 // MatchesEpisode checks whether a real release title plausibly corresponds to the target series/movie & episode.
 func MatchesEpisode(releaseTitle string, series model.Series, ep model.Episode) bool {
 	lower := strings.ToLower(releaseTitle)
@@ -367,11 +459,11 @@ func MatchesEpisode(releaseTitle string, series model.Series, ep model.Episode) 
 		return true
 	}
 
-	// 2. Check episode number pattern
-	sCode := fmt.Sprintf("s%02de%02d", ep.SeasonNumber, ep.EpisodeNumber)
-	xCode := fmt.Sprintf("%dx%02d", ep.SeasonNumber, ep.EpisodeNumber)
-	if strings.Contains(lower, sCode) || strings.Contains(lower, xCode) {
+	// 2. Check boundary-safe SxxExx / NxNN (including multi-episode S01E01E02 / S01E01-E02)
+	if ok, sawSE := matchesStandardSeasonEpisode(lower, ep.SeasonNumber, ep.EpisodeNumber); ok {
 		return true
+	} else if sawSE {
+		return false
 	}
 
 	if series.SeriesType == model.SeriesDaily && ep.AirDate != "" {
@@ -383,17 +475,36 @@ func MatchesEpisode(releaseTitle string, series model.Series, ep model.Episode) 
 	}
 
 	if series.SeriesType == model.SeriesAnime {
+		if explicitSn := detectExplicitAnimeSeason(lower); explicitSn > 0 {
+			// Unless the series title itself already denotes that season, reject mismatched seasons
+			seriesLower := strings.ToLower(series.Title + " " + series.OriginalTitle)
+			if detectExplicitAnimeSeason(seriesLower) != explicitSn && explicitSn != ep.SeasonNumber {
+				return false
+			}
+		} else if ep.SeasonNumber > 1 {
+			// Require explicit season marker or S02E04 when matching season 2+ anime
+			seriesLower := strings.ToLower(series.Title + " " + series.OriginalTitle)
+			if detectExplicitAnimeSeason(seriesLower) != ep.SeasonNumber {
+				return false
+			}
+		}
+
 		ep2 := fmt.Sprintf("%02d", ep.EpisodeNumber)
 		animePatterns := []string{
 			fmt.Sprintf("- %s ", ep2),
+			fmt.Sprintf("- %sv", ep2),
 			fmt.Sprintf("- %s[", ep2),
 			fmt.Sprintf("- %s(", ep2),
 			fmt.Sprintf("-%s[", ep2),
 			fmt.Sprintf("[%s]", ep2),
+			fmt.Sprintf("[%sv", ep2),
+			fmt.Sprintf("【%s】", ep2),
 			fmt.Sprintf(" %s [", ep2),
 			fmt.Sprintf(" %s (", ep2),
-			fmt.Sprintf("e%s", ep2),
-			fmt.Sprintf("ep%s", ep2),
+			fmt.Sprintf(" %sv2", ep2),
+			fmt.Sprintf(" %sv3", ep2),
+			fmt.Sprintf(" ep%s", ep2),
+			fmt.Sprintf("[ep%s]", ep2),
 			fmt.Sprintf("第%s集", ep2),
 			fmt.Sprintf("第%s话", ep2),
 			fmt.Sprintf("第%d集", ep.EpisodeNumber),

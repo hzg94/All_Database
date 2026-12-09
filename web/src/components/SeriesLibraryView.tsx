@@ -24,6 +24,7 @@ import type {
 } from '@/types';
 import { computeSeriesStats, filterAndSortSeries } from '@/lib/helpers';
 import { useSlidingIndicator } from '@/hooks/useSlidingIndicator';
+import { useI18n } from '@/i18n/context';
 import { BUILTIN_POSTERS, SeriesPoster } from './SeriesPoster';
 import { GlassSelect } from './GlassSelect';
 
@@ -46,6 +47,7 @@ interface SeriesLibraryViewProps {
     qualityProfileId?: string;
     rootFolder?: string;
     delete?: boolean;
+    deleteFiles?: boolean;
   }) => Promise<void>;
 }
 
@@ -58,22 +60,13 @@ const POSTER_SIZES: readonly PosterSize[] = ['large', 'medium', 'compact'];
 const STORAGE_VIEW_KEY = 'jumai-library-view';
 const STORAGE_SIZE_KEY = 'jumai-library-poster-size';
 
-const STATUS_TABS: Array<{
-  id: SeriesFilterOptions['statusFilter'];
-  label: string;
-}> = [
-  { id: 'all', label: '全部' },
-  { id: 'continuing', label: '连载中' },
-  { id: 'ended', label: '已完结' },
-  { id: 'missing', label: '缺失剧集' },
-  { id: 'unmonitored', label: '未监控' },
+const STATUS_TAB_ORDER: Array<SeriesFilterOptions['statusFilter']> = [
+  'all',
+  'continuing',
+  'ended',
+  'missing',
+  'unmonitored',
 ];
-
-const POSTER_SIZE_LABELS: Record<PosterSize, string> = {
-  large: '大',
-  medium: '中',
-  compact: '小',
-};
 
 const GENERIC_NETWORKS = new Set([
   '豆瓣剧集',
@@ -107,24 +100,6 @@ function writeStoredValue(key: string, value: string) {
   }
 }
 
-function getShortMediaTypeLabel(item: Series): string {
-  if (item.mediaType === 'movie') return '电影';
-  if (item.seriesType === 'anime') return '动漫';
-  if (item.seriesType === 'daily') return '日播';
-  return '剧集';
-}
-
-function getCleanPosterTag(item: Series): string {
-  const net = (item.network ?? '').trim();
-  if (net && !GENERIC_NETWORKS.has(net)) {
-    return net;
-  }
-  if (item.genres.length > 0) {
-    return item.genres[0];
-  }
-  return getShortMediaTypeLabel(item);
-}
-
 function getPosterGridClasses(size: PosterSize, immersive: boolean): string {
   if (size === 'large') {
     return immersive
@@ -139,79 +114,6 @@ function getPosterGridClasses(size: PosterSize, immersive: boolean): string {
   return immersive
     ? 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3.5 sm:gap-4'
     : 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-4 sm:gap-5';
-}
-
-function computePosterVisualState(item: Series) {
-  const stats = computeSeriesStats(item);
-  const denominator = Math.max(1, stats.monitoredEpisodes || stats.totalEpisodes);
-  const pct = Math.min(
-    100,
-    Math.round((stats.downloadedEpisodes / denominator) * 100)
-  );
-
-  const barColor = !item.monitored
-    ? 'bg-slate-400'
-    : stats.missingEpisodes > 0
-      ? 'bg-amber-400'
-      : stats.downloadingEpisodes > 0
-        ? 'bg-sky-400'
-        : 'bg-emerald-400';
-
-  const isComplete =
-    stats.totalEpisodes > 0 && stats.downloadedEpisodes >= stats.totalEpisodes;
-
-  let badgeLabel = '';
-  let badgeClass = '';
-  if (!item.monitored) {
-    badgeLabel = '未监控';
-    badgeClass = 'border-white/15 bg-slate-950/65 text-white/75';
-  } else if (stats.downloadingEpisodes > 0) {
-    badgeLabel = `下载中 ${stats.downloadingEpisodes}`;
-    badgeClass = 'border-sky-400/35 bg-sky-950/75 text-sky-300';
-  } else if (stats.missingEpisodes > 0) {
-    badgeLabel = `缺 ${stats.missingEpisodes}`;
-    badgeClass = 'border-amber-400/35 bg-slate-950/70 text-amber-300';
-  } else if (isComplete) {
-    badgeLabel = item.mediaType === 'movie' ? '已入库' : '全集';
-    badgeClass = 'border-emerald-400/35 bg-slate-950/70 text-emerald-300';
-  }
-
-  const compactStatusText = !item.monitored
-    ? '已暂停'
-    : stats.missingEpisodes > 0
-      ? `缺 ${stats.missingEpisodes} 集`
-      : stats.downloadingEpisodes > 0
-        ? `下载中`
-        : isComplete
-          ? item.mediaType === 'movie'
-            ? '已入库'
-            : `全 ${stats.totalEpisodes} 集`
-          : `${stats.downloadedEpisodes}/${stats.totalEpisodes}`;
-
-  const statusTextColor = !item.monitored
-    ? 'text-slate-400'
-    : stats.missingEpisodes > 0
-      ? 'text-amber-600'
-      : stats.downloadingEpisodes > 0
-        ? 'text-sky-600'
-        : isComplete
-          ? 'text-emerald-600'
-          : 'text-slate-500';
-
-  const displayRating = item.doubanRating || item.rating || 0;
-  const isDoubanScore = Boolean(item.doubanRating);
-
-  return {
-    stats,
-    pct,
-    barColor,
-    badgeLabel,
-    badgeClass,
-    compactStatusText,
-    statusTextColor,
-    displayRating,
-    isDoubanScore,
-  };
 }
 
 interface PosterWallTileProps {
@@ -243,33 +145,103 @@ function PosterWallTile({
   onTriggerMissingSearch,
   onOpenPosterPicker,
 }: PosterWallTileProps) {
-  const {
-    stats,
-    pct,
-    barColor,
-    badgeLabel,
-    badgeClass,
-    compactStatusText,
-    statusTextColor,
-    displayRating,
-    isDoubanScore,
-  } = computePosterVisualState(item);
+  const { locale, tr, localizeText } = useI18n();
 
-  const cleanMeta = getCleanPosterTag(item);
-  const shortType = getShortMediaTypeLabel(item);
+  const stats = computeSeriesStats(item);
+  const denominator = Math.max(1, stats.monitoredEpisodes || stats.totalEpisodes);
+  const pct = Math.min(
+    100,
+    Math.round((stats.downloadedEpisodes / denominator) * 100)
+  );
+
+  const barColor = !item.monitored
+    ? 'bg-slate-400'
+    : stats.missingEpisodes > 0
+      ? 'bg-amber-400'
+      : stats.downloadingEpisodes > 0
+        ? 'bg-sky-400'
+        : 'bg-emerald-400';
+
+  const isComplete =
+    stats.totalEpisodes > 0 && stats.downloadedEpisodes >= stats.totalEpisodes;
+
+  let badgeLabel = '';
+  let badgeClass = '';
+  if (!item.monitored) {
+    badgeLabel = tr('未监控', 'Paused');
+    badgeClass = 'border-white/15 bg-slate-950/65 text-white/75';
+  } else if (stats.downloadingEpisodes > 0) {
+    badgeLabel = tr(
+      `下载中 ${stats.downloadingEpisodes}`,
+      `DL ${stats.downloadingEpisodes}`
+    );
+    badgeClass = 'border-sky-400/35 bg-sky-950/75 text-sky-300';
+  } else if (stats.missingEpisodes > 0) {
+    badgeLabel = tr(`缺 ${stats.missingEpisodes}`, `Miss ${stats.missingEpisodes}`);
+    badgeClass = 'border-amber-400/35 bg-slate-950/70 text-amber-300';
+  } else if (isComplete) {
+    badgeLabel =
+      item.mediaType === 'movie'
+        ? tr('已入库', 'Ready')
+        : tr('全集', 'Complete');
+    badgeClass = 'border-emerald-400/35 bg-slate-950/70 text-emerald-300';
+  }
+
+  const compactStatusText = !item.monitored
+    ? tr('已暂停', 'Paused')
+    : stats.missingEpisodes > 0
+      ? tr(`缺 ${stats.missingEpisodes} 集`, `${stats.missingEpisodes} missing`)
+      : stats.downloadingEpisodes > 0
+        ? tr('下载中', 'Downloading')
+        : isComplete
+          ? item.mediaType === 'movie'
+            ? tr('已入库', 'Downloaded')
+            : tr(`全 ${stats.totalEpisodes} 集`, `All ${stats.totalEpisodes}`)
+          : `${stats.downloadedEpisodes}/${stats.totalEpisodes}`;
+
+  const statusTextColor = !item.monitored
+    ? 'text-slate-400'
+    : stats.missingEpisodes > 0
+      ? 'text-amber-600'
+      : stats.downloadingEpisodes > 0
+        ? 'text-sky-600'
+        : isComplete
+          ? 'text-emerald-600'
+          : 'text-slate-500';
+
+  const displayRating = item.doubanRating || item.rating || 0;
+  const isDoubanScore = Boolean(item.doubanRating);
+
+  const shortType =
+    item.mediaType === 'movie'
+      ? tr('电影', 'Movie')
+      : item.seriesType === 'anime'
+        ? tr('动漫', 'Anime')
+        : item.seriesType === 'daily'
+          ? tr('日播', 'Daily')
+          : tr('剧集', 'Series');
+
+  const net = (item.network ?? '').trim();
+  const cleanMeta =
+    net && !GENERIC_NETWORKS.has(net)
+      ? net
+      : item.genres.length > 0
+        ? localizeText(item.genres[0])
+        : shortType;
+
+  const displayTitle =
+    locale === 'en-US' && item.originalTitle ? item.originalTitle : item.title;
   const handlePrimaryClick = massMode ? onToggleChecked : onSelect;
 
   return (
     <article className="group relative flex flex-col">
       <div className="relative">
-        {/* Ambient Accent Aura on Hover */}
         <div
           aria-hidden="true"
           className="pointer-events-none absolute -inset-1 rounded-2xl opacity-0 blur-xl transition-opacity duration-300 group-hover:opacity-30 dark:group-hover:opacity-45"
           style={{ backgroundColor: item.accentHue || '#0EA5E9' }}
         />
 
-        {/* Pure 2:3 Borderless Cinema Poster Frame */}
         <div
           className={`relative aspect-[2/3] w-full overflow-hidden rounded-xl sm:rounded-2xl transition-all duration-300 ease-out will-change-transform ${
             isChecked
@@ -280,14 +252,14 @@ function PosterWallTile({
           <button
             type="button"
             onClick={handlePrimaryClick}
-            aria-label={`查看 ${item.title} 详情`}
+            aria-label={tr(`查看 ${displayTitle} 详情`, `View ${displayTitle}`)}
             className="block h-full w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
           >
             <SeriesPoster
               posterKey={item.posterKey}
               posterUrl={item.posterUrl}
               enableImageProxy={enableImageProxy}
-              title={item.title}
+              title={displayTitle}
               originalTitle={item.originalTitle}
               year={item.year}
               network={item.network}
@@ -297,7 +269,6 @@ function PosterWallTile({
               className="h-full w-full"
             />
 
-            {/* Subtle top glass rim & bottom gradient scrim */}
             <div
               aria-hidden="true"
               className="pointer-events-none absolute inset-0 rounded-[inherit] ring-1 ring-inset ring-white/15"
@@ -312,12 +283,15 @@ function PosterWallTile({
             />
           </button>
 
-          {/* Top-Left: Mass Checkbox or Compact Rating Pill */}
           {massMode ? (
             <button
               type="button"
               onClick={onToggleChecked}
-              aria-label={isChecked ? `取消选择 ${item.title}` : `选择 ${item.title}`}
+              aria-label={
+                isChecked
+                  ? tr(`取消选择 ${displayTitle}`, `Unselect ${displayTitle}`)
+                  : tr(`选择 ${displayTitle}`, `Select ${displayTitle}`)
+              }
               className={`absolute left-2 top-2 flex h-7 w-7 items-center justify-center rounded-lg border backdrop-blur-md shadow-sm transition-colors ${
                 isChecked
                   ? 'border-sky-400 bg-sky-500 text-white'
@@ -335,8 +309,11 @@ function PosterWallTile({
               <div
                 title={
                   isDoubanScore
-                    ? `豆瓣评分 ${displayRating.toFixed(1)}`
-                    : `TMDB 评分 ${displayRating.toFixed(1)}`
+                    ? tr(
+                        `豆瓣评分 ${displayRating.toFixed(1)}`,
+                        `Douban ${displayRating.toFixed(1)}`
+                      )
+                    : `TMDB ${displayRating.toFixed(1)}`
                 }
                 className="pointer-events-none absolute left-2 top-2 inline-flex items-center gap-1 rounded-lg border border-white/15 bg-slate-950/65 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-300 backdrop-blur-md shadow-sm"
               >
@@ -346,7 +323,6 @@ function PosterWallTile({
             )
           )}
 
-          {/* Top-Right: Status Pill (Idle) + Quick Action Dock (Hover/Focus) */}
           {!massMode && (
             <>
               {badgeLabel && (
@@ -367,8 +343,14 @@ function PosterWallTile({
                     <button
                       type="button"
                       onClick={onTriggerMissingSearch}
-                      aria-label={`检索 ${item.title} 缺失资源`}
-                      title={`检索缺失 (${stats.missingEpisodes} 集)`}
+                      aria-label={tr(
+                        `检索 ${displayTitle} 缺失资源`,
+                        `Search missing for ${displayTitle}`
+                      )}
+                      title={tr(
+                        `检索缺失 (${stats.missingEpisodes} 集)`,
+                        `Search missing (${stats.missingEpisodes})`
+                      )}
                       className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/20 bg-slate-950/75 text-amber-300 hover:bg-slate-950 hover:text-amber-200 backdrop-blur-md shadow-md transition-colors"
                     >
                       <Search className="h-3.5 w-3.5" />
@@ -378,8 +360,8 @@ function PosterWallTile({
                     <button
                       type="button"
                       onClick={onOpenPosterPicker}
-                      aria-label={`更换 ${item.title} 海报`}
-                      title="更换海报"
+                      aria-label={tr(`更换 ${displayTitle} 海报`, `Change poster`)}
+                      title={tr('更换海报', 'Change poster')}
                       className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/20 bg-slate-950/75 text-white/90 hover:bg-slate-950 hover:text-sky-300 backdrop-blur-md shadow-md transition-colors"
                     >
                       <ImagePlus className="h-3.5 w-3.5" />
@@ -390,10 +372,14 @@ function PosterWallTile({
                     onClick={onToggleMonitor}
                     aria-label={
                       item.monitored
-                        ? `取消监控 ${item.title}`
-                        : `开启监控 ${item.title}`
+                        ? tr(`取消监控 ${displayTitle}`, `Unmonitor ${displayTitle}`)
+                        : tr(`开启监控 ${displayTitle}`, `Monitor ${displayTitle}`)
                     }
-                    title={item.monitored ? '监控中（点击暂停）' : '未监控（点击开启）'}
+                    title={
+                      item.monitored
+                        ? tr('监控中（点击暂停）', 'Monitored (click to pause)')
+                        : tr('未监控（点击开启）', 'Unmonitored (click to enable)')
+                    }
                     className={`flex h-7 w-7 items-center justify-center rounded-lg border border-white/20 bg-slate-950/75 backdrop-blur-md shadow-md transition-colors ${
                       item.monitored
                         ? 'text-sky-400 hover:bg-slate-950'
@@ -411,11 +397,10 @@ function PosterWallTile({
             </>
           )}
 
-          {/* Bottom Inside Overlay */}
           {immersive ? (
             <div className="pointer-events-none absolute inset-x-0 bottom-0 p-3">
               <p className="text-sm font-bold text-white line-clamp-1 drop-shadow-sm">
-                {item.title}
+                {displayTitle}
               </p>
               <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-white/75">
                 <span className="truncate">
@@ -432,7 +417,7 @@ function PosterWallTile({
             <div className="pointer-events-none absolute inset-x-2.5 bottom-2 flex items-center justify-between gap-2">
               <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] font-medium text-white/90 backdrop-blur-md opacity-0 group-hover:opacity-100 transition-opacity duration-200 truncate">
                 {shortType}
-                {item.genres[0] ? ` · ${item.genres[0]}` : ''}
+                {item.genres[0] ? ` · ${localizeText(item.genres[0])}` : ''}
               </span>
               {stats.totalEpisodes > 0 && (
                 <span className="ml-auto font-mono text-[10px] font-medium text-white/85 tabular-nums drop-shadow-sm">
@@ -442,7 +427,6 @@ function PosterWallTile({
             </div>
           )}
 
-          {/* Ultra-thin Edge Progress Bar (only when progress > 0) */}
           {pct > 0 && (
             <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] bg-black/30">
               <div
@@ -454,7 +438,6 @@ function PosterWallTile({
         </div>
       </div>
 
-      {/* Floating Borderless Caption Below Poster (Standard Poster Wall Mode) */}
       {!immersive && (
         <div className="pt-2.5 px-0.5">
           <button
@@ -462,7 +445,7 @@ function PosterWallTile({
             onClick={handlePrimaryClick}
             className="block w-full text-left text-[13px] sm:text-sm font-semibold text-slate-900 group-hover:text-sky-600 transition-colors line-clamp-1"
           >
-            {item.title}
+            {displayTitle}
           </button>
           <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-slate-500">
             <span className="truncate">
@@ -495,6 +478,7 @@ export function SeriesLibraryView({
   onOpenAIScan,
   onMassEdit,
 }: SeriesLibraryViewProps) {
+  const { locale, tr, localizeText } = useI18n();
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] =
     useState<SeriesFilterOptions['statusFilter']>('all');
@@ -514,20 +498,37 @@ export function SeriesLibraryView({
       : 'medium'
   );
 
-  // Mass Editor State
   const [massMode, setMassMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchProfileId, setBatchProfileId] = useState('');
   const [batchRootFolder, setBatchRootFolder] = useState('');
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+  const [batchDeleteFiles, setBatchDeleteFiles] = useState(true);
+
+  const statusTabs: Array<{
+    id: SeriesFilterOptions['statusFilter'];
+    label: string;
+  }> = [
+    { id: 'all', label: tr('全部', 'All') },
+    { id: 'continuing', label: tr('连载中', 'Continuing') },
+    { id: 'ended', label: tr('已完结', 'Ended') },
+    { id: 'missing', label: tr('缺失剧集', 'Missing') },
+    { id: 'unmonitored', label: tr('未监控', 'Unmonitored') },
+  ];
+
+  const posterSizeLabels: Record<PosterSize, string> = {
+    large: tr('大', 'L'),
+    medium: tr('中', 'M'),
+    compact: tr('小', 'S'),
+  };
 
   const [bindStatusTabs, statusRect, statusAnimate] =
     useSlidingIndicator(statusFilter);
   const [bindViewTabs, viewRect, viewAnimate] = useSlidingIndicator(viewMode);
 
   const handleStatusTabChange = (next: SeriesFilterOptions['statusFilter']) => {
-    const prevIdx = STATUS_TABS.findIndex((t) => t.id === statusFilter);
-    const nextIdx = STATUS_TABS.findIndex((t) => t.id === next);
+    const prevIdx = STATUS_TAB_ORDER.indexOf(statusFilter);
+    const nextIdx = STATUS_TAB_ORDER.indexOf(next);
     setTabDirection(nextIdx >= prevIdx ? 1 : -1);
     setHasSwitched(true);
     setStatusFilter(next);
@@ -622,35 +623,34 @@ export function SeriesLibraryView({
 
   return (
     <div className="space-y-5">
-      {/* Slim Library Stats Bar */}
       {series.length > 0 && (
         <section
-          aria-label="媒体库概览统计"
+          aria-label={tr('媒体库概览统计', 'Library overview statistics')}
           className="glass-panel flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-2.5 text-xs"
         >
           <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
             <span className="text-slate-600">
-              监控影视{' '}
+              {tr('监控影视', 'Monitored')}{' '}
               <strong className="font-mono tabular-nums text-slate-900">
                 {totalMonitored}/{series.length}
               </strong>
             </span>
             <span className="text-slate-600">
-              已入库{' '}
+              {tr('已入库', 'Downloaded')}{' '}
               <strong className="font-mono tabular-nums text-emerald-600">
                 {totalDownloadedEps}
               </strong>{' '}
-              集
+              {tr('集', 'eps')}
             </span>
             <span className="text-slate-600">
-              待补全{' '}
+              {tr('待补全', 'Missing')}{' '}
               <strong className="font-mono tabular-nums text-amber-600">
                 {totalMissingEps}
               </strong>{' '}
-              集
+              {tr('集', 'eps')}
             </span>
             <span className="text-slate-600">
-              媒体空间{' '}
+              {tr('媒体空间', 'Storage')}{' '}
               <strong className="font-mono tabular-nums text-slate-900">
                 {totalStorageGB.toFixed(1)} GB
               </strong>
@@ -659,13 +659,15 @@ export function SeriesLibraryView({
 
           <span className="font-mono tabular-nums text-slate-500">
             {filteredSeries.length === series.length
-              ? `共 ${series.length} 部影视`
-              : `已筛选 ${filteredSeries.length} / ${series.length} 部`}
+              ? tr(`共 ${series.length} 部影视`, `${series.length} titles`)
+              : tr(
+                  `已筛选 ${filteredSeries.length} / ${series.length} 部`,
+                  `Showing ${filteredSeries.length} / ${series.length}`
+                )}
           </span>
         </section>
       )}
 
-      {/* Poster Wall Filter & Control Toolbar */}
       <div className="space-y-3">
         <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -678,8 +680,11 @@ export function SeriesLibraryView({
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="筛选剧名、演员、导演或标签..."
-                aria-label="筛选影视库"
+                placeholder={tr(
+                  '筛选剧名、演员、导演或标签...',
+                  'Filter by title, cast, director, or tag...'
+                )}
+                aria-label={tr('筛选影视库', 'Filter library')}
                 className="glass-control w-full rounded-xl py-2 pl-10 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500/70 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
               />
             </div>
@@ -687,7 +692,7 @@ export function SeriesLibraryView({
             <div
               ref={bindStatusTabs}
               role="tablist"
-              aria-label="影视状态筛选"
+              aria-label={tr('影视状态筛选', 'Status filter')}
               className="glass-control relative flex items-center gap-1 rounded-xl p-1 overflow-x-auto"
             >
               {statusRect.ready && (
@@ -706,7 +711,7 @@ export function SeriesLibraryView({
                   className="glass-active-pill pointer-events-none absolute top-1 bottom-1 left-0 rounded-lg"
                 />
               )}
-              {STATUS_TABS.map((tab) => {
+              {statusTabs.map((tab) => {
                 const active = statusFilter === tab.id;
                 return (
                   <button
@@ -737,7 +742,7 @@ export function SeriesLibraryView({
                 className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold text-sky-700 hover:bg-white dark:hover:bg-white/[0.08] transition-colors whitespace-nowrap"
               >
                 <FolderSearch className="h-3.5 w-3.5 text-sky-600" />
-                AI 扫描入库
+                {tr('AI 扫描入库', 'AI Path Scan')}
               </button>
             )}
 
@@ -756,7 +761,9 @@ export function SeriesLibraryView({
                 }`}
               >
                 <CheckSquare className="h-3.5 w-3.5" />
-                {massMode ? '退出批量编辑' : '批量管理'}
+                {massMode
+                  ? tr('退出批量编辑', 'Exit Mass Edit')
+                  : tr('批量管理', 'Mass Edit')}
               </button>
             )}
 
@@ -766,26 +773,25 @@ export function SeriesLibraryView({
                 onChange={(val) =>
                   setSortBy(val as SeriesFilterOptions['sortBy'])
                 }
-                ariaLabel="排序方式"
+                ariaLabel={tr('排序方式', 'Sort by')}
                 size="sm"
                 align="right"
-                className="min-w-[112px] py-2 rounded-xl"
+                className="min-w-[116px] py-2 rounded-xl"
                 options={[
-                  { value: 'title', label: '按标题' },
-                  { value: 'rating', label: '按评分' },
-                  { value: 'year', label: '按年份' },
-                  { value: 'missing', label: '按缺失数' },
-                  { value: 'size', label: '按占用空间' },
-                  { value: 'addedAt', label: '按添加时间' },
+                  { value: 'title', label: tr('按标题', 'By Title') },
+                  { value: 'rating', label: tr('按评分', 'By Rating') },
+                  { value: 'year', label: tr('按年份', 'By Year') },
+                  { value: 'missing', label: tr('按缺失数', 'By Missing') },
+                  { value: 'size', label: tr('按占用空间', 'By Size') },
+                  { value: 'addedAt', label: tr('按添加时间', 'By Added Date') },
                 ]}
               />
             </div>
 
-            {/* Poster Size / Density Control */}
             {viewMode !== 'table' && (
               <div
                 role="group"
-                aria-label="海报尺寸"
+                aria-label={tr('海报尺寸', 'Poster size')}
                 className="glass-control flex items-center gap-0.5 rounded-xl p-1"
               >
                 {POSTER_SIZES.map((sz) => {
@@ -796,26 +802,25 @@ export function SeriesLibraryView({
                       type="button"
                       onClick={() => handlePosterSizeChange(sz)}
                       aria-pressed={active}
-                      title={`${POSTER_SIZE_LABELS[sz]}尺寸海报`}
+                      title={`${posterSizeLabels[sz]}`}
                       className={`rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
                         active
                           ? 'glass-active-pill text-sky-700 font-semibold'
                           : 'text-slate-500 hover:text-slate-900'
                       }`}
                     >
-                      {POSTER_SIZE_LABELS[sz]}
+                      {posterSizeLabels[sz]}
                     </button>
                   );
                 })}
               </div>
             )}
 
-            {/* 3-Way View Switcher: Standard Poster Wall / Immersive Poster Wall / Table */}
             <div
               ref={bindViewTabs}
               className="glass-control relative flex items-center gap-1 rounded-xl p-1"
               role="group"
-              aria-label="视图切换"
+              aria-label={tr('视图切换', 'View mode')}
             >
               {viewRect.ready && (
                 <motion.div
@@ -837,8 +842,8 @@ export function SeriesLibraryView({
                 data-indicator-key="posters"
                 type="button"
                 onClick={() => handleViewModeChange('posters')}
-                aria-label="标准海报墙视图"
-                title="标准海报墙"
+                aria-label={tr('标准海报墙视图', 'Poster wall')}
+                title={tr('标准海报墙', 'Poster wall')}
                 aria-pressed={viewMode === 'posters'}
                 className={`relative z-10 p-1.5 rounded-lg transition-colors ${
                   viewMode === 'posters'
@@ -852,8 +857,8 @@ export function SeriesLibraryView({
                 data-indicator-key="immersive"
                 type="button"
                 onClick={() => handleViewModeChange('immersive')}
-                aria-label="沉浸纯海报墙视图"
-                title="沉浸纯海报墙"
+                aria-label={tr('沉浸纯海报墙视图', 'Immersive poster wall')}
+                title={tr('沉浸纯海报墙', 'Immersive poster wall')}
                 aria-pressed={viewMode === 'immersive'}
                 className={`relative z-10 p-1.5 rounded-lg transition-colors ${
                   viewMode === 'immersive'
@@ -867,8 +872,8 @@ export function SeriesLibraryView({
                 data-indicator-key="table"
                 type="button"
                 onClick={() => handleViewModeChange('table')}
-                aria-label="紧凑列表视图"
-                title="紧凑列表"
+                aria-label={tr('紧凑列表视图', 'Table list')}
+                title={tr('紧凑列表', 'Table list')}
                 aria-pressed={viewMode === 'table'}
                 className={`relative z-10 p-1.5 rounded-lg transition-colors ${
                   viewMode === 'table'
@@ -882,11 +887,10 @@ export function SeriesLibraryView({
           </div>
         </div>
 
-        {/* Media Type & Genre Category Filter Strip */}
         {series.length > 0 && (
           <div
             role="group"
-            aria-label="影视分类与题材筛选"
+            aria-label={tr('影视分类与题材筛选', 'Media type & genre filter')}
             className="flex items-center gap-1.5 overflow-x-auto pb-1"
           >
             <button
@@ -898,7 +902,7 @@ export function SeriesLibraryView({
                   : 'glass-control text-slate-600 hover:text-slate-900'
               }`}
             >
-              全部影视 ({series.length})
+              {tr(`全部影视 (${series.length})`, `All (${series.length})`)}
             </button>
             {categorySummary.tvCount > 0 && (
               <button
@@ -910,7 +914,10 @@ export function SeriesLibraryView({
                     : 'glass-control text-slate-600 hover:text-slate-900'
                 }`}
               >
-                剧集 ({categorySummary.tvCount})
+                {tr(
+                  `剧集 (${categorySummary.tvCount})`,
+                  `TV (${categorySummary.tvCount})`
+                )}
               </button>
             )}
             {categorySummary.movieCount > 0 && (
@@ -923,7 +930,10 @@ export function SeriesLibraryView({
                     : 'glass-control text-slate-600 hover:text-slate-900'
                 }`}
               >
-                电影 ({categorySummary.movieCount})
+                {tr(
+                  `电影 (${categorySummary.movieCount})`,
+                  `Movies (${categorySummary.movieCount})`
+                )}
               </button>
             )}
             {categorySummary.animeCount > 0 && (
@@ -936,7 +946,10 @@ export function SeriesLibraryView({
                     : 'glass-control text-slate-600 hover:text-slate-900'
                 }`}
               >
-                动漫番剧 ({categorySummary.animeCount})
+                {tr(
+                  `动漫番剧 (${categorySummary.animeCount})`,
+                  `Anime (${categorySummary.animeCount})`
+                )}
               </button>
             )}
 
@@ -960,7 +973,7 @@ export function SeriesLibraryView({
                       : 'glass-control text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  {genre}
+                  {localizeText(genre)}
                 </button>
               );
             })}
@@ -968,7 +981,6 @@ export function SeriesLibraryView({
         )}
       </div>
 
-      {/* Mass Editor Toolbar */}
       <AnimatePresence>
         {massMode && (
           <motion.div
@@ -989,10 +1001,16 @@ export function SeriesLibraryView({
                 ) : (
                   <Square className="h-3.5 w-3.5 text-slate-400" />
                 )}
-                全选当前 ({selectedIds.length} / {filteredSeries.length})
+                {tr(
+                  `全选当前 (${selectedIds.length} / ${filteredSeries.length})`,
+                  `Select All (${selectedIds.length} / ${filteredSeries.length})`
+                )}
               </button>
               <span className="text-slate-500">
-                点击海报或行勾选剧集后，可一键修改监控、画质、根目录或移除
+                {tr(
+                  '点击海报或行勾选剧集后，可一键修改监控、画质、根目录或移除',
+                  'Select titles to batch-toggle monitoring, quality profile, root folder, or remove'
+                )}
               </span>
             </div>
 
@@ -1005,7 +1023,7 @@ export function SeriesLibraryView({
                 }
                 className="glass-control rounded-lg px-3 py-1.5 text-xs font-medium text-emerald-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-40"
               >
-                批量开启监控
+                {tr('批量开启监控', 'Monitor Selected')}
               </button>
               <button
                 type="button"
@@ -1015,7 +1033,7 @@ export function SeriesLibraryView({
                 }
                 className="glass-control rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-40"
               >
-                批量暂停监控
+                {tr('批量暂停监控', 'Unmonitor Selected')}
               </button>
 
               {onOpenBatchRename && (
@@ -1026,7 +1044,7 @@ export function SeriesLibraryView({
                   className="glass-control inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-40"
                 >
                   <FolderSync className="h-3.5 w-3.5" />
-                  批量自动重命名
+                  {tr('批量自动重命名', 'Batch Rename')}
                 </button>
               )}
 
@@ -1044,10 +1062,10 @@ export function SeriesLibraryView({
                   }
                 }}
                 options={[
-                  { value: '', label: '批量设画质...' },
+                  { value: '', label: tr('批量设画质...', 'Set Quality...') },
                   ...qualityProfiles.map((p) => ({
                     value: p.id,
-                    label: p.name,
+                    label: localizeText(p.name),
                   })),
                 ]}
               />
@@ -1067,7 +1085,7 @@ export function SeriesLibraryView({
                   }
                 }}
                 options={[
-                  { value: '', label: '批量改目录...' },
+                  { value: '', label: tr('批量改目录...', 'Set Root Folder...') },
                   ...rootFolders.map((r) => ({
                     value: r.path,
                     label: r.path,
@@ -1079,31 +1097,63 @@ export function SeriesLibraryView({
                 <button
                   type="button"
                   disabled={selectedIds.length === 0}
-                  onClick={() => setConfirmBatchDelete(true)}
+                  onClick={() => {
+                    setBatchDeleteFiles(true);
+                    setConfirmBatchDelete(true);
+                  }}
                   className="glass-control inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/15 disabled:opacity-40"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  移除所选
+                  {tr('移除所选', 'Remove Selected')}
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await onMassEdit({ seriesIds: selectedIds, delete: true });
-                    setSelectedIds([]);
-                    setConfirmBatchDelete(false);
-                  }}
-                  className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
-                >
-                  确认移除 ({selectedIds.length})
-                </button>
+                <div className="inline-flex flex-wrap items-center gap-2 rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/80 dark:bg-rose-500/10 px-2.5 py-1">
+                  <label className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-800 dark:text-rose-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={batchDeleteFiles}
+                      onChange={(e) => setBatchDeleteFiles(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-rose-300 accent-rose-600"
+                    />
+                    {tr('同步删磁盘文件', 'Also delete disk files')}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmBatchDelete(false)}
+                    className="rounded-md px-2 py-1 text-xs text-slate-600 hover:bg-white/70 dark:hover:bg-white/10"
+                  >
+                    {tr('取消', 'Cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onMassEdit({
+                        seriesIds: selectedIds,
+                        delete: true,
+                        deleteFiles: batchDeleteFiles,
+                      });
+                      setSelectedIds([]);
+                      setConfirmBatchDelete(false);
+                    }}
+                    className="rounded-lg bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-500"
+                  >
+                    {batchDeleteFiles
+                      ? tr(
+                          `确认移除并删文件 (${selectedIds.length})`,
+                          `Delete + Files (${selectedIds.length})`
+                        )
+                      : tr(
+                          `仅移除记录 (${selectedIds.length})`,
+                          `Remove Records (${selectedIds.length})`
+                        )}
+                  </button>
+                </div>
               )}
             </div>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Main Content Area: Poster Wall / Immersive Wall / Table */}
       <div className="overflow-x-clip">
         <motion.div
           key={`${statusFilter}-${viewMode}`}
@@ -1147,13 +1197,22 @@ export function SeriesLibraryView({
 
               <p className="text-base font-semibold text-slate-900">
                 {series.length === 0
-                  ? '影视海报墙等待点亮'
-                  : '当前筛选条件下没有匹配的影视'}
+                  ? tr('影视海报墙等待点亮', 'Your Poster Wall Awaits')
+                  : tr(
+                      '当前筛选条件下没有匹配的影视',
+                      'No titles match current filters'
+                    )}
               </p>
               <p className="mt-1.5 max-w-md text-sm text-slate-600">
                 {series.length === 0
-                  ? '通过 TMDB / 豆瓣在线检索添加影视，或使用 AI 一键扫描本地视频目录自动识别入库。'
-                  : '可以清空关键词或切换分类/状态筛选，也可以直接添加新影视到海报墙。'}
+                  ? tr(
+                      '通过 TMDB / 豆瓣在线检索添加影视，或使用 AI 一键扫描本地视频目录自动识别入库。',
+                      'Search TMDB / Douban online to add series, or run an AI path scan to import existing local video folders.'
+                    )
+                  : tr(
+                      '可以清空关键词或切换分类/状态筛选，也可以直接添加新影视到海报墙。',
+                      'Clear search keywords or switch filters, or add a new series to your library.'
+                    )}
               </p>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                 {(query || statusFilter !== 'all' || genreFilter !== 'all') && (
@@ -1166,7 +1225,7 @@ export function SeriesLibraryView({
                     }}
                     className="glass-control rounded-full px-4 py-2 text-xs font-medium text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] transition-colors whitespace-nowrap"
                   >
-                    重置筛选
+                    {tr('重置筛选', 'Reset Filters')}
                   </button>
                 )}
                 {canEdit && onOpenAIScan && (
@@ -1176,7 +1235,7 @@ export function SeriesLibraryView({
                     className="glass-control inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-sky-700 hover:bg-white dark:hover:bg-white/[0.08] transition-all whitespace-nowrap"
                   >
                     <FolderSearch className="h-3.5 w-3.5 text-sky-600" />
-                    AI 自动扫描路径导入
+                    {tr('AI 自动扫描路径导入', 'AI Auto Path Scan')}
                   </button>
                 )}
                 {canEdit && (
@@ -1186,7 +1245,7 @@ export function SeriesLibraryView({
                     className="glass-cta inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    添加剧集
+                    {tr('添加剧集', 'Add Series')}
                   </button>
                 )}
               </div>
@@ -1226,19 +1285,29 @@ export function SeriesLibraryView({
                 <thead>
                   <tr className="border-b border-slate-900/10 bg-slate-900/[0.02] text-xs text-slate-500">
                     {massMode && <th className="py-3.5 pl-5 pr-2 w-10" />}
-                    <th className="py-3.5 pl-5 pr-3 font-medium">影视标题</th>
-                    <th className="px-3 py-3.5 font-medium">评分</th>
-                    <th className="px-3 py-3.5 font-medium">类型 / 题材</th>
-                    <th className="px-3 py-3.5 font-medium">画质配置</th>
-                    <th className="px-3 py-3.5 font-medium">状态</th>
-                    <th className="px-3 py-3.5 font-medium text-right">
-                      分集进度
+                    <th className="py-3.5 pl-5 pr-3 font-medium">
+                      {tr('影视标题', 'Title')}
+                    </th>
+                    <th className="px-3 py-3.5 font-medium">
+                      {tr('评分', 'Rating')}
+                    </th>
+                    <th className="px-3 py-3.5 font-medium">
+                      {tr('类型 / 题材', 'Type / Genre')}
+                    </th>
+                    <th className="px-3 py-3.5 font-medium">
+                      {tr('画质配置', 'Quality Profile')}
+                    </th>
+                    <th className="px-3 py-3.5 font-medium">
+                      {tr('状态', 'Status')}
                     </th>
                     <th className="px-3 py-3.5 font-medium text-right">
-                      占用空间
+                      {tr('分集进度', 'Episodes')}
+                    </th>
+                    <th className="px-3 py-3.5 font-medium text-right">
+                      {tr('占用空间', 'Size')}
                     </th>
                     <th className="py-3.5 pl-3 pr-5 font-medium text-right">
-                      操作
+                      {tr('操作', 'Actions')}
                     </th>
                   </tr>
                 </thead>
@@ -1246,6 +1315,26 @@ export function SeriesLibraryView({
                   {filteredSeries.map((item) => {
                     const stats = computeSeriesStats(item);
                     const isChecked = selectedIds.includes(item.id);
+                    const displayTitle =
+                      locale === 'en-US' && item.originalTitle
+                        ? item.originalTitle
+                        : item.title;
+                    const shortType =
+                      item.mediaType === 'movie'
+                        ? tr('电影', 'Movie')
+                        : item.seriesType === 'anime'
+                          ? tr('动漫', 'Anime')
+                          : item.seriesType === 'daily'
+                            ? tr('日播', 'Daily')
+                            : tr('剧集', 'Series');
+                    const net = (item.network ?? '').trim();
+                    const cleanTag =
+                      net && !GENERIC_NETWORKS.has(net)
+                        ? net
+                        : item.genres.length > 0
+                          ? localizeText(item.genres[0])
+                          : shortType;
+
                     return (
                       <tr
                         key={item.id}
@@ -1266,14 +1355,17 @@ export function SeriesLibraryView({
                             <button
                               type="button"
                               onClick={() => onSelectSeries(item.id)}
-                              aria-label={`查看 ${item.title} 详情`}
+                              aria-label={tr(
+                                `查看 ${displayTitle} 详情`,
+                                `View ${displayTitle}`
+                              )}
                               className="w-9 aspect-[2/3] shrink-0 overflow-hidden rounded-md ring-1 ring-slate-900/10 dark:ring-white/15 shadow-sm"
                             >
                               <SeriesPoster
                                 posterKey={item.posterKey}
                                 posterUrl={item.posterUrl}
                                 enableImageProxy={enableImageProxy}
-                                title={item.title}
+                                title={displayTitle}
                                 year={item.year}
                                 mediaType={item.mediaType}
                                 accentHue={item.accentHue}
@@ -1288,7 +1380,7 @@ export function SeriesLibraryView({
                                 onClick={() => onSelectSeries(item.id)}
                                 className="text-left font-medium text-slate-900 hover:text-sky-600 transition-colors"
                               >
-                                {item.title}
+                                {displayTitle}
                               </button>
                               <p className="text-xs text-slate-500 truncate">
                                 {item.originalTitle} · {item.year}
@@ -1299,7 +1391,7 @@ export function SeriesLibraryView({
                         <td className="px-3 py-3.5 text-xs font-mono whitespace-nowrap">
                           {item.doubanRating ? (
                             <span className="text-emerald-600 font-semibold">
-                              豆瓣 {item.doubanRating.toFixed(1)}
+                              {tr('豆瓣', 'Douban')} {item.doubanRating.toFixed(1)}
                             </span>
                           ) : item.rating ? (
                             <span className="text-sky-600 font-semibold">
@@ -1310,28 +1402,37 @@ export function SeriesLibraryView({
                           )}
                         </td>
                         <td className="px-3 py-3.5 text-xs text-slate-700 whitespace-nowrap">
-                          {getShortMediaTypeLabel(item)} ·{' '}
-                          <span className="text-slate-500">
-                            {getCleanPosterTag(item)}
-                          </span>
+                          {shortType} ·{' '}
+                          <span className="text-slate-500">{cleanTag}</span>
                         </td>
                         <td className="px-3 py-3.5 text-xs text-slate-700 whitespace-nowrap">
-                          {profileMap.get(item.qualityProfileId) ?? '默认配置'}
+                          {localizeText(
+                            profileMap.get(item.qualityProfileId) ??
+                              tr('默认配置', 'Default')
+                          )}
                         </td>
                         <td className="px-3 py-3.5 text-xs whitespace-nowrap">
                           {!item.monitored ? (
-                            <span className="text-slate-500">未监控</span>
+                            <span className="text-slate-500">
+                              {tr('未监控', 'Unmonitored')}
+                            </span>
                           ) : stats.missingEpisodes > 0 ? (
                             <span className="text-amber-600 font-medium">
-                              缺失 {stats.missingEpisodes} 集
+                              {tr(
+                                `缺失 ${stats.missingEpisodes} 集`,
+                                `${stats.missingEpisodes} missing`
+                              )}
                             </span>
                           ) : stats.downloadingEpisodes > 0 ? (
                             <span className="text-sky-600 font-medium">
-                              下载中 {stats.downloadingEpisodes} 集
+                              {tr(
+                                `下载中 ${stats.downloadingEpisodes} 集`,
+                                `${stats.downloadingEpisodes} downloading`
+                              )}
                             </span>
                           ) : (
                             <span className="text-emerald-600 font-medium">
-                              已完备
+                              {tr('已完备', 'Complete')}
                             </span>
                           )}
                         </td>
@@ -1349,7 +1450,9 @@ export function SeriesLibraryView({
                                 onClick={() => onToggleMonitor(item.id)}
                                 className="text-xs text-slate-600 hover:text-slate-900 px-2.5 py-1 rounded-lg hover:bg-slate-900/[0.06] transition-colors"
                               >
-                                {item.monitored ? '暂停监控' : '开启监控'}
+                                {item.monitored
+                                  ? tr('暂停监控', 'Unmonitor')
+                                  : tr('开启监控', 'Monitor')}
                               </button>
                               {stats.missingEpisodes > 0 && (
                                 <button
@@ -1359,7 +1462,7 @@ export function SeriesLibraryView({
                                   }
                                   className="text-xs text-sky-600 hover:text-sky-700 font-medium px-2.5 py-1 rounded-lg hover:bg-sky-500/10 transition-colors"
                                 >
-                                  检索缺失
+                                  {tr('检索缺失', 'Search Missing')}
                                 </button>
                               )}
                             </div>

@@ -68,6 +68,36 @@ type SearchResult struct {
 	LatencyMs int
 }
 
+// RSSFetchOptions controls incremental HTTP conditional headers and feed size for RSS sync.
+type RSSFetchOptions struct {
+	ETag         string
+	LastModified string
+	Limit        int
+}
+
+// RSSFetchResult captures the incremental RSS feed response, including HTTP 304 Not Modified watermarks.
+type RSSFetchResult struct {
+	Releases     []model.ReleaseCandidate
+	Endpoint     string
+	LatencyMs    int
+	NotModified  bool
+	ETag         string
+	LastModified string
+}
+
+type condHeaderCtxKey struct{}
+
+type condHeaderState struct {
+	reqETag          string
+	reqLastModified  string
+	usedOnce         bool
+	respETag         string
+	respLastModified string
+	notModified      bool
+}
+
+var errHTTPNotModified = fmt.Errorf("http 304 not modified")
+
 // DetectKind determines the real wire protocol from Implementation and URL.
 func DetectKind(idx model.Indexer) Kind {
 	rawURL := strings.ToLower(strings.TrimSpace(idx.URL))
@@ -211,11 +241,36 @@ func doGET(ctx context.Context, client *http.Client, targetURL string) ([]byte, 
 	req.Header.Set("User-Agent", defaultUserAgent)
 	req.Header.Set("Accept", "application/rss+xml, application/xml, text/xml, application/json, */*")
 
+	var cond *condHeaderState
+	if rawCond, ok := ctx.Value(condHeaderCtxKey{}).(*condHeaderState); ok && rawCond != nil && !rawCond.usedOnce {
+		cond = rawCond
+		cond.usedOnce = true
+		if cond.reqETag != "" {
+			req.Header.Set("If-None-Match", cond.reqETag)
+		}
+		if cond.reqLastModified != "" {
+			req.Header.Set("If-Modified-Since", cond.reqLastModified)
+		}
+	}
+
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	if cond != nil {
+		if et := strings.TrimSpace(resp.Header.Get("ETag")); et != "" {
+			cond.respETag = et
+		}
+		if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
+			cond.respLastModified = lm
+		}
+		if resp.StatusCode == http.StatusNotModified {
+			cond.notModified = true
+			return nil, http.StatusNotModified, resp.Header.Get("Content-Type"), errHTTPNotModified
+		}
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 	if err != nil {
@@ -383,12 +438,83 @@ func makeCandidateID(indexerID, title, uniq string) string {
 	return "rel-" + hex.EncodeToString(h[:8])
 }
 
+// FetchRSSFeed polls the latest release stream from an RSS-enabled indexer, supporting HTTP Conditional GET (304 Not Modified).
+func FetchRSSFeed(ctx context.Context, idx model.Indexer, opts RSSFetchOptions) (RSSFetchResult, error) {
+	start := time.Now()
+	limit := opts.Limit
+	if limit <= 0 {
+		if idx.QueryLimit > 0 && idx.QueryLimit <= 100 {
+			limit = idx.QueryLimit
+		} else {
+			limit = 60
+		}
+	}
+	cond := &condHeaderState{
+		reqETag:         strings.TrimSpace(opts.ETag),
+		reqLastModified: strings.TrimSpace(opts.LastModified),
+	}
+	condCtx := context.WithValue(ctx, condHeaderCtxKey{}, cond)
+
+	res, err := Search(condCtx, idx, SearchRequest{
+		Query: "",
+		Limit: limit,
+	})
+	ms := elapsedMs(start)
+	etag := cond.respETag
+	if etag == "" {
+		etag = cond.reqETag
+	}
+	lastMod := cond.respLastModified
+	if lastMod == "" {
+		lastMod = cond.reqLastModified
+	}
+	if cond.notModified {
+		return RSSFetchResult{
+			Releases:     nil,
+			Endpoint:     res.Endpoint,
+			LatencyMs:    ms,
+			NotModified:  true,
+			ETag:         etag,
+			LastModified: lastMod,
+		}, nil
+	}
+	if err != nil {
+		return RSSFetchResult{
+			Endpoint:  res.Endpoint,
+			LatencyMs: ms,
+		}, err
+	}
+	return RSSFetchResult{
+		Releases:     res.Releases,
+		Endpoint:     res.Endpoint,
+		LatencyMs:    ms,
+		NotModified:  false,
+		ETag:         cond.respETag,
+		LastModified: cond.respLastModified,
+	}, nil
+}
+
 func computeAgeAndPubLabel(pub time.Time, ok bool) (int, string) {
 	if !ok || pub.IsZero() {
 		return 1, ""
 	}
 	hours := int(math.Max(0, time.Since(pub).Hours()))
 	return hours, pub.Local().Format("2006-01-02 15:04")
+}
+
+func computePubUnix(pub time.Time, ok bool) int64 {
+	if !ok || pub.IsZero() {
+		return 0
+	}
+	return pub.Unix()
+}
+
+func detectTitleFreeleech(title string) bool {
+	lower := strings.ToLower(title)
+	return strings.Contains(lower, "freeleech") ||
+		strings.Contains(lower, "[free]") ||
+		strings.Contains(lower, "[2xfree]") ||
+		strings.Contains(lower, "(free)")
 }
 
 // ============================================================================
@@ -672,6 +798,7 @@ func parseRSSOrAtomItems(body []byte, idx model.Indexer) ([]model.ReleaseCandida
 				seeders      int
 				leechers     int
 				seedersKnown bool
+				freeleech    = detectTitleFreeleech(title)
 				downloadURL  string
 				magnetURL    string
 				infoHash     string
@@ -708,6 +835,10 @@ func parseRSSOrAtomItems(body []byte, idx model.Indexer) ([]model.ReleaseCandida
 				case "magneturl":
 					if strings.HasPrefix(strings.ToLower(v), "magnet:") {
 						magnetURL = v
+					}
+				case "downloadvolumefactor":
+					if fv, err := strconv.ParseFloat(v, 64); err == nil && fv == 0 {
+						freeleech = true
 					}
 				}
 			}
@@ -846,24 +977,27 @@ func parseRSSOrAtomItems(body []byte, idx model.Indexer) ([]model.ReleaseCandida
 			}
 
 			out = append(out, model.ReleaseCandidate{
-				ID:           makeCandidateID(idx.ID, title, uniq),
-				Title:        title,
-				Indexer:      idx.Name,
-				Protocol:     proto,
-				Quality:      ParseQuality(title),
-				SizeGB:       sizeGB,
-				Seeders:      seeders,
-				Leechers:     leechers,
-				SeedersKnown: seedersKnown,
-				AgeHours:     ageHours,
-				PublishedAt:  pubLabel,
-				Language:     ParseLanguage(title),
-				ReleaseGroup: ExtractReleaseGroup(title),
-				DownloadURL:  downloadURL,
-				MagnetURL:    magnetURL,
-				InfoHash:     infoHash,
-				PageURL:      pageURL,
-				Rejections:   []string{},
+				ID:            makeCandidateID(idx.ID, title, uniq),
+				GUID:          guidStr,
+				Title:         title,
+				Indexer:       idx.Name,
+				Protocol:      proto,
+				Quality:       ParseQuality(title),
+				SizeGB:        sizeGB,
+				Seeders:       seeders,
+				Leechers:      leechers,
+				SeedersKnown:  seedersKnown,
+				Freeleech:     freeleech,
+				AgeHours:      ageHours,
+				PublishedAt:   pubLabel,
+				PublishedUnix: computePubUnix(pubTime, pubOK),
+				Language:      ParseLanguage(title),
+				ReleaseGroup:  ExtractReleaseGroup(title),
+				DownloadURL:   downloadURL,
+				MagnetURL:     magnetURL,
+				InfoHash:      infoHash,
+				PageURL:       pageURL,
+				Rejections:    []string{},
 			})
 		}
 		return out, nil
@@ -904,22 +1038,25 @@ func parseRSSOrAtomItems(body []byte, idx model.Indexer) ([]model.ReleaseCandida
 			pubTime, pubOK := ParsePubDate(ent.Updated)
 			ageHours, pubLabel := computeAgeAndPubLabel(pubTime, pubOK)
 			out = append(out, model.ReleaseCandidate{
-				ID:           makeCandidateID(idx.ID, title, ent.ID),
-				Title:        title,
-				Indexer:      idx.Name,
-				Protocol:     proto,
-				Quality:      ParseQuality(title),
-				SizeGB:       sizeGB,
-				SeedersKnown: false,
-				AgeHours:     ageHours,
-				PublishedAt:  pubLabel,
-				Language:     ParseLanguage(title),
-				ReleaseGroup: ExtractReleaseGroup(title),
-				DownloadURL:  downloadURL,
-				MagnetURL:    magnetURL,
-				InfoHash:     infoHash,
-				PageURL:      pageURL,
-				Rejections:   []string{},
+				ID:            makeCandidateID(idx.ID, title, ent.ID),
+				GUID:          strings.TrimSpace(ent.ID),
+				Title:         title,
+				Indexer:       idx.Name,
+				Protocol:      proto,
+				Quality:       ParseQuality(title),
+				SizeGB:        sizeGB,
+				SeedersKnown:  false,
+				Freeleech:     detectTitleFreeleech(title),
+				AgeHours:      ageHours,
+				PublishedAt:   pubLabel,
+				PublishedUnix: computePubUnix(pubTime, pubOK),
+				Language:      ParseLanguage(title),
+				ReleaseGroup:  ExtractReleaseGroup(title),
+				DownloadURL:   downloadURL,
+				MagnetURL:     magnetURL,
+				InfoHash:      infoHash,
+				PageURL:       pageURL,
+				Rejections:    []string{},
 			})
 		}
 		return out, nil
@@ -1157,24 +1294,27 @@ func searchAnimeToshoJSON(ctx context.Context, client *http.Client, idx model.In
 		ageHours, pubLabel := computeAgeAndPubLabel(pubTime, pubOK)
 
 		out = append(out, model.ReleaseCandidate{
-			ID:           makeCandidateID(idx.ID, title, infoHash),
-			Title:        title,
-			Indexer:      idx.Name,
-			Protocol:     "Torrent",
-			Quality:      ParseQuality(title),
-			SizeGB:       BytesToGB(r.TotalSize),
-			Seeders:      seeders,
-			Leechers:     leechers,
-			SeedersKnown: seedersKnown,
-			AgeHours:     ageHours,
-			PublishedAt:  pubLabel,
-			Language:     ParseLanguage(title),
-			ReleaseGroup: ExtractReleaseGroup(title),
-			DownloadURL:  strings.TrimSpace(r.TorrentURL),
-			MagnetURL:    magnet,
-			InfoHash:     infoHash,
-			PageURL:      strings.TrimSpace(r.Link),
-			Rejections:   []string{},
+			ID:            makeCandidateID(idx.ID, title, infoHash),
+			GUID:          strconv.Itoa(r.ID),
+			Title:         title,
+			Indexer:       idx.Name,
+			Protocol:      "Torrent",
+			Quality:       ParseQuality(title),
+			SizeGB:        BytesToGB(r.TotalSize),
+			Seeders:       seeders,
+			Leechers:      leechers,
+			SeedersKnown:  seedersKnown,
+			Freeleech:     detectTitleFreeleech(title),
+			AgeHours:      ageHours,
+			PublishedAt:   pubLabel,
+			PublishedUnix: computePubUnix(pubTime, pubOK),
+			Language:      ParseLanguage(title),
+			ReleaseGroup:  ExtractReleaseGroup(title),
+			DownloadURL:   strings.TrimSpace(r.TorrentURL),
+			MagnetURL:     magnet,
+			InfoHash:      infoHash,
+			PageURL:       strings.TrimSpace(r.Link),
+			Rejections:    []string{},
 		})
 	}
 	return out, target, nil

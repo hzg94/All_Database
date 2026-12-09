@@ -10,7 +10,6 @@ import {
   FileVideo,
   FileX,
   FolderOpen,
-  FolderPlus,
   FolderSync,
   ImagePlus,
   Link2,
@@ -42,6 +41,8 @@ import {
   formatEpisodeCode,
   formatSeriesFolder,
 } from '@/lib/helpers';
+import { convertEpisodeAirSlot, normalizeTimezone } from '@/lib/timezone';
+import { useI18n } from '@/i18n/context';
 import { BUILTIN_POSTERS, SeriesPoster } from './SeriesPoster';
 import { GlassSelect } from './GlassSelect';
 import { MetadataMatchModal } from './MetadataMatchModal';
@@ -52,6 +53,7 @@ interface SeriesDetailViewProps {
   rootFolders: RootFolder[];
   naming?: MediaNamingConfig;
   metadataConfig?: MetadataConfig;
+  timezone?: string;
   canEdit: boolean;
   onOpenFileManager?: (
     currentPath: string,
@@ -64,7 +66,10 @@ interface SeriesDetailViewProps {
   onToggleSeasonMonitor: (seriesId: string, seasonNumber: number) => void;
   onSearchSeasonMissing: (seriesId: string, seasonNumber: number) => void;
   onToggleEpisodeMonitor: (seriesId: string, episodeId: string) => void;
-  onDeleteEpisodeFile: (seriesId: string, episodeId: string) => void;
+  onDeleteEpisodeFile: (
+    seriesId: string,
+    episodeId: string
+  ) => void | Promise<void>;
   onAutoSearchEpisode: (seriesId: string, episodeId: string) => void;
   onOpenInteractiveSearch: (series: Series, episode: Episode) => void;
   onOpenManualBind?: (series: Series, episode?: Episode) => void;
@@ -89,7 +94,10 @@ interface SeriesDetailViewProps {
       posterUrl?: string;
     }
   ) => void;
-  onDeleteSeries: (seriesId: string) => void;
+  onDeleteSeries: (
+    seriesId: string,
+    deleteFiles?: boolean
+  ) => void | Promise<void>;
 }
 
 export function SeriesDetailView({
@@ -98,6 +106,7 @@ export function SeriesDetailView({
   rootFolders,
   naming,
   metadataConfig,
+  timezone,
   canEdit,
   onOpenFileManager,
   onOpenManageFiles,
@@ -119,12 +128,18 @@ export function SeriesDetailView({
   onUpdateSettings,
   onDeleteSeries,
 }: SeriesDetailViewProps) {
+  const { locale, tr, localizeText } = useI18n();
+  const effectiveTimezone = normalizeTimezone(timezone);
+
   const [expandedSeasons, setExpandedSeasons] = useState<number[]>(() =>
     series.seasons.map((s) => s.seasonNumber)
   );
   const [editing, setEditing] = useState(false);
   const [matchOpen, setMatchOpen] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleteFilesOnRemove, setDeleteFilesOnRemove] = useState(true);
+  const [deletingSeries, setDeletingSeries] = useState(false);
+  const [deletingEpId, setDeletingEpId] = useState<string | null>(null);
   const [renamingEpId, setRenamingEpId] = useState<string | null>(null);
   const [editProfileId, setEditProfileId] = useState(series.qualityProfileId);
   const [editRootFolder, setEditRootFolder] = useState(series.rootFolder);
@@ -198,14 +213,19 @@ export function SeriesDetailView({
     setEditing(false);
   };
 
+  const displayTitle =
+    locale === 'en-US' && series.originalTitle
+      ? series.originalTitle
+      : series.title;
+
   const typeLabel =
     series.mediaType === 'movie'
-      ? '院线电影'
+      ? tr('院线电影', 'Feature Film')
       : series.seriesType === 'anime'
-        ? '动漫番剧'
+        ? tr('动漫番剧', 'Anime')
         : series.seriesType === 'daily'
-          ? '日播节目'
-          : '标准剧集';
+          ? tr('日播节目', 'Daily Show')
+          : tr('标准剧集', 'Standard Series');
 
   const tmdbLink = series.tmdbId
     ? `https://www.themoviedb.org/${series.mediaType === 'movie' ? 'movie' : 'tv'}/${series.tmdbId}`
@@ -226,7 +246,7 @@ export function SeriesDetailView({
           className="inline-flex items-center gap-2 text-sm text-slate-600 hover:text-slate-900 transition-colors whitespace-nowrap"
         >
           <ArrowLeft className="h-4 w-4" />
-          返回剧集库
+          {tr('返回剧集库', 'Back to Library')}
         </button>
 
         {canEdit && (
@@ -254,7 +274,7 @@ export function SeriesDetailView({
                 className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-sky-700 hover:bg-white dark:hover:bg-white/[0.08] transition-colors whitespace-nowrap"
               >
                 <FolderOpen className="h-3.5 w-3.5" />
-                文件管理
+                {tr('文件管理', 'Files')}
               </motion.button>
             )}
             {onOpenRenamePreview && (
@@ -268,7 +288,7 @@ export function SeriesDetailView({
                 }`}
               >
                 <FolderSync className="h-3.5 w-3.5" />
-                自动重命名
+                {tr('自动重命名', 'Auto Rename')}
                 {renameMismatchCount > 0 && (
                   <span className="rounded-full bg-teal-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-teal-700 dark:text-teal-300">
                     {renameMismatchCount}
@@ -283,7 +303,7 @@ export function SeriesDetailView({
                 className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-sky-700 hover:bg-white dark:hover:bg-white/[0.08] transition-colors whitespace-nowrap"
               >
                 <FileVideo className="h-3.5 w-3.5" />
-                手动绑定文件
+                {tr('手动绑定文件', 'Bind Local Files')}
               </button>
             )}
             {onMatchMetadata && (
@@ -294,8 +314,8 @@ export function SeriesDetailView({
               >
                 <Link2 className="h-3.5 w-3.5" />
                 {series.tmdbId || series.doubanId
-                  ? '重新匹配 TMDB·豆瓣'
-                  : '匹配 TMDB·豆瓣'}
+                  ? tr('重新匹配 TMDB·豆瓣', 'Re-match Metadata')
+                  : tr('匹配 TMDB·豆瓣', 'Match Metadata')}
               </button>
             )}
             <button
@@ -304,7 +324,7 @@ export function SeriesDetailView({
               className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] hover:text-slate-900 transition-colors whitespace-nowrap"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              刷新元数据与排期
+              {tr('刷新元数据与排期', 'Refresh & Scan')}
             </button>
             <button
               type="button"
@@ -313,7 +333,10 @@ export function SeriesDetailView({
               className="glass-nav-active inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium text-sky-700 hover:bg-sky-500/20 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
             >
               <Search className="h-3.5 w-3.5" />
-              检索全部缺失 ({stats.missingEpisodes})
+              {tr(
+                `检索全部缺失 (${stats.missingEpisodes})`,
+                `Search Missing (${stats.missingEpisodes})`
+              )}
             </button>
             <button
               type="button"
@@ -330,16 +353,19 @@ export function SeriesDetailView({
               className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] hover:text-slate-900 transition-colors whitespace-nowrap"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              编辑配置
+              {tr('编辑配置', 'Edit')}
             </button>
             <button
               type="button"
-              onClick={() => setConfirmingDelete(true)}
-              aria-label={`删除剧集 ${series.title}`}
+              onClick={() => {
+                setDeleteFilesOnRemove(true);
+                setConfirmingDelete(true);
+              }}
+              aria-label={tr(`删除剧集 ${displayTitle}`, `Delete ${displayTitle}`)}
               className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/15 hover:border-red-300 dark:hover:border-red-500/35 transition-colors whitespace-nowrap"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              删除
+              {tr('删除', 'Delete')}
             </button>
           </div>
         )}
@@ -350,34 +376,81 @@ export function SeriesDetailView({
           <motion.div
             key="delete-confirm"
             role="alertdialog"
-            aria-label="确认删除剧集"
+            aria-label={tr('确认删除剧集', 'Confirm series removal')}
             initial={{ opacity: 0, y: -12, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -10, scale: 0.98 }}
             className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl border border-red-200 bg-red-50/90 dark:border-red-500/30 dark:bg-red-500/12 backdrop-blur-md px-5 py-4"
           >
-            <div>
-              <p className="text-sm font-semibold text-red-900">
-                确定从剧集库移除《{series.title}》？
-              </p>
-              <p className="mt-0.5 text-xs text-red-700">
-                移除后将停止该剧集所有分季的自动化监控，并从 SQLite 库中清理对应队列记录。
-              </p>
+            <div className="space-y-2">
+              <div>
+                <p className="text-sm font-semibold text-red-900 dark:text-red-200">
+                  {tr(
+                    `确定从剧集库移除《${displayTitle}》？`,
+                    `Remove "${displayTitle}" from library?`
+                  )}
+                </p>
+                <p className="mt-0.5 text-xs text-red-700 dark:text-red-300/90">
+                  {deleteFilesOnRemove
+                    ? tr(
+                        '将停止该剧集所有分季监控、清理队列记录，并永久删除磁盘上的剧集目录与已入库物理视频文件。',
+                        'Stops monitoring, clears queue tasks, and permanently deletes the series folder and downloaded video files on disk.'
+                      )
+                    : tr(
+                        '仅从 SQLite 剧集库移除记录并停止监控，保留磁盘上已有的物理视频文件。',
+                        'Removes database records and stops monitoring while keeping physical video files on disk.'
+                      )}
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-red-900 dark:text-red-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={deleteFilesOnRemove}
+                  onChange={(e) => setDeleteFilesOnRemove(e.target.checked)}
+                  className="h-4 w-4 rounded border-red-300 accent-red-600"
+                />
+                <span>
+                  {tr(
+                    '同时删除磁盘上的物理视频文件与剧集目录',
+                    'Also delete physical video files and series folder on disk'
+                  )}
+                  {stats.downloadedEpisodes > 0
+                    ? tr(
+                        `（已入库 ${stats.downloadedEpisodes} 集 · ${stats.sizeGB.toFixed(2)} GB）`,
+                        ` (${stats.downloadedEpisodes} eps · ${stats.sizeGB.toFixed(2)} GB)`
+                      )
+                    : ''}
+                </span>
+              </label>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
+                disabled={deletingSeries}
                 onClick={() => setConfirmingDelete(false)}
-                className="glass-control rounded-xl px-3 py-1.5 text-xs text-slate-700 hover:bg-white dark:hover:bg-white/[0.08]"
+                className="glass-control rounded-xl px-3 py-1.5 text-xs text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50"
               >
-                取消
+                {tr('取消', 'Cancel')}
               </button>
               <button
                 type="button"
-                onClick={() => onDeleteSeries(series.id)}
-                className="rounded-xl bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500"
+                disabled={deletingSeries}
+                onClick={async () => {
+                  setDeletingSeries(true);
+                  try {
+                    await onDeleteSeries(series.id, deleteFilesOnRemove);
+                  } finally {
+                    setDeletingSeries(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-60"
               >
-                确认移除
+                {deletingSeries && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
+                {deleteFilesOnRemove
+                  ? tr('确认移除并删文件', 'Delete + Files')
+                  : tr('仅移除记录', 'Remove Record')}
               </button>
             </div>
           </motion.div>
@@ -416,7 +489,7 @@ export function SeriesDetailView({
               posterKey={series.posterKey}
               posterUrl={series.posterUrl}
               enableImageProxy={enableImageProxy}
-              title={series.title}
+              title={displayTitle}
               originalTitle={series.originalTitle}
               year={series.year}
               network={series.network}
@@ -432,7 +505,7 @@ export function SeriesDetailView({
                 className="opacity-0 group-hover:opacity-100 focus:opacity-100 absolute inset-x-2 bottom-2 inline-flex items-center justify-center gap-1 rounded-lg border border-white/25 bg-slate-950/75 px-2.5 py-1.5 text-[11px] font-medium text-white backdrop-blur-md transition-opacity"
               >
                 <ImagePlus className="h-3.5 w-3.5" />
-                更换海报
+                {tr('更换海报', 'Change Poster')}
               </button>
             )}
           </div>
@@ -442,10 +515,14 @@ export function SeriesDetailView({
               <div className="flex items-start justify-between gap-4">
                 <div>
                   <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
-                    {series.title}
+                    {displayTitle}
                   </h1>
                   <p className="mt-1 text-sm text-slate-500">
-                    {series.originalTitle}
+                    {locale === 'en-US' &&
+                    series.originalTitle &&
+                    series.originalTitle !== series.title
+                      ? series.title
+                      : series.originalTitle}
                   </p>
                 </div>
 
@@ -465,12 +542,13 @@ export function SeriesDetailView({
                     ) : (
                       <Bookmark className="h-3.5 w-3.5" />
                     )}
-                    {series.monitored ? '监控中' : '未监控'}
+                    {series.monitored
+                      ? tr('监控中', 'Monitored')
+                      : tr('未监控', 'Unmonitored')}
                   </button>
                 )}
               </div>
 
-              {/* Ratings & External Metadata Badges */}
               {(Boolean(series.doubanRating) ||
                 Boolean(series.rating) ||
                 Boolean(doubanLink) ||
@@ -480,7 +558,7 @@ export function SeriesDetailView({
                   {series.doubanRating ? (
                     <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/12 px-2.5 py-1 font-mono font-semibold text-emerald-700 dark:text-emerald-300">
                       <Star className="h-3 w-3 fill-current" />
-                      豆瓣 {series.doubanRating.toFixed(1)}
+                      {tr('豆瓣', 'Douban')} {series.doubanRating.toFixed(1)}
                     </span>
                   ) : null}
                   {series.rating ? (
@@ -496,7 +574,7 @@ export function SeriesDetailView({
                       rel="noreferrer"
                       className="glass-control inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-slate-700 hover:text-emerald-700 transition-colors"
                     >
-                      豆瓣主页
+                      {tr('豆瓣主页', 'Douban')}
                       <ExternalLink className="h-3 w-3" />
                     </a>
                   )}
@@ -527,7 +605,9 @@ export function SeriesDetailView({
 
               <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
                 <span className="text-slate-900 font-medium">
-                  {series.status === 'continuing' ? '连载中' : '已完结'}
+                  {series.status === 'continuing'
+                    ? tr('连载中', 'Continuing')
+                    : tr('已完结', 'Ended')}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className="text-sky-700 font-medium">{typeLabel}</span>
@@ -543,15 +623,17 @@ export function SeriesDetailView({
                 <span className="font-mono tabular-nums">{series.year}</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums">
-                  {series.runtimeMinutes} 分钟
+                  {series.runtimeMinutes} {tr('分钟', 'min')}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>{series.genres.join(' / ')}</span>
+                <span>
+                  {series.genres.map((g) => localizeText(g)).join(' / ')}
+                </span>
                 {series.lastRefreshedAt && (
                   <>
                     <span aria-hidden="true">·</span>
                     <span className="text-slate-400 font-mono">
-                      同步于 {series.lastRefreshedAt}
+                      {tr('同步于', 'Synced')} {series.lastRefreshedAt}
                     </span>
                   </>
                 )}
@@ -562,7 +644,9 @@ export function SeriesDetailView({
                 <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
                   {series.directors && series.directors.length > 0 && (
                     <span className="inline-flex items-center gap-1">
-                      <span className="text-slate-400">导演 / 主创：</span>
+                      <span className="text-slate-400">
+                        {tr('导演 / 主创：', 'Creators: ')}
+                      </span>
                       <span className="text-slate-800">
                         {series.directors.slice(0, 4).join(' / ')}
                       </span>
@@ -571,7 +655,9 @@ export function SeriesDetailView({
                   {series.cast && series.cast.length > 0 && (
                     <span className="inline-flex items-center gap-1">
                       <Users className="h-3 w-3 text-slate-400" />
-                      <span className="text-slate-400">主演：</span>
+                      <span className="text-slate-400">
+                        {tr('主演：', 'Cast: ')}
+                      </span>
                       <span className="text-slate-800">
                         {series.cast.slice(0, 6).join(' / ')}
                       </span>
@@ -581,31 +667,37 @@ export function SeriesDetailView({
               )}
 
               <p className="mt-3.5 text-sm leading-relaxed text-slate-700 max-w-3xl">
-                {series.overview}
+                {localizeText(series.overview)}
               </p>
             </div>
 
             <dl className="mt-6 grid grid-cols-2 sm:grid-cols-4 gap-4 border-t border-slate-900/10 pt-4 text-xs">
               <div>
-                <dt className="text-slate-500">画质配置</dt>
+                <dt className="text-slate-500">
+                  {tr('画质配置', 'Quality Profile')}
+                </dt>
                 <dd className="mt-1 font-medium text-slate-900">
-                  {activeProfile?.name ?? '默认配置'}
+                  {localizeText(activeProfile?.name ?? tr('默认配置', 'Default'))}
                 </dd>
               </div>
               <div>
-                <dt className="text-slate-500">根目录路径</dt>
+                <dt className="text-slate-500">
+                  {tr('根目录路径', 'Root Folder')}
+                </dt>
                 <dd className="mt-1 font-mono text-slate-700 truncate">
                   {series.rootFolder}/{series.title}
                 </dd>
               </div>
               <div>
-                <dt className="text-slate-500">已入库 / 总集数</dt>
+                <dt className="text-slate-500">
+                  {tr('已入库 / 总集数', 'Downloaded / Total')}
+                </dt>
                 <dd className="mt-1 font-mono tabular-nums text-slate-900">
                   {stats.downloadedEpisodes} / {stats.totalEpisodes}
                 </dd>
               </div>
               <div>
-                <dt className="text-slate-500">磁盘占用</dt>
+                <dt className="text-slate-500">{tr('磁盘占用', 'Disk Size')}</dt>
                 <dd className="mt-1 font-mono tabular-nums text-slate-900">
                   {stats.sizeGB.toFixed(2)} GB
                 </dd>
@@ -626,16 +718,18 @@ export function SeriesDetailView({
             >
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
                 <div className="block text-xs">
-                  <span className="text-slate-600">画质配置</span>
+                  <span className="text-slate-600">
+                    {tr('画质配置', 'Quality Profile')}
+                  </span>
                   <div className="mt-1.5">
                     <GlassSelect
-                      ariaLabel="画质配置"
+                      ariaLabel={tr('画质配置', 'Quality Profile')}
                       value={editProfileId}
                       onChange={setEditProfileId}
                       className="w-full"
                       options={qualityProfiles.map((p) => ({
                         value: p.id,
-                        label: `${p.name}（目标 ${p.cutoff}）`,
+                        label: `${localizeText(p.name)} (${tr('目标', 'Cutoff')} ${p.cutoff})`,
                       }))}
                     />
                   </div>
@@ -643,7 +737,9 @@ export function SeriesDetailView({
 
                 <div className="block text-xs">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-600">根目录</span>
+                    <span className="text-slate-600">
+                      {tr('根目录', 'Root Folder')}
+                    </span>
                     {onOpenFileManager && (
                       <motion.button
                         type="button"
@@ -656,7 +752,7 @@ export function SeriesDetailView({
                         className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-600 hover:text-sky-700 transition-colors"
                       >
                         <FolderOpen className="h-3 w-3" />
-                        文件管理选择
+                        {tr('文件管理选择', 'Browse')}
                       </motion.button>
                     )}
                   </div>
@@ -675,16 +771,19 @@ export function SeriesDetailView({
                           className="glass-control w-full flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium text-sky-700 transition-colors"
                         >
                           <FolderOpen className="h-3.5 w-3.5" />
-                          打开独立文件管理弹窗选择或挂载路径
+                          {tr(
+                            '打开独立文件管理弹窗选择或挂载路径',
+                            'Open File Manager to select or mount path'
+                          )}
                         </motion.button>
                       ) : (
                         <p className="rounded-xl border border-dashed border-slate-900/15 px-3 py-2 text-xs text-slate-500">
-                          暂无已配置的存储路径
+                          {tr('暂无已配置的存储路径', 'No storage root folders configured')}
                         </p>
                       )
                     ) : (
                       <GlassSelect
-                        ariaLabel="根目录"
+                        ariaLabel={tr('根目录', 'Root Folder')}
                         value={editRootFolder}
                         onChange={setEditRootFolder}
                         mono
@@ -695,13 +794,13 @@ export function SeriesDetailView({
                             ? [
                                 {
                                   value: editRootFolder,
-                                  label: `${editRootFolder}（未挂载旧路径）`,
+                                  label: `${editRootFolder} (${tr('未挂载旧路径', 'Unmounted')})`,
                                 },
                               ]
                             : []),
                           ...rootFolders.map((rf) => ({
                             value: rf.path,
-                            label: `${rf.path}（可用 ${rf.freeSpaceGB} GB）`,
+                            label: `${rf.path} (${tr('可用', 'Free')} ${rf.freeSpaceGB} GB)`,
                           })),
                         ]}
                       />
@@ -710,33 +809,43 @@ export function SeriesDetailView({
                 </div>
 
                 <div className="block text-xs">
-                  <span className="text-slate-600">剧集类型</span>
+                  <span className="text-slate-600">
+                    {tr('剧集类型', 'Series Type')}
+                  </span>
                   <div className="mt-1.5">
                     <GlassSelect
-                      ariaLabel="剧集类型"
+                      ariaLabel={tr('剧集类型', 'Series Type')}
                       value={editSeriesType}
                       onChange={(v) => setEditSeriesType(v as SeriesType)}
                       className="w-full"
                       options={[
-                        { value: 'standard', label: '标准剧集' },
-                        { value: 'anime', label: '动漫番剧' },
-                        { value: 'daily', label: '日播节目' },
+                        {
+                          value: 'standard',
+                          label: tr('标准剧集', 'Standard Series'),
+                        },
+                        { value: 'anime', label: tr('动漫番剧', 'Anime') },
+                        { value: 'daily', label: tr('日播节目', 'Daily Show') },
                       ]}
                     />
                   </div>
                 </div>
 
                 <div className="block text-xs">
-                  <span className="text-slate-600">连载状态</span>
+                  <span className="text-slate-600">
+                    {tr('连载状态', 'Status')}
+                  </span>
                   <div className="mt-1.5">
                     <GlassSelect
-                      ariaLabel="连载状态"
+                      ariaLabel={tr('连载状态', 'Status')}
                       value={editStatus}
                       onChange={(v) => setEditStatus(v as SeriesStatus)}
                       className="w-full"
                       options={[
-                        { value: 'continuing', label: '连载中' },
-                        { value: 'ended', label: '已完结' },
+                        {
+                          value: 'continuing',
+                          label: tr('连载中', 'Continuing'),
+                        },
+                        { value: 'ended', label: tr('已完结', 'Ended') },
                       ]}
                     />
                   </div>
@@ -745,7 +854,9 @@ export function SeriesDetailView({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <label className="block text-xs">
-                  <span className="text-slate-600">剧情简介</span>
+                  <span className="text-slate-600">
+                    {tr('剧情简介', 'Overview')}
+                  </span>
                   <input
                     type="text"
                     value={editOverview}
@@ -755,12 +866,20 @@ export function SeriesDetailView({
                 </label>
 
                 <label className="block text-xs">
-                  <span className="text-slate-600">自定义海报 URL（TMDB / 豆瓣 / 本地路径）</span>
+                  <span className="text-slate-600">
+                    {tr(
+                      '自定义海报 URL（TMDB / 豆瓣 / 本地路径）',
+                      'Custom Poster URL (TMDB / Douban / Local)'
+                    )}
+                  </span>
                   <input
                     type="text"
                     value={editPosterUrl}
                     onChange={(e) => setEditPosterUrl(e.target.value)}
-                    placeholder="留空则使用默认或已绑定海报"
+                    placeholder={tr(
+                      '留空则使用默认或已绑定海报',
+                      'Leave blank to use default poster'
+                    )}
                     className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"
                   />
                 </label>
@@ -774,20 +893,20 @@ export function SeriesDetailView({
                     onChange={(e) => setEditMonitored(e.target.checked)}
                     className="h-4 w-4 rounded border-slate-300 bg-white dark:bg-white/10 accent-sky-600"
                   />
-                  启用剧集监控
+                  {tr('启用剧集监控', 'Monitor Series')}
                 </label>
                 <button
                   type="button"
                   onClick={() => setEditing(false)}
                   className="glass-control rounded-xl px-3 py-2 text-xs text-slate-700 hover:bg-white dark:hover:bg-white/[0.08]"
                 >
-                  取消
+                  {tr('取消', 'Cancel')}
                 </button>
                 <button
                   type="submit"
                   className="glass-cta rounded-xl px-4 py-2 text-xs font-semibold text-white"
                 >
-                  保存配置
+                  {tr('保存配置', 'Save Changes')}
                 </button>
               </div>
             </motion.form>
@@ -795,7 +914,10 @@ export function SeriesDetailView({
         </AnimatePresence>
       </section>
 
-      <section aria-label="分季与分集列表" className="space-y-4">
+      <section
+        aria-label={tr('分季与分集列表', 'Seasons and episodes')}
+        className="space-y-4"
+      >
         {[...series.seasons]
           .sort((a, b) => b.seasonNumber - a.seasonNumber)
           .map((season) => {
@@ -831,8 +953,14 @@ export function SeriesDetailView({
                         }
                         aria-label={
                           season.monitored
-                            ? `取消监控第 ${season.seasonNumber} 季`
-                            : `开启监控第 ${season.seasonNumber} 季`
+                            ? tr(
+                                `取消监控第 ${season.seasonNumber} 季`,
+                                `Unmonitor Season ${season.seasonNumber}`
+                              )
+                            : tr(
+                                `开启监控第 ${season.seasonNumber} 季`,
+                                `Monitor Season ${season.seasonNumber}`
+                              )
                         }
                         className={`p-1 rounded-lg transition-colors ${
                           season.monitored
@@ -860,7 +988,12 @@ export function SeriesDetailView({
                         <ChevronRight className="h-4 w-4 text-slate-500" />
                       )}
                       <span>
-                        {season.title || `第 ${season.seasonNumber} 季`}
+                        {season.title
+                          ? localizeText(season.title)
+                          : tr(
+                              `第 ${season.seasonNumber} 季`,
+                              `Season ${season.seasonNumber}`
+                            )}
                       </span>
                     </button>
                   </div>
@@ -879,8 +1012,10 @@ export function SeriesDetailView({
                         }`}
                       >
                         <FolderSync className="h-3 w-3" />
-                        重命名本季
-                        {seasonMismatchCount > 0 ? ` (${seasonMismatchCount})` : ''}
+                        {tr('重命名本季', 'Rename Season')}
+                        {seasonMismatchCount > 0
+                          ? ` (${seasonMismatchCount})`
+                          : ''}
                       </button>
                     )}
                     {canEdit && missingInSeason > 0 && (
@@ -892,11 +1027,15 @@ export function SeriesDetailView({
                         className="glass-control inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-white dark:hover:bg-white/[0.08]"
                       >
                         <Search className="h-3 w-3" />
-                        检索本季缺失 ({missingInSeason})
+                        {tr(
+                          `检索本季缺失 (${missingInSeason})`,
+                          `Search Season Missing (${missingInSeason})`
+                        )}
                       </button>
                     )}
                     <span className="font-mono tabular-nums text-slate-500">
-                      已入库 {downloadedCount} / {totalCount}
+                      {tr('已入库', 'Downloaded')} {downloadedCount} /{' '}
+                      {totalCount}
                     </span>
                   </div>
                 </div>
@@ -907,21 +1046,25 @@ export function SeriesDetailView({
                       <thead>
                         <tr className="border-b border-slate-900/10 bg-slate-900/[0.02] text-xs text-slate-500">
                           <th className="py-2.5 pl-5 pr-2 font-medium w-10">
-                            监控
+                            {tr('监控', 'Mon')}
                           </th>
-                          <th className="px-3 py-2.5 font-medium w-24">集号</th>
-                          <th className="px-3 py-2.5 font-medium">
-                            分集标题与入库路径
+                          <th className="px-3 py-2.5 font-medium w-24">
+                            {tr('集号', 'Episode')}
                           </th>
-                          <th className="px-3 py-2.5 font-medium">播出日期</th>
                           <th className="px-3 py-2.5 font-medium">
-                            状态与画质
+                            {tr('分集标题与入库路径', 'Title & Library Path')}
+                          </th>
+                          <th className="px-3 py-2.5 font-medium">
+                            {tr('播出时间', 'Air Date')} ({effectiveTimezone})
+                          </th>
+                          <th className="px-3 py-2.5 font-medium">
+                            {tr('状态与画质', 'Status & Quality')}
                           </th>
                           <th className="px-3 py-2.5 font-medium text-right">
-                            文件大小
+                            {tr('文件大小', 'Size')}
                           </th>
                           <th className="py-2.5 pl-3 pr-5 font-medium text-right">
-                            操作
+                            {tr('操作', 'Actions')}
                           </th>
                         </tr>
                       </thead>
@@ -938,6 +1081,12 @@ export function SeriesDetailView({
                           const needsRename = Boolean(
                             expectedPath && ep.filePath !== expectedPath
                           );
+                          const slot = convertEpisodeAirSlot(
+                            series,
+                            ep.airDate,
+                            effectiveTimezone
+                          );
+
                           return (
                             <tr
                               key={ep.id}
@@ -969,7 +1118,7 @@ export function SeriesDetailView({
                               <td className="px-3 py-3 max-w-md">
                                 <div className="flex items-center gap-2">
                                   <p className="text-sm text-slate-900">
-                                    {ep.title}
+                                    {localizeText(ep.title)}
                                   </p>
                                   {ep.rating ? (
                                     <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-700 dark:text-sky-300">
@@ -979,7 +1128,7 @@ export function SeriesDetailView({
                                 </div>
                                 {ep.overview && (
                                   <p className="mt-0.5 text-xs text-slate-500 line-clamp-1">
-                                    {ep.overview}
+                                    {localizeText(ep.overview)}
                                   </p>
                                 )}
                                 {ep.filePath && (
@@ -993,14 +1142,17 @@ export function SeriesDetailView({
                                     </span>
                                     {ep.manualInPlace && (
                                       <span className="rounded bg-emerald-500/10 px-1 py-0.5 font-sans text-[10px] font-medium text-emerald-700 shrink-0">
-                                        手动绑定
+                                        {tr('手动绑定', 'Manual Bind')}
                                       </span>
                                     )}
                                     {needsRename && canEdit && (
                                       <button
                                         type="button"
                                         disabled={renamingEpId === ep.id}
-                                        title={`点击一键按当前模板自动重命名 -> ${expectedPath}`}
+                                        title={tr(
+                                          `点击一键按当前模板自动重命名 -> ${expectedPath}`,
+                                          `Click to auto-rename -> ${expectedPath}`
+                                        )}
                                         onClick={async () => {
                                           if (onQuickRenameEpisode) {
                                             setRenamingEpId(ep.id);
@@ -1026,19 +1178,28 @@ export function SeriesDetailView({
                                         ) : (
                                           <Sparkles className="h-2.5 w-2.5" />
                                         )}
-                                        待重命名
+                                        {tr('待重命名', 'Rename')}
                                       </button>
                                     )}
                                   </div>
                                 )}
                               </td>
-                              <td className="px-3 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
-                                {ep.airDate}
+                              <td
+                                title={
+                                  slot
+                                    ? `${slot.originDateIso} ${slot.originTime} (${slot.originTimezone})`
+                                    : undefined
+                                }
+                                className="px-3 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap"
+                              >
+                                {slot
+                                  ? `${slot.localDateIso} ${slot.localTime}`
+                                  : ep.airDate}
                               </td>
                               <td className="px-3 py-3 text-xs whitespace-nowrap">
                                 {ep.status === 'downloaded' && (
                                   <span className="text-emerald-600 font-medium">
-                                    已入库 ·{' '}
+                                    {tr('已入库', 'Downloaded')} ·{' '}
                                     <span className="font-mono text-slate-800">
                                       {ep.quality}
                                     </span>
@@ -1059,18 +1220,18 @@ export function SeriesDetailView({
                                     }
                                   >
                                     {ep.monitored
-                                      ? '缺失（待补全）'
-                                      : '缺失（未监控）'}
+                                      ? tr('缺失（待补全）', 'Missing')
+                                      : tr('缺失（未监控）', 'Missing (Paused)')}
                                   </span>
                                 )}
                                 {ep.status === 'downloading' && (
                                   <span className="text-sky-600 font-medium">
-                                    下载队列中
+                                    {tr('下载队列中', 'Downloading')}
                                   </span>
                                 )}
                                 {ep.status === 'upcoming' && (
                                   <span className="text-slate-500">
-                                    即将播出
+                                    {tr('即将播出', 'Upcoming')}
                                   </span>
                                 )}
                               </td>
@@ -1086,11 +1247,14 @@ export function SeriesDetailView({
                                       onClick={() =>
                                         onAutoSearchEpisode(series.id, ep.id)
                                       }
-                                      title="自动检索并抓取最佳资源"
+                                      title={tr(
+                                        '自动检索并抓取最佳资源',
+                                        'Auto-search and grab best release'
+                                      )}
                                       className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-900/[0.06] hover:text-sky-700 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
                                     >
                                       <Search className="h-3.5 w-3.5" />
-                                      自动检索
+                                      {tr('自动检索', 'Auto')}
                                     </button>
                                     <button
                                       type="button"
@@ -1098,11 +1262,14 @@ export function SeriesDetailView({
                                       onClick={() =>
                                         onOpenInteractiveSearch(series, ep)
                                       }
-                                      title="列出全部索引资源并手动挑选"
+                                      title={tr(
+                                        '列出全部索引资源并手动挑选',
+                                        'List all releases and choose manually'
+                                      )}
                                       className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-900/[0.06] hover:text-sky-700 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
                                     >
                                       <UserSearch className="h-3.5 w-3.5" />
-                                      交互检索
+                                      {tr('交互检索', 'Manual')}
                                     </button>
                                     {onOpenManualBind && (
                                       <button
@@ -1110,25 +1277,48 @@ export function SeriesDetailView({
                                         onClick={() =>
                                           onOpenManualBind(series, ep)
                                         }
-                                        title="从服务端本地磁盘手动选择视频文件绑定为此分集"
+                                        title={tr(
+                                          '从服务端本地磁盘手动选择视频文件绑定为此分集',
+                                          'Bind an existing local video file to this episode'
+                                        )}
                                         className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-900/[0.06] hover:text-sky-700 transition-colors"
                                       >
                                         <Link2 className="h-3.5 w-3.5" />
                                         {ep.status === 'downloaded'
-                                          ? '重绑文件'
-                                          : '绑定文件'}
+                                          ? tr('重绑文件', 'Rebind')
+                                          : tr('绑定文件', 'Bind')}
                                       </button>
                                     )}
                                     {ep.status === 'downloaded' && (
                                       <button
                                         type="button"
-                                        onClick={() =>
-                                          onDeleteEpisodeFile(series.id, ep.id)
-                                        }
-                                        title="移除已入库分集文件并重置为缺失"
-                                        className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 hover:text-rose-600 transition-colors"
+                                        disabled={deletingEpId === ep.id}
+                                        onClick={async () => {
+                                          setDeletingEpId(ep.id);
+                                          try {
+                                            await onDeleteEpisodeFile(
+                                              series.id,
+                                              ep.id
+                                            );
+                                          } finally {
+                                            setDeletingEpId(null);
+                                          }
+                                        }}
+                                        title={tr(
+                                          '从磁盘删除已入库分集物理文件（含外挂字幕）并重置为缺失',
+                                          'Delete physical episode video & sidecars from disk'
+                                        )}
+                                        aria-label={tr(
+                                          `删除分集 ${code} 物理文件`,
+                                          `Delete ${code} file`
+                                        )}
+                                        className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 hover:text-rose-600 disabled:opacity-50 transition-colors"
                                       >
-                                        <FileX className="h-3.5 w-3.5" />
+                                        {deletingEpId === ep.id ? (
+                                          <Loader2 className="h-3.5 w-3.5 animate-spin text-rose-500" />
+                                        ) : (
+                                          <FileX className="h-3.5 w-3.5" />
+                                        )}
                                       </button>
                                     )}
                                   </div>

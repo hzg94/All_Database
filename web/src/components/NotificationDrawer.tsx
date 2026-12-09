@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type { NotificationItem } from '@/types';
+import { useI18n } from '@/i18n/context';
 
 interface NotificationDrawerProps {
   notifications: NotificationItem[];
@@ -29,6 +30,8 @@ export function NotificationDrawer({
   onSendTest,
   onSelectSeries,
 }: NotificationDrawerProps) {
+  const { tr, localizeText } = useI18n();
+
   const getIcon = (cat: NotificationItem['category']) => {
     switch (cat) {
       case 'grab':
@@ -49,11 +52,11 @@ export function NotificationDrawer({
       className="fixed inset-0 z-50 flex justify-end"
       role="dialog"
       aria-modal="true"
-      aria-label="自动化通知中心"
+      aria-label={tr('自动化通知中心', 'Automation Notification Center')}
     >
       <motion.button
         type="button"
-        aria-label="关闭通知抽屉"
+        aria-label={tr('关闭通知抽屉', 'Close notification drawer')}
         onClick={onClose}
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
@@ -69,12 +72,12 @@ export function NotificationDrawer({
       >
         <div className="flex items-center justify-between border-b border-slate-900/10 px-5 py-4">
           <h2 className="text-base font-semibold text-slate-900">
-            自动化事件通知
+            {tr('自动化事件通知', 'Automation Notifications')}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭"
+            aria-label={tr('关闭', 'Close')}
             className="rounded-xl p-1.5 text-slate-500 hover:bg-slate-900/[0.06] hover:text-slate-900"
           >
             <X className="h-4 w-4" />
@@ -88,7 +91,7 @@ export function NotificationDrawer({
             className="inline-flex items-center gap-1.5 font-medium text-sky-700 hover:text-sky-800"
           >
             <Send className="h-3.5 w-3.5" />
-            测试推送
+            {tr('测试推送', 'Send Test')}
           </button>
           <div className="flex items-center gap-3">
             <button
@@ -98,7 +101,7 @@ export function NotificationDrawer({
               className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 disabled:opacity-40"
             >
               <CheckCheck className="h-3.5 w-3.5" />
-              全部已读
+              {tr('全部已读', 'Mark all read')}
             </button>
             <button
               type="button"
@@ -107,7 +110,7 @@ export function NotificationDrawer({
               className="inline-flex items-center gap-1 text-slate-500 hover:text-rose-600 disabled:opacity-40"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              清空
+              {tr('清空', 'Clear')}
             </button>
           </div>
         </div>
@@ -116,10 +119,13 @@ export function NotificationDrawer({
           {notifications.length === 0 ? (
             <div className="px-6 py-20 text-center">
               <p className="text-sm font-medium text-slate-900">
-                暂无自动化事件记录
+                {tr('暂无自动化事件记录', 'No automation events yet')}
               </p>
               <p className="mt-1 text-xs text-slate-500">
-                资源抓取、重命名入库、画质升级与巡检提醒将实时汇总在此处。
+                {tr(
+                  '资源抓取、重命名入库、画质升级与巡检提醒将实时汇总在此处。',
+                  'Release grabs, imports, quality upgrades, and health alerts appear here in real time.'
+                )}
               </p>
             </div>
           ) : (
@@ -135,14 +141,14 @@ export function NotificationDrawer({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
                       <p className="text-xs font-semibold text-slate-900 truncate">
-                        {n.title}
+                        {localizeText(n.title)}
                       </p>
                       {!n.read && (
                         <span className="h-2 w-2 rounded-full bg-sky-500 shrink-0" />
                       )}
                     </div>
                     <p className="mt-1 text-xs text-slate-600 leading-relaxed break-words">
-                      {n.message}
+                      {localizeText(n.message)}
                     </p>
                     <div className="mt-2 flex items-center justify-between text-[11px] text-slate-400">
                       <span className="font-mono tabular-nums">
@@ -157,7 +163,7 @@ export function NotificationDrawer({
                           }}
                           className="font-medium text-sky-600 hover:text-sky-700"
                         >
-                          查看剧集 →
+                          {tr('查看剧集 →', 'View Series →')}
                         </button>
                       )}
                     </div>

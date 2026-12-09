@@ -43,6 +43,14 @@ import { AuthScreen } from './components/AuthScreen';
 import { UserCenterView } from './components/UserCenterView';
 import { NotificationDrawer } from './components/NotificationDrawer';
 import { ThemeSwitcher } from './components/ThemeSwitcher';
+import { LanguageSwitcher } from './components/LanguageSwitcher';
+import {
+  type AppLocale,
+  I18nProvider,
+  normalizeLocale,
+  useI18n,
+} from '@/i18n/context';
+import { normalizeTimezone } from '@/lib/timezone';
 
 function ThemeUserSync({ user }: { user: UserProfile | null }) {
   const { syncFromUser } = useTheme();
@@ -52,14 +60,17 @@ function ThemeUserSync({ user }: { user: UserProfile | null }) {
   return null;
 }
 
-const SECTION_TITLES: Record<NavSection, string> = {
-  series: '剧集库',
-  calendar: '播出日历',
-  activity: '下载活动',
-  wanted: '缺失与升级',
-  settings: '系统设置',
-  account: '用户中心',
-};
+function I18nUserSync({ user }: { user: UserProfile | null }) {
+  const { setLocale } = useI18n();
+  const userId = user?.id;
+  const userLang = user?.language;
+  useEffect(() => {
+    if (userId && userLang) {
+      setLocale(normalizeLocale(userLang));
+    }
+  }, [userId, userLang, setLocale]);
+  return null;
+}
 
 const SECTION_ORDER: NavSection[] = [
   'series',
@@ -71,6 +82,24 @@ const SECTION_ORDER: NavSection[] = [
 ];
 
 export function App() {
+  return (
+    <I18nProvider>
+      <AppShell />
+    </I18nProvider>
+  );
+}
+
+function AppShell() {
+  const { locale, tr, localizeText } = useI18n();
+
+  const sectionTitles: Record<NavSection, string> = {
+    series: tr('剧集库', 'Series Library'),
+    calendar: tr('播出日历', 'Broadcast Calendar'),
+    activity: tr('下载活动', 'Activity'),
+    wanted: tr('缺失与升级', 'Wanted & Cutoff'),
+    settings: tr('系统设置', 'System Settings'),
+    account: tr('用户中心', 'User Center'),
+  };
   const [authReady, setAuthReady] = useState(false);
   const [isInitialized, setIsInitialized] = useState(false);
   const [activeUser, setActiveUser] = useState<UserProfile | null>(null);
@@ -417,9 +446,51 @@ export function App() {
     [activeUser]
   );
 
+  const handlePersistLocale = useCallback(
+    (nextLocale: AppLocale) => {
+      if (!activeUser) return;
+      setActiveUser((prev) =>
+        prev ? { ...prev, language: nextLocale } : prev
+      );
+      api
+        .updateProfile({ language: nextLocale })
+        .then((res) => setActiveUser(res.user))
+        .catch(() => {});
+    },
+    [activeUser]
+  );
+
+  const handleChangeTimezone = useCallback(
+    (nextTimezone: string) => {
+      if (!activeUser) return;
+      const norm = normalizeTimezone(nextTimezone);
+      setActiveUser((prev) => (prev ? { ...prev, timezone: norm } : prev));
+      api
+        .updateProfile({ timezone: norm })
+        .then((res) => {
+          setActiveUser(res.user);
+          notify(
+            tr(
+              `播出日历时区已切换并保存为 ${res.user.timezone}`,
+              `Broadcast calendar timezone saved as ${res.user.timezone}`
+            )
+          );
+        })
+        .catch((err) => {
+          notify(
+            err instanceof Error
+              ? err.message
+              : tr('保存时区设置失败', 'Failed to save timezone')
+          );
+        });
+    },
+    [activeUser, notify, tr]
+  );
+
   return (
     <ThemeProvider onPersist={handlePersistTheme}>
       <ThemeUserSync user={activeUser} />
+      <I18nUserSync user={activeUser} />
       <MotionConfig reducedMotion="user">
         <div className="app-canvas relative min-h-screen flex text-slate-900 overflow-x-clip">
           <div
@@ -439,7 +510,7 @@ export function App() {
               className="relative z-10 flex-1 min-h-screen flex items-center justify-center text-sm text-slate-500 gap-2"
             >
               <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
-              正在连接剧脉 Go 服务端...
+              {tr('正在连接剧脉 Go 服务端...', 'Connecting to Jumai Go server...')}
             </div>
           ) : !activeUser ? (
             <div key="auth-view" className="flex-1 min-w-0">
@@ -455,7 +526,7 @@ export function App() {
               className="relative z-10 flex-1 min-h-screen flex items-center justify-center text-sm text-slate-500 gap-2"
             >
               <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
-              正在加载媒体库数据...
+              {tr('正在加载媒体库数据...', 'Loading media library...')}
             </div>
           ) : (
             <motion.div
@@ -520,7 +591,7 @@ export function App() {
                               : 'font-semibold text-slate-900'
                           }`}
                         >
-                          {SECTION_TITLES[activeSection]}
+                          {sectionTitles[activeSection]}
                         </button>
                         {selectedSeries && (
                           <>
@@ -528,7 +599,9 @@ export function App() {
                               /
                             </span>
                             <span className="font-semibold text-slate-900 truncate">
-                              {selectedSeries.title}
+                              {locale === 'en-US' && selectedSeries.originalTitle
+                                ? selectedSeries.originalTitle
+                                : selectedSeries.title}
                             </span>
                           </>
                         )}
@@ -537,12 +610,13 @@ export function App() {
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
+                    <LanguageSwitcher onPersistLocale={handlePersistLocale} />
                     <ThemeSwitcher />
 
                     <button
                       type="button"
                       onClick={() => setNotifOpen(true)}
-                      aria-label="打开自动化事件通知"
+                      aria-label={tr('打开自动化事件通知', 'Open automation notifications')}
                       className="glass-control relative rounded-full p-2 text-slate-600 hover:bg-white dark:hover:bg-white/[0.08] hover:text-slate-900 transition-colors"
                     >
                       <Bell className="h-4 w-4" />
@@ -560,7 +634,7 @@ export function App() {
                         className="glass-cta inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-white transition-all duration-150 whitespace-nowrap"
                       >
                         <Plus className="h-4 w-4" aria-hidden="true" />
-                        添加剧集
+                        {tr('添加剧集', 'Add Series')}
                       </button>
                     )}
                   </div>
@@ -595,6 +669,7 @@ export function App() {
                         rootFolders={ws.rootFolders}
                         naming={ws.naming}
                         metadataConfig={ws.metadata}
+                        timezone={activeUser.timezone}
                         canEdit={canEdit}
                         onOpenFileManager={
                           isAdmin
@@ -652,11 +727,23 @@ export function App() {
                           const res = await api.toggleEpisodeMonitor(id, epId);
                           setData(res.bootstrap);
                         }}
-                        onDeleteEpisodeFile={async (id, epId) => {
-                          const res = await api.deleteEpisodeFile(id, epId);
-                          setData(res.bootstrap);
-                          notify('已移除本地入库记录并重置为缺失状态');
-                        }}
+                        onDeleteEpisodeFile={(id, epId) =>
+                          runWithNotify(async () => {
+                            const res = await api.deleteEpisodeFile(id, epId);
+                            setData(res.bootstrap);
+                            const delFiles = res.deletedFiles ?? 0;
+                            const delSubs = res.deletedSidecars ?? 0;
+                            if (delFiles > 0) {
+                              notify(
+                                delSubs > 0
+                                  ? `已从磁盘删除分集物理文件（含 ${delSubs} 个外挂字幕/NFO），状态已重置为缺失`
+                                  : '已从磁盘删除分集物理视频文件，状态已重置为缺失'
+                              );
+                            } else {
+                              notify('已清理分集入库记录并重置为缺失状态（原磁盘文件已不存在或仍被其他分集共用）');
+                            }
+                          }, '删除分集物理文件失败')
+                        }
                         onAutoSearchEpisode={handleAutoSearchEpisode}
                         onOpenInteractiveSearch={(s, ep) =>
                           setInteractiveSearchTarget({ series: s, episode: ep })
@@ -732,13 +819,23 @@ export function App() {
                           setData(res.bootstrap);
                           notify('剧集配置已持久化保存');
                         }}
-                        onDeleteSeries={async (id) => {
-                          const title = selectedSeries.title;
-                          const res = await api.deleteSeries(id);
-                          setData(res.bootstrap);
-                          setSelectedSeriesId(null);
-                          notify(`已从剧集库移除《${title}》`);
-                        }}
+                        onDeleteSeries={(id, deleteFiles = true) =>
+                          runWithNotify(async () => {
+                            const title = selectedSeries.title;
+                            const res = await api.deleteSeries(id, deleteFiles);
+                            setData(res.bootstrap);
+                            setSelectedSeriesId(null);
+                            if (!deleteFiles) {
+                              notify(`已从剧集库移除《${title}》（已保留磁盘物理文件）`);
+                            } else if ((res.deletedFiles ?? 0) > 0 || (res.deletedDirs ?? 0) > 0) {
+                              notify(
+                                `已移除《${title}》，并同步从磁盘删除 ${res.deletedFiles ?? 0} 个视频文件${(res.deletedSidecars ?? 0) > 0 ? `、${res.deletedSidecars} 个外挂字幕` : ''}`
+                              );
+                            } else {
+                              notify(`已从剧集库移除《${title}》`);
+                            }
+                          }, '删除剧集及磁盘文件失败')
+                        }
                       />
                     ) : activeSection === 'series' ? (
                       <SeriesLibraryView
@@ -783,17 +880,31 @@ export function App() {
                             ? () => setAiScanTarget({})
                             : undefined
                         }
-                        onMassEdit={async (payload) => {
-                          const res = await api.massEditSeries(payload);
-                          setData(res.bootstrap);
-                          notify(`批量操作已应用至 ${res.affected} 部剧集`);
-                        }}
+                        onMassEdit={(payload) =>
+                          runWithNotify(async () => {
+                            const res = await api.massEditSeries(payload);
+                            setData(res.bootstrap);
+                            if (payload.delete) {
+                              if (payload.deleteFiles === false) {
+                                notify(`已批量移除 ${res.affected} 部剧集记录（保留磁盘物理文件）`);
+                              } else {
+                                notify(
+                                  `已批量移除 ${res.affected} 部剧集，并从磁盘删除 ${res.deletedFiles ?? 0} 个视频文件`
+                                );
+                              }
+                            } else {
+                              notify(`批量操作已应用至 ${res.affected} 部剧集`);
+                            }
+                          }, '批量操作执行失败')
+                        }
                       />
                     ) : activeSection === 'calendar' ? (
                       <CalendarView
                         series={ws.series}
                         apiKey={activeUser.apiKey}
                         canEdit={canEdit}
+                        timezone={activeUser.timezone}
+                        onChangeTimezone={handleChangeTimezone}
                         onSelectSeries={handleSelectSeries}
                         onOpenInteractiveSearch={(s, ep) =>
                           setInteractiveSearchTarget({ series: s, episode: ep })
@@ -893,6 +1004,7 @@ export function App() {
                         series={ws.series}
                         qualityProfiles={ws.qualityProfiles}
                         canEdit={canEdit}
+                        timezone={activeUser.timezone}
                         onSelectSeries={handleSelectSeries}
                         onAutoSearchEpisode={handleAutoSearchEpisode}
                         onOpenInteractiveSearch={(s, ep) =>
@@ -937,6 +1049,7 @@ export function App() {
                         automation={ws.automation}
                         metadata={ws.metadata}
                         ai={ws.ai}
+                        rssSync={ws.rssSync}
                         initialTab={settingsInitialTab}
                         systemStatus={sys}
                         isAdmin={isAdmin}
@@ -1095,6 +1208,7 @@ export function App() {
                             notify(res.result);
                           }, '执行后台任务失败')
                         }
+                        onNavigateActivity={() => handleNavigate('activity')}
                         onExportBackup={async () => {
                           const snap = await api.exportBackup();
                           const blob = new Blob(
@@ -1124,6 +1238,7 @@ export function App() {
                         qualityProfiles={ws.qualityProfiles}
                         workspaceStats={workspaceStats}
                         onUserUpdated={setActiveUser}
+                        onBootstrapUpdated={setData}
                         onResetInstance={handleResetInstance}
                         onLogout={handleLogout}
                         onNotify={notify}
@@ -1356,7 +1471,18 @@ export function App() {
               onSendTest={async () => {
                 const res = await api.sendTestNotification();
                 setData(res.bootstrap);
-                notify('测试通知已发送');
+                if (res.user) {
+                  setActiveUser(res.user);
+                }
+                if (res.webhook?.attempted) {
+                  notify(
+                    res.webhook.ok
+                      ? `站内测试通知与 ${res.webhook.provider || 'Webhook'} 推送均已送达 (${res.webhook.latencyMs ?? 1} ms)`
+                      : `站内通知已记录，但外部 Webhook 推送失败：${res.webhook.detail}`
+                  );
+                } else {
+                  notify('测试通知已发送至站内通知中心');
+                }
               }}
               onSelectSeries={handleSelectSeries}
             />
@@ -1374,7 +1500,7 @@ export function App() {
               transition={{ type: 'spring', stiffness: 420, damping: 30 }}
               className="glass-modal fixed top-20 right-6 z-50 flex items-center gap-3 rounded-2xl px-4 py-3 text-xs font-medium text-slate-900"
             >
-              <span>{toast}</span>
+              <span>{localizeText(toast)}</span>
               <button
                 type="button"
                 onClick={() => setToast(null)}

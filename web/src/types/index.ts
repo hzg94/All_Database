@@ -36,10 +36,18 @@ export interface MetadataConfig {
   tmdbBaseUrl: string;
   tmdbImageBaseUrl: string;
   tmdbLanguage: string;
+  tmdbStatus?: 'online' | 'offline' | string;
+  tmdbLatencyMs?: number;
+  tmdbLastMessage?: string;
+  tmdbLastCheckedAt?: string;
   doubanEnabled: boolean;
   doubanBaseUrl: string;
   doubanMobileUrl: string;
   doubanCookie?: string;
+  doubanStatus?: 'online' | 'offline' | string;
+  doubanLatencyMs?: number;
+  doubanLastMessage?: string;
+  doubanLastCheckedAt?: string;
   preferSource: MetadataSource;
   enableImageProxy: boolean;
   httpProxy?: string;
@@ -262,7 +270,10 @@ export interface RootFolder {
   freeSpaceGB: number;
   totalSpaceGB: number;
   accessible: boolean;
+  writable?: boolean;
   isSimulated: boolean;
+  lastCheckedAt?: string;
+  lastMessage?: string;
 }
 
 export interface MediaNamingConfig {
@@ -283,6 +294,7 @@ export interface AutomationConfig {
   autoDownloadSimulation: boolean;
   autoImportCompleted: boolean;
   rssSyncIntervalMinutes: number;
+  healthCheckIntervalMinutes?: number;
   minSeeders: number;
 }
 
@@ -366,6 +378,7 @@ export interface IndexerQueryDiag {
 
 export interface ReleaseCandidate {
   id: string;
+  guid?: string;
   title: string;
   indexer: string;
   protocol: 'Torrent' | 'Usenet';
@@ -374,8 +387,10 @@ export interface ReleaseCandidate {
   seeders: number;
   leechers: number;
   seedersKnown?: boolean;
+  freeleech?: boolean;
   ageHours: number;
   publishedAt?: string;
+  publishedUnix?: number;
   language: string;
   releaseGroup: string;
   downloadUrl?: string;
@@ -431,9 +446,38 @@ export interface NotificationItem {
 export interface HealthCheckItem {
   id: string;
   source: string;
+  target?: string;
   severity: 'warning' | 'error' | 'ok';
   message: string;
   action?: string;
+  latencyMs?: number;
+  checkedAt?: string;
+  liveProbed?: boolean;
+}
+
+export interface HealthCheckComponentProbe {
+  category: 'indexer' | 'download_client' | 'root_folder' | 'metadata' | 'ai' | 'database' | string;
+  id: string;
+  name: string;
+  ok: boolean;
+  status: 'online' | 'offline' | 'warning' | 'skipped' | string;
+  latencyMs?: number;
+  detail?: string;
+  checkedAt: string;
+}
+
+export interface HealthCheckReport {
+  checkedAt: string;
+  durationMs: number;
+  totalProbed: number;
+  onlineCount: number;
+  offlineCount: number;
+  issueCount: number;
+  errorCount: number;
+  warningCount: number;
+  summary: string;
+  probes: HealthCheckComponentProbe[];
+  checks: HealthCheckItem[];
 }
 
 export interface ScheduledTaskInfo {
@@ -474,6 +518,29 @@ export interface NotificationPrefs {
   onHealthIssue: boolean;
   digestFrequency: DigestFrequency;
   webhookUrl?: string;
+  pendingDigestCount?: number;
+  lastDigestSentAt?: string;
+  lastWebhookSentAt?: string;
+  lastWebhookStatus?: 'ok' | 'error' | string;
+  lastWebhookDetail?: string;
+}
+
+export interface WebhookTestOutcome {
+  attempted: boolean;
+  ok: boolean;
+  provider?: string;
+  statusCode?: number;
+  latencyMs?: number;
+  detail: string;
+}
+
+export interface DigestFlushOutcome {
+  flushedAccounts: number;
+  bufferedEventsCount: number;
+  frequency: DigestFrequency;
+  summaryTitle: string;
+  summaryMessage: string;
+  webhook: WebhookTestOutcome;
 }
 
 export interface UserSessionDevice {
@@ -519,6 +586,78 @@ export interface UserProfile {
   sessions: UserSessionDevice[];
 }
 
+export interface RssIndexerCursor {
+  indexerId: string;
+  indexerName: string;
+  etag?: string;
+  lastModified?: string;
+  lastTopFingerprint?: string;
+  lastPublishedUnix?: number;
+  lastSyncedAt?: string;
+  lastSyncedUnix?: number;
+  lastTotalItems: number;
+  lastNewItems: number;
+  lastMatchedItems: number;
+  lastGrabbedItems: number;
+  notModified304?: boolean;
+  latencyMs?: number;
+  lastError?: string;
+}
+
+export interface RssGrabbedItemSummary {
+  seriesId: string;
+  seriesTitle: string;
+  episodeId: string;
+  episodeCode: string;
+  releaseTitle: string;
+  indexer: string;
+  quality: QualityTier;
+  downloadClient: string;
+  isUpgrade: boolean;
+}
+
+export interface RssIndexerSyncSummary {
+  indexerId: string;
+  indexerName: string;
+  ok: boolean;
+  notModified304?: boolean;
+  totalItems: number;
+  newItems: number;
+  skippedSeen: number;
+  matchedItems: number;
+  grabbedItems: number;
+  latencyMs: number;
+  message?: string;
+}
+
+export interface RssSyncReport {
+  runAt: string;
+  trigger: 'manual' | 'scheduled' | 'full_resync' | 'reset' | string;
+  durationMs: number;
+  enabledRssIndexers: number;
+  succeededIndexers: number;
+  failedIndexers: number;
+  notModifiedIndexers: number;
+  totalFeedItems: number;
+  incrementalNewItems: number;
+  skippedSeenItems: number;
+  deferredRetryItems?: number;
+  matchedEpisodes: number;
+  grabbedMissingCount: number;
+  grabbedUpgradeCount: number;
+  skippedDownloaderReason?: string;
+  grabbedItems?: RssGrabbedItemSummary[];
+  indexerSummaries?: RssIndexerSyncSummary[];
+}
+
+export interface RssSyncState {
+  lastSyncUnix?: number;
+  libraryMonitorChangedUnix?: number;
+  seenItemsCount: number;
+  cursors?: Record<string, RssIndexerCursor>;
+  lastReport?: RssSyncReport;
+}
+
 export interface WorkspaceSnapshot {
   series: Series[];
   qualityProfiles: QualityProfile[];
@@ -529,6 +668,7 @@ export interface WorkspaceSnapshot {
   automation: AutomationConfig;
   metadata?: MetadataConfig;
   ai?: AIConfig;
+  rssSync?: RssSyncState;
   queue: QueueItem[];
   history: HistoryRecord[];
   blocklist: BlocklistItem[];
@@ -721,6 +861,10 @@ export interface AIConfig {
   batchSize?: number;
   autoScanOnSchedule?: boolean;
   defaultImportMode?: ManualBindMode;
+  status?: 'online' | 'offline' | string;
+  latencyMs?: number;
+  lastMessage?: string;
+  lastCheckedAt?: string;
 }
 
 export interface AIScanRequest {

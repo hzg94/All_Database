@@ -15,6 +15,7 @@
         try {
           var mode = localStorage.getItem('jumai-theme-mode') || 'system';
           var accent = localStorage.getItem('jumai-theme-accent') || 'sky';
+          var locale = localStorage.getItem('jumai-locale') || 'zh-CN';
           var prefersDark =
             window.matchMedia &&
             window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -24,7 +25,14 @@
           root.classList.toggle('dark', isDark);
           root.dataset.theme = isDark ? 'dark' : 'light';
           root.dataset.accent = accent;
+          root.dataset.locale = locale;
+          root.lang = locale;
           root.style.colorScheme = isDark ? 'dark' : 'light';
+          if (locale === 'en-US') {
+            document.title = 'Jumai · Personal TV Library & Automation Console';
+          } else if (locale === 'zh-TW') {
+            document.title = '劇脈 · 私人劇集庫與自動化下載中心';
+          }
         } catch (e) {}
       })();
     </script>

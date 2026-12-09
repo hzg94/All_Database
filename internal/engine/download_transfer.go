@@ -44,6 +44,7 @@ type SubmittedDownloadTask struct {
 	SizeGB      float64
 	SavePath    string
 	ContentPath string
+	Files       []string
 }
 
 // LiveDownloadTask represents real-time status fetched from a remote download client's queue/history.
@@ -51,16 +52,18 @@ type LiveDownloadTask struct {
 	ExternalID         string
 	PreviousExternalID string
 	InfoHash           string
-	Name         string
-	Status       string // "downloading" | "queued" | "paused" | "completed" | "failed"
-	ClientState  string
-	Progress     float64 // 0 - 100
-	SpeedMBps    float64
-	EtaMinutes   int
-	TotalBytes   int64
-	SavePath     string
-	ContentPath  string
-	ErrorMessage string
+	InfoHashV2         string
+	Name               string
+	Status             string // "downloading" | "queued" | "paused" | "completed" | "failed"
+	ClientState        string
+	Progress           float64 // 0 - 100
+	SpeedMBps          float64
+	EtaMinutes         int
+	TotalBytes         int64
+	SavePath           string
+	ContentPath        string
+	Files              []string
+	ErrorMessage       string
 }
 
 // NormalizeInfoHash normalizes a 40-char hex or 32-char Base32 BTIH into lowercase 40-char hex.
@@ -577,7 +580,7 @@ func QueryDownloadClientTasks(
 
 	switch dc.Implementation {
 	case "qBittorrent":
-		return queryQBittorrent(ctx, client, dc, origin, addr)
+		return queryQBittorrent(ctx, client, dc, origin, addr, tracked)
 	case "Transmission":
 		return queryTransmission(ctx, client, dc, origin, addr)
 	case "Aria2":
@@ -758,6 +761,7 @@ func mapQBState(rawState string, progressFrac float64) string {
 type qbTorrentInfoRow struct {
 	Hash        string  `json:"hash"`
 	InfohashV1  string  `json:"infohash_v1"`
+	InfohashV2  string  `json:"infohash_v2"`
 	Name        string  `json:"name"`
 	Size        int64   `json:"size"`
 	TotalSize   int64   `json:"total_size"`
@@ -768,6 +772,7 @@ type qbTorrentInfoRow struct {
 	Category    string  `json:"category"`
 	SavePath    string  `json:"save_path"`
 	ContentPath string  `json:"content_path"`
+	RootPath    string  `json:"root_path"`
 	AddedOn     int64   `json:"added_on"`
 }
 
@@ -880,14 +885,19 @@ func submitQBittorrent(
 		SavePath:   dc.SavePath,
 	}
 
-	// Query torrents/info right away to backfill hash (if added by HTTP URL) or read initial live state/content_path
-	if rows, qErr := fetchQBTorrentRows(ctx, client, baseURL, origin, hash); qErr == nil && len(rows) > 0 {
+	// Query torrents/info right away to backfill hash (including hybrid v1/v2 torrents) or read initial live state/content_path
+	rows, qErr := fetchQBTorrentRows(ctx, client, baseURL, origin, hash)
+	if (qErr != nil || len(rows) == 0) && hash != "" {
+		rows, qErr = fetchQBTorrentRows(ctx, client, baseURL, origin, "")
+	}
+	if qErr == nil && len(rows) > 0 {
 		var matched *qbTorrentInfoRow
 		if hash != "" {
 			for i := range rows {
 				h := strings.ToLower(strings.TrimSpace(rows[i].Hash))
 				h1 := strings.ToLower(strings.TrimSpace(rows[i].InfohashV1))
-				if h == hash || h1 == hash {
+				h2 := strings.ToLower(strings.TrimSpace(rows[i].InfohashV2))
+				if h == hash || h1 == hash || (h2 != "" && strings.HasPrefix(h2, hash)) {
 					matched = &rows[i]
 					break
 				}
@@ -913,7 +923,13 @@ func submitQBittorrent(
 			h := strings.ToLower(strings.TrimSpace(matched.Hash))
 			if h != "" {
 				out.ExternalID = h
-				out.InfoHash = h
+				if out.InfoHash == "" {
+					if h1 := strings.ToLower(strings.TrimSpace(matched.InfohashV1)); h1 != "" {
+						out.InfoHash = h1
+					} else {
+						out.InfoHash = h
+					}
+				}
 			}
 			out.Name = matched.Name
 			out.ClientState = matched.State
@@ -933,6 +949,11 @@ func submitQBittorrent(
 			}
 			if matched.ContentPath != "" {
 				out.ContentPath = matched.ContentPath
+			} else if matched.RootPath != "" {
+				out.ContentPath = matched.RootPath
+			}
+			if out.Status == "completed" && out.ExternalID != "" {
+				out.Files, _ = fetchQBTorrentFilesAndContentPath(ctx, client, baseURL, origin, out.ExternalID, out.SavePath)
 			}
 		}
 	}
@@ -983,43 +1004,122 @@ func fetchQBTorrentRows(ctx context.Context, client *http.Client, baseURL, origi
 	return rows, nil
 }
 
-func fetchQBFirstFileContentPath(ctx context.Context, client *http.Client, baseURL, origin, hash, savePath string) string {
-	if hash == "" || savePath == "" {
+func deriveContentPathFromRelativeFiles(savePath string, relFiles []string) string {
+	if savePath == "" || len(relFiles) == 0 {
 		return ""
+	}
+	if len(relFiles) == 1 {
+		return filepath.Join(savePath, relFiles[0])
+	}
+	commonTop := ""
+	allUnderCommon := true
+	var videoRels []string
+	for _, rf := range relFiles {
+		norm := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(rf), "\\", "/"), "/")
+		if norm == "" {
+			continue
+		}
+		if IsMediaVideoFile(norm) && !reSkipSampleFile.MatchString(strings.TrimSuffix(filepath.Base(norm), filepath.Ext(norm))) {
+			videoRels = append(videoRels, norm)
+		}
+		parts := strings.Split(norm, "/")
+		if len(parts) < 2 || parts[0] == "" {
+			allUnderCommon = false
+			continue
+		}
+		if commonTop == "" {
+			commonTop = parts[0]
+		} else if commonTop != parts[0] {
+			allUnderCommon = false
+		}
+	}
+	if allUnderCommon && commonTop != "" {
+		return filepath.Join(savePath, commonTop)
+	}
+	if len(videoRels) == 1 {
+		return filepath.Join(savePath, videoRels[0])
+	}
+	return ""
+}
+
+func fetchQBTorrentFilesAndContentPath(ctx context.Context, client *http.Client, baseURL, origin, hash, savePath string) ([]string, string) {
+	if hash == "" {
+		return nil, ""
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v2/torrents/files?hash="+url.QueryEscape(hash), nil)
 	if err != nil {
-		return ""
+		return nil, ""
 	}
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Referer", baseURL+"/")
 	resp, err := client.Do(req)
 	if err != nil {
-		return ""
+		return nil, ""
 	}
 	body := readBoundedString(resp.Body, 512*1024)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		return nil, ""
 	}
 	var files []struct {
-		Name string `json:"name"`
-		Size int64  `json:"size"`
+		Name     string  `json:"name"`
+		Size     int64   `json:"size"`
+		Priority int     `json:"priority"`
+		Progress float64 `json:"progress"`
 	}
 	if json.Unmarshal([]byte(body), &files) != nil || len(files) == 0 {
-		return ""
+		return nil, ""
 	}
-	if len(files) == 1 {
-		return filepath.Join(savePath, files[0].Name)
+	relNames := make([]string, 0, len(files))
+	for _, f := range files {
+		if f.Priority == 0 && len(files) > 1 && f.Progress < 0.999 {
+			// Skip unselected files in multi-file torrents (priority 0 = Do not download)
+			continue
+		}
+		cleanName := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(f.Name), "\\", "/"), "/")
+		if cleanName != "" {
+			relNames = append(relNames, cleanName)
+		}
 	}
-	firstParts := strings.Split(strings.TrimLeft(files[0].Name, "/\\"), "/")
-	if len(firstParts) > 1 && firstParts[0] != "" {
-		return filepath.Join(savePath, firstParts[0])
+	if len(relNames) == 0 {
+		for _, f := range files {
+			if cleanName := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(f.Name), "\\", "/"), "/"); cleanName != "" {
+				relNames = append(relNames, cleanName)
+			}
+		}
 	}
-	return savePath
+	return relNames, deriveContentPathFromRelativeFiles(savePath, relNames)
 }
 
-func queryQBittorrent(ctx context.Context, client *http.Client, dc model.DownloadClient, origin, addr string) ([]LiveDownloadTask, error) {
+func isRowTrackedByQueue(tracked []model.QueueItem, hash, infoHashV1, infoHashV2, name string) bool {
+	if len(tracked) == 0 {
+		return false
+	}
+	lName := strings.ToLower(strings.TrimSpace(name))
+	for _, q := range tracked {
+		wantExt := strings.ToLower(strings.TrimSpace(q.ExternalID))
+		wantHash := NormalizeInfoHash(q.InfoHash)
+		if wantHash == "" && q.MagnetURL != "" {
+			wantHash = NormalizeInfoHash(q.MagnetURL)
+		}
+		if wantExt != "" && (wantExt == hash || wantExt == infoHashV1 || (infoHashV2 != "" && strings.HasPrefix(infoHashV2, wantExt))) {
+			return true
+		}
+		if wantHash != "" && (wantHash == hash || wantHash == infoHashV1 || (infoHashV2 != "" && strings.HasPrefix(infoHashV2, wantHash))) {
+			return true
+		}
+		if lName != "" {
+			qt := strings.ToLower(strings.TrimSpace(q.ReleaseTitle))
+			ct := strings.ToLower(strings.TrimSpace(q.ClientTaskName))
+			if lName == qt || lName == ct || strings.TrimSuffix(lName, filepath.Ext(lName)) == strings.TrimSuffix(qt, filepath.Ext(qt)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func queryQBittorrent(ctx context.Context, client *http.Client, dc model.DownloadClient, origin, addr string, tracked []model.QueueItem) ([]LiveDownloadTask, error) {
 	baseURL, err := qbAuthenticate(ctx, client, dc, origin, addr)
 	if err != nil {
 		return nil, err
@@ -1033,6 +1133,7 @@ func queryQBittorrent(ctx context.Context, client *http.Client, dc model.Downloa
 	for _, r := range rows {
 		hash := strings.ToLower(strings.TrimSpace(r.Hash))
 		infoHash := strings.ToLower(strings.TrimSpace(r.InfohashV1))
+		infoHashV2 := strings.ToLower(strings.TrimSpace(r.InfohashV2))
 		if infoHash == "" {
 			infoHash = hash
 		}
@@ -1043,11 +1144,21 @@ func queryQBittorrent(ctx context.Context, client *http.Client, dc model.Downloa
 			sz = r.Size
 		}
 		contentPath := strings.TrimSpace(r.ContentPath)
-		if contentPath == "" && status == "completed" && r.SavePath != "" {
-			contentPath = fetchQBFirstFileContentPath(ctx, client, baseURL, origin, hash, r.SavePath)
-			if contentPath == "" && r.Name != "" {
-				contentPath = filepath.Join(r.SavePath, r.Name)
+		if contentPath == "" && strings.TrimSpace(r.RootPath) != "" {
+			contentPath = strings.TrimSpace(r.RootPath)
+		}
+		var relFiles []string
+		needFiles := (status == "completed" || contentPath == "" || sameCleanSlashPath(contentPath, r.SavePath)) &&
+			isRowTrackedByQueue(tracked, hash, infoHash, infoHashV2, r.Name)
+		if needFiles {
+			fetchedFiles, derivedCP := fetchQBTorrentFilesAndContentPath(ctx, client, baseURL, origin, hash, r.SavePath)
+			relFiles = fetchedFiles
+			if (contentPath == "" || sameCleanSlashPath(contentPath, r.SavePath)) && derivedCP != "" {
+				contentPath = derivedCP
 			}
+		}
+		if (contentPath == "" || sameCleanSlashPath(contentPath, r.SavePath)) && r.SavePath != "" && r.Name != "" {
+			contentPath = filepath.Join(r.SavePath, r.Name)
 		}
 		var errMsg string
 		if status == "failed" {
@@ -1060,6 +1171,7 @@ func queryQBittorrent(ctx context.Context, client *http.Client, dc model.Downloa
 		out = append(out, LiveDownloadTask{
 			ExternalID:   hash,
 			InfoHash:     infoHash,
+			InfoHashV2:   infoHashV2,
 			Name:         r.Name,
 			Status:       status,
 			ClientState:  r.State,
@@ -1069,6 +1181,7 @@ func queryQBittorrent(ctx context.Context, client *http.Client, dc model.Downloa
 			TotalBytes:   sz,
 			SavePath:     r.SavePath,
 			ContentPath:  contentPath,
+			Files:        relFiles,
 			ErrorMessage: errMsg,
 		})
 	}
@@ -1344,15 +1457,15 @@ func queryTransmission(ctx context.Context, client *http.Client, dc model.Downlo
 			status = "downloading"
 		}
 
-		contentPath := ""
-		if t.DownloadDir != "" {
-			if len(t.Files) == 1 && t.Files[0].Name != "" {
-				contentPath = filepath.Join(t.DownloadDir, t.Files[0].Name)
-			} else if t.Name != "" {
-				contentPath = filepath.Join(t.DownloadDir, t.Name)
-			} else {
-				contentPath = t.DownloadDir
+		relFiles := make([]string, 0, len(t.Files))
+		for _, f := range t.Files {
+			if cleanF := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(f.Name), "\\", "/"), "/"); cleanF != "" {
+				relFiles = append(relFiles, cleanF)
 			}
+		}
+		contentPath := deriveContentPathFromRelativeFiles(t.DownloadDir, relFiles)
+		if contentPath == "" && t.DownloadDir != "" && t.Name != "" {
+			contentPath = filepath.Join(t.DownloadDir, t.Name)
 		}
 
 		out = append(out, LiveDownloadTask{
@@ -1367,6 +1480,7 @@ func queryTransmission(ctx context.Context, client *http.Client, dc model.Downlo
 			TotalBytes:   t.TotalSize,
 			SavePath:     t.DownloadDir,
 			ContentPath:  contentPath,
+			Files:        relFiles,
 			ErrorMessage: strings.TrimSpace(t.ErrorString),
 		})
 	}
@@ -1573,17 +1687,21 @@ func convertAria2Row(r aria2StatusObj) LiveDownloadTask {
 	if r.Bittorrent != nil && r.Bittorrent.Info != nil {
 		name = r.Bittorrent.Info.Name
 	}
+	taskFiles := make([]string, 0, len(r.Files))
+	for _, f := range r.Files {
+		if fp := strings.TrimSpace(f.Path); fp != "" {
+			taskFiles = append(taskFiles, fp)
+		}
+	}
 	contentPath := ""
-	if len(r.Files) == 1 && strings.TrimSpace(r.Files[0].Path) != "" {
-		contentPath = strings.TrimSpace(r.Files[0].Path)
+	if len(taskFiles) == 1 {
+		contentPath = taskFiles[0]
 		if name == "" {
 			name = filepath.Base(contentPath)
 		}
-	} else if len(r.Files) > 1 && r.Dir != "" {
+	} else if len(taskFiles) > 1 && r.Dir != "" {
 		if name != "" {
 			contentPath = filepath.Join(r.Dir, name)
-		} else {
-			contentPath = r.Dir
 		}
 	} else if r.Dir != "" && name != "" {
 		contentPath = filepath.Join(r.Dir, name)
@@ -1601,6 +1719,7 @@ func convertAria2Row(r aria2StatusObj) LiveDownloadTask {
 		TotalBytes:   total,
 		SavePath:     r.Dir,
 		ContentPath:  contentPath,
+		Files:        taskFiles,
 		ErrorMessage: strings.TrimSpace(r.ErrorMessage),
 	}
 }
@@ -1792,22 +1911,25 @@ func queryDeluge(ctx context.Context, client *http.Client, dc model.DownloadClie
 	}
 	res, err := delugeCall(ctx, client, dc, origin, addr, "core.get_torrents_status", []any{
 		map[string]any{},
-		[]string{"name", "state", "progress", "download_payload_rate", "eta", "total_size", "save_path", "is_finished", "message"},
+		[]string{"name", "state", "progress", "download_payload_rate", "eta", "total_size", "save_path", "is_finished", "message", "files"},
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	var rows map[string]struct {
-		Name        string  `json:"name"`
-		State       string  `json:"state"`
-		Progress    float64 `json:"progress"`
-		DlRate      int64   `json:"download_payload_rate"`
-		Eta         int64   `json:"eta"`
-		TotalSize   int64   `json:"total_size"`
-		SavePath    string  `json:"save_path"`
-		IsFinished  bool    `json:"is_finished"`
-		Message     string  `json:"message"`
+		Name       string  `json:"name"`
+		State      string  `json:"state"`
+		Progress   float64 `json:"progress"`
+		DlRate     int64   `json:"download_payload_rate"`
+		Eta        int64   `json:"eta"`
+		TotalSize  int64   `json:"total_size"`
+		SavePath   string  `json:"save_path"`
+		IsFinished bool    `json:"is_finished"`
+		Message    string  `json:"message"`
+		Files      []struct {
+			Path string `json:"path"`
+		} `json:"files"`
 	}
 	if err := json.Unmarshal(res, &rows); err != nil {
 		return nil, err
@@ -1837,8 +1959,14 @@ func queryDeluge(ctx context.Context, client *http.Client, dc model.DownloadClie
 				status = "completed"
 			}
 		}
-		contentPath := ""
-		if r.SavePath != "" && r.Name != "" {
+		relFiles := make([]string, 0, len(r.Files))
+		for _, f := range r.Files {
+			if cleanF := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(f.Path), "\\", "/"), "/"); cleanF != "" {
+				relFiles = append(relFiles, cleanF)
+			}
+		}
+		contentPath := deriveContentPathFromRelativeFiles(r.SavePath, relFiles)
+		if contentPath == "" && r.SavePath != "" && r.Name != "" {
 			contentPath = filepath.Join(r.SavePath, r.Name)
 		}
 		var errMsg string
@@ -1857,6 +1985,7 @@ func queryDeluge(ctx context.Context, client *http.Client, dc model.DownloadClie
 			TotalBytes:   r.TotalSize,
 			SavePath:     r.SavePath,
 			ContentPath:  contentPath,
+			Files:        relFiles,
 			ErrorMessage: errMsg,
 		})
 	}
@@ -2572,6 +2701,171 @@ func MapDownloadClientPath(dc model.DownloadClient, rawPath string) string {
 	return filepath.Clean(normSlashes)
 }
 
+func sameCleanSlashPath(a, b string) bool {
+	ca := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(a), "\\", "/"), "/")
+	cb := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(b), "\\", "/"), "/")
+	if ca == "" || cb == "" {
+		return false
+	}
+	return filepath.Clean(ca) == filepath.Clean(cb) || strings.EqualFold(filepath.Clean(ca), filepath.Clean(cb))
+}
+
+// DownloadResolveContext carries library isolation boundaries so download resolution can never
+// scan library root folders or link an unrelated / already-bound media library episode file.
+type DownloadResolveContext struct {
+	LibraryRoots            []string
+	ProtectedSeriesDirs     []string
+	BoundEpisodeFiles       map[string]string
+	AllowSharedSaveFallback bool
+}
+
+func isPathEqualOrInsideDir(targetPath, dirPath string) bool {
+	if targetPath == "" || dirPath == "" || dirPath == "." {
+		return false
+	}
+	ct := filepath.Clean(targetPath)
+	cd := filepath.Clean(dirPath)
+	if cd == "/" {
+		return true
+	}
+	return ct == cd || strings.HasPrefix(ct, cd+string(os.PathSeparator))
+}
+
+func isDirLibraryRootOrAncestor(dirPath string, libraryRoots []string) bool {
+	cleanDir := filepath.Clean(strings.TrimSpace(dirPath))
+	if cleanDir == "" || cleanDir == "." || cleanDir == "/" {
+		return true
+	}
+	for _, rawRoot := range libraryRoots {
+		if strings.TrimSpace(rawRoot) == "" {
+			continue
+		}
+		lr := filepath.Clean(strings.TrimSpace(rawRoot))
+		if lr == "" || lr == "." {
+			continue
+		}
+		// Block if cleanDir IS a library root OR is an ancestor of a library root
+		if cleanDir == lr || strings.HasPrefix(lr, cleanDir+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPathInsideAnyDirList(targetPath string, dirs []string) bool {
+	for _, d := range dirs {
+		if isPathEqualOrInsideDir(targetPath, d) {
+			return true
+		}
+	}
+	return false
+}
+
+// expandMappedDownloadPaths generates ordered local candidate paths for a specific file or torrent folder
+// reported by a download client, preserving the exact relative filename/subpath from the client's SavePath
+// (e.g. handling Docker setups where RemotePath=/downloads -> LocalPath=/media while files reside at /media/downloads/<rel>).
+func expandMappedDownloadPaths(
+	dc model.DownloadClient,
+	rawTargetPath string,
+	rawSaveRoot string,
+	libraryRoots []string,
+) []string {
+	trimmed := strings.TrimSpace(rawTargetPath)
+	if trimmed == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, 6)
+	addPath := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if clean == "" || clean == "." || clean == "/" || seen[clean] {
+			return
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+
+	// 1. Direct RemotePath -> LocalPath mapping
+	addPath(MapDownloadClientPath(dc, trimmed))
+
+	// 2. Exact relative-path preservation against SavePath / LocalPath / Docker media root
+	normTarget := strings.TrimRight(strings.ReplaceAll(trimmed, "\\", "/"), "/")
+	for _, rawBase := range []string{rawSaveRoot, dc.SavePath, dc.RemotePath} {
+		normBase := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(rawBase), "\\", "/"), "/")
+		if normBase == "" || normBase == "/" {
+			continue
+		}
+		if len(normTarget) <= len(normBase) ||
+			!strings.EqualFold(normTarget[:len(normBase)], normBase) ||
+			normTarget[len(normBase)] != '/' {
+			continue
+		}
+		relSlash := strings.TrimLeft(normTarget[len(normBase):], "/")
+		if relSlash == "" || relSlash == "." {
+			continue
+		}
+		relOS := filepath.FromSlash(relSlash)
+		baseFolderName := filepath.Base(filepath.Clean(normBase))
+		validBaseFolder := baseFolderName != "" && baseFolderName != "." && baseFolderName != "/"
+
+		if localP := strings.TrimSpace(dc.LocalPath); localP != "" {
+			addPath(filepath.Join(localP, relOS))
+			if validBaseFolder {
+				addPath(filepath.Join(localP, baseFolderName, relOS))
+			}
+		}
+		if dcSave := strings.TrimSpace(dc.SavePath); dcSave != "" {
+			mappedSave := MapDownloadClientPath(dc, dcSave)
+			if mappedSave != "" {
+				addPath(filepath.Join(mappedSave, relOS))
+				if validBaseFolder {
+					addPath(filepath.Join(mappedSave, baseFolderName, relOS))
+				}
+			}
+		}
+		if validBaseFolder {
+			for _, lr := range libraryRoots {
+				cleanLR := strings.TrimSpace(lr)
+				if cleanLR != "" {
+					addPath(filepath.Join(cleanLR, baseFolderName, relOS))
+				}
+			}
+		}
+	}
+
+	return out
+}
+
+func defaultDownloadResolveContext(ser model.Series) DownloadResolveContext {
+	var roots []string
+	var protected []string
+	bound := make(map[string]string)
+	if rf := strings.TrimSpace(ser.RootFolder); rf != "" {
+		roots = append(roots, filepath.Clean(rf))
+	}
+	for _, sea := range ser.Seasons {
+		for _, otherEp := range sea.Episodes {
+			if otherEp.Status == model.EpisodeDownloaded && strings.TrimSpace(otherEp.FilePath) != "" {
+				cleanFP := filepath.Clean(strings.TrimSpace(otherEp.FilePath))
+				bound[cleanFP] = otherEp.ID
+				if len(roots) > 0 && isPathInsideAnyDirList(cleanFP, roots) {
+					protected = append(protected, filepath.Dir(cleanFP))
+				}
+			}
+		}
+	}
+	return DownloadResolveContext{
+		LibraryRoots:            roots,
+		ProtectedSeriesDirs:     protected,
+		BoundEpisodeFiles:       bound,
+		AllowSharedSaveFallback: true,
+	}
+}
+
 // ResolveCompletedVideoFile finds the actual downloaded video file on disk for a completed QueueItem.
 func ResolveCompletedVideoFile(
 	dc model.DownloadClient,
@@ -2579,58 +2873,74 @@ func ResolveCompletedVideoFile(
 	ser model.Series,
 	ep model.Episode,
 ) (string, error) {
-	candidates := make([]string, 0, 4)
-	addCand := func(p string) {
-		mapped := MapDownloadClientPath(dc, p)
-		if mapped == "" {
-			return
+	return ResolveCompletedVideoFileWithContext(dc, item, ser, ep, defaultDownloadResolveContext(ser))
+}
+
+// ResolveCompletedVideoFileWithContext locates the physical downloaded video file belonging strictly to item,
+// enforcing library-folder isolation and series-title checks so unrelated shows in /media or shared download folders
+// can never be mistakenly hardlinked.
+func ResolveCompletedVideoFileWithContext(
+	dc model.DownloadClient,
+	item model.QueueItem,
+	ser model.Series,
+	ep model.Episode,
+	rctx DownloadResolveContext,
+) (string, error) {
+	isValidDownloadVideoFile := func(cleanPath string) bool {
+		info, err := os.Stat(cleanPath)
+		if err != nil || info.IsDir() {
+			return false
 		}
-		for _, existing := range candidates {
-			if existing == mapped {
-				return
+		name := filepath.Base(cleanPath)
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "._") || !IsMediaVideoFile(name) {
+			return false
+		}
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
+		if reSkipSampleFile.MatchString(stem) {
+			return false
+		}
+		// Guard against incomplete Aria2 downloads still holding a .aria2 control file
+		if _, ariaErr := os.Stat(cleanPath + ".aria2"); ariaErr == nil {
+			return false
+		}
+		// Never steal a physical file already bound to another library episode
+		if rctx.BoundEpisodeFiles != nil {
+			if ownerID, bound := rctx.BoundEpisodeFiles[cleanPath]; bound && ownerID != "" {
+				if ownerID != ep.ID {
+					return false
+				}
+				// Even for the same episode (e.g. quality upgrade), don't re-pick its old archived library file
+				if isPathInsideAnyDirList(cleanPath, rctx.ProtectedSeriesDirs) {
+					return false
+				}
 			}
 		}
-		candidates = append(candidates, mapped)
-	}
-
-	addCand(item.ContentPath)
-	if item.SavePath != "" && item.ReleaseTitle != "" {
-		addCand(filepath.Join(item.SavePath, item.ReleaseTitle))
-	}
-	if dc.SavePath != "" && item.ReleaseTitle != "" {
-		addCand(filepath.Join(dc.SavePath, item.ReleaseTitle))
-	}
-	addCand(item.SavePath)
-	addCand(dc.SavePath)
-
-	if len(candidates) == 0 {
-		return "", fmt.Errorf("%w: 下载客户端尚未返回落盘文件路径，请检查客户端保存目录配置", ErrValidation)
-	}
-
-	var checkedPaths []string
-	for _, candPath := range candidates {
-		checkedPaths = append(checkedPaths, candPath)
-		info, err := os.Stat(candPath)
-		if err != nil {
-			continue
+		// Never pick files sitting inside protected media library series/season folders
+		if isPathInsideAnyDirList(cleanPath, rctx.ProtectedSeriesDirs) {
+			return false
 		}
-		if !info.IsDir() {
-			if IsMediaVideoFile(candPath) {
-				return candPath, nil
-			}
-			continue
-		}
+		return true
+	}
 
-		// Directory (multi-file torrent / season pack / save_path): find matching video file
-		videoFiles, err := collectVideoCandidatesForImport(candPath)
-		if err != nil || len(videoFiles) == 0 {
-			continue
+	matchEpisodeFromTaskVideos := func(videos []string, requireSeriesTitle bool, containerRoot string) (string, bool) {
+		if len(videos) == 0 {
+			return "", false
 		}
-
-		// 1. Exact episode match via filename parser
 		var epMatched []string
-		for _, vf := range videoFiles {
-			if sn, en, ok := ParseVideoFilenameEpisode(vf, ser, true); ok && sn == ep.SeasonNumber && en == ep.EpisodeNumber {
+		for _, vf := range videos {
+			if requireSeriesTitle {
+				titleOK := filenameMatchesSeriesTitle(filepath.Base(vf), ser)
+				if !titleOK && containerRoot != "" {
+					parentDir := filepath.Dir(vf)
+					if filepath.Clean(parentDir) != filepath.Clean(containerRoot) {
+						titleOK = filenameMatchesSeriesTitle(filepath.Base(parentDir), ser)
+					}
+				}
+				if !titleOK {
+					continue
+				}
+			}
+			if sn, en, ok := ParseVideoFilenameEpisode(vf, ser, !requireSeriesTitle); ok && sn == ep.SeasonNumber && en == ep.EpisodeNumber {
 				epMatched = append(epMatched, vf)
 				continue
 			}
@@ -2639,35 +2949,286 @@ func ResolveCompletedVideoFile(
 			}
 		}
 		if len(epMatched) > 0 {
-			return pickLargestFile(epMatched), nil
+			return pickLargestFile(epMatched), true
 		}
+		return "", false
+	}
 
-		// 2. If candPath was the dedicated torrent ContentPath (not a shared global SavePath) and contains a single non-sample video file
-		isSharedSaveRoot := (item.SavePath != "" && candPath == MapDownloadClientPath(dc, item.SavePath)) ||
-			(dc.SavePath != "" && candPath == MapDownloadClientPath(dc, dc.SavePath))
-		if !isSharedSaveRoot && len(videoFiles) == 1 {
-			return videoFiles[0], nil
+	isSingleVideoSafeForEpisode := func(vf string) bool {
+		if strings.EqualFold(strings.TrimSpace(ser.MediaType), "movie") {
+			return true
+		}
+		// Reject if the single video explicitly parses to a DIFFERENT season/episode
+		if sn, en, conf := ParseSeasonEpisodeFromPath(vf, ep.SeasonNumber); conf == "parsed" {
+			if sn != ep.SeasonNumber || en != ep.EpisodeNumber {
+				return false
+			}
+		}
+		return true
+	}
+
+	baseSaveRaw := strings.TrimSpace(item.SavePath)
+	if baseSaveRaw == "" {
+		baseSaveRaw = strings.TrimSpace(dc.SavePath)
+	}
+
+	var checkedPaths []string
+	recordChecked := func(p string) {
+		for _, existing := range checkedPaths {
+			if existing == p {
+				return
+			}
+		}
+		checkedPaths = append(checkedPaths, p)
+	}
+
+	// 1. Authoritative Torrent/Task File List from Download Client RPC (qBittorrent / Transmission / Aria2 / Deluge)
+	if len(item.TaskFiles) > 0 {
+		var validTaskVideos []string
+		seenTaskVid := make(map[string]bool)
+		for _, rawTF := range item.TaskFiles {
+			cleanTF := strings.TrimSpace(rawTF)
+			if cleanTF == "" {
+				continue
+			}
+			fullRaw := cleanTF
+			if !strings.HasPrefix(cleanTF, "/") && !strings.Contains(cleanTF, ":\\") && baseSaveRaw != "" {
+				fullRaw = strings.TrimRight(strings.ReplaceAll(baseSaveRaw, "\\", "/"), "/") + "/" + strings.TrimLeft(strings.ReplaceAll(cleanTF, "\\", "/"), "/")
+			}
+			for _, cand := range expandMappedDownloadPaths(dc, fullRaw, baseSaveRaw, rctx.LibraryRoots) {
+				recordChecked(cand)
+				if !seenTaskVid[cand] && isValidDownloadVideoFile(cand) {
+					seenTaskVid[cand] = true
+					validTaskVideos = append(validTaskVideos, cand)
+					break
+				}
+			}
+		}
+		if len(validTaskVideos) > 0 {
+			if chosen, ok := matchEpisodeFromTaskVideos(validTaskVideos, false, ""); ok {
+				return chosen, nil
+			}
+			if len(validTaskVideos) == 1 && isSingleVideoSafeForEpisode(validTaskVideos[0]) {
+				return validTaskVideos[0], nil
+			}
 		}
 	}
 
-	primaryPath := checkedPaths[0]
+	// 2. Explicit ContentPath reported by Download Client RPC (distinct from shared global SavePath)
+	rawContent := strings.TrimSpace(item.ContentPath)
+	hasSpecificContentPath := rawContent != "" &&
+		!sameCleanSlashPath(rawContent, item.SavePath) &&
+		!sameCleanSlashPath(rawContent, dc.SavePath)
+
+	sharedSaveRoots := make(map[string]bool)
+	for _, sp := range []string{item.SavePath, dc.SavePath} {
+		if mapped := MapDownloadClientPath(dc, sp); mapped != "" {
+			sharedSaveRoots[filepath.Clean(mapped)] = true
+		}
+	}
+	if lp := strings.TrimSpace(dc.LocalPath); lp != "" {
+		sharedSaveRoots[filepath.Clean(lp)] = true
+	}
+
+	if hasSpecificContentPath {
+		for _, candPath := range expandMappedDownloadPaths(dc, rawContent, baseSaveRaw, rctx.LibraryRoots) {
+			recordChecked(candPath)
+			info, err := os.Stat(candPath)
+			if err != nil {
+				// If ContentPath lacked a file extension (e.g. NZB / task title), check exact stem + video ext in same directory
+				if filepath.Ext(candPath) == "" || !IsMediaVideoExt(filepath.Ext(candPath)) {
+					parentDir := filepath.Dir(candPath)
+					wantStem := filepath.Base(candPath)
+					if entries, rErr := os.ReadDir(parentDir); rErr == nil {
+						for _, de := range entries {
+							if de.IsDir() || !IsMediaVideoFile(de.Name()) {
+								continue
+							}
+							stem := strings.TrimSuffix(de.Name(), filepath.Ext(de.Name()))
+							if strings.EqualFold(stem, wantStem) {
+								exactFile := filepath.Join(parentDir, de.Name())
+								if isValidDownloadVideoFile(exactFile) {
+									return exactFile, nil
+								}
+							}
+						}
+					}
+				}
+				continue
+			}
+
+			if !info.IsDir() {
+				if isValidDownloadVideoFile(candPath) {
+					return candPath, nil
+				}
+				continue
+			}
+
+			// Dedicated torrent directory: never walk if it is a library root, protected series dir, or shared global SavePath
+			if isDirLibraryRootOrAncestor(candPath, rctx.LibraryRoots) ||
+				isPathInsideAnyDirList(candPath, rctx.ProtectedSeriesDirs) ||
+				sharedSaveRoots[candPath] {
+				continue
+			}
+
+			videoFiles, err := collectVideoCandidatesForImport(candPath, rctx, isValidDownloadVideoFile)
+			if err != nil || len(videoFiles) == 0 {
+				continue
+			}
+			if chosen, ok := matchEpisodeFromTaskVideos(videoFiles, false, candPath); ok {
+				return chosen, nil
+			}
+			if len(videoFiles) == 1 && isSingleVideoSafeForEpisode(videoFiles[0]) {
+				return videoFiles[0], nil
+			}
+		}
+
+		// CRITICAL: The download client reported a specific ContentPath, and none of its mapped paths exist or contain a valid video.
+		// Never fall back to scanning shared SavePath or /media, which could hardlink another show's file!
+		primaryMapped := MapDownloadClientPath(dc, rawContent)
+		hint := "请确认下载目录已挂载至剧脉同一存储卷下，并在「下载客户端 → 高级设置」核对远程路径映射 (RemotePath → LocalPath)"
+		if primaryMapped != "" && primaryMapped != filepath.Clean(strings.ReplaceAll(rawContent, "\\", "/")) {
+			return "", fmt.Errorf("%w: 本地无法访问下载器上报的文件路径「%s」（映射后路径「%s」不存在）；%s", ErrValidation, rawContent, primaryMapped, hint)
+		}
+		return "", fmt.Errorf("%w: 本地无法找到下载器上报的落盘文件「%s」；%s", ErrValidation, rawContent, hint)
+	}
+
+	if len(item.TaskFiles) > 0 {
+		primary := ""
+		if len(checkedPaths) > 0 {
+			primary = checkedPaths[0]
+		}
+		hint := "请确认下载目录已挂载至剧脉同一存储卷下，并在「下载客户端 → 高级设置」核对远程路径映射 (RemotePath → LocalPath)"
+		return "", fmt.Errorf("%w: 本地无法找到种子文件列表对应的视频文件 (%s)；%s", ErrValidation, primary, hint)
+	}
+
+	// 3. Fallback when client did not report a specific ContentPath: check exact task/release stem first,
+	// then (if allowed) scan non-library shared SavePath with STRICT series-title + episode matching.
+	var saveDirs []string
+	addSaveDir := func(raw string) {
+		mapped := MapDownloadClientPath(dc, raw)
+		if mapped == "" {
+			return
+		}
+		for _, existing := range saveDirs {
+			if existing == mapped {
+				return
+			}
+		}
+		saveDirs = append(saveDirs, mapped)
+	}
+	addSaveDir(item.SavePath)
+	addSaveDir(dc.SavePath)
+
+	if len(saveDirs) == 0 {
+		return "", fmt.Errorf("%w: 下载客户端尚未返回落盘文件路径，请检查客户端保存目录配置", ErrValidation)
+	}
+
+	// 3a. Exact stem/subfolder match for ClientTaskName / ReleaseTitle inside SavePath
+	taskTitles := make([]string, 0, 2)
+	for _, t := range []string{item.ClientTaskName, item.ReleaseTitle} {
+		cleanT := strings.TrimSpace(t)
+		if cleanT != "" && !strings.ContainsAny(cleanT, "/\\") {
+			taskTitles = append(taskTitles, cleanT)
+		}
+	}
+	for _, sDir := range saveDirs {
+		recordChecked(sDir)
+		for _, title := range taskTitles {
+			exactCand := filepath.Join(sDir, title)
+			if st, err := os.Stat(exactCand); err == nil {
+				if !st.IsDir() && isValidDownloadVideoFile(exactCand) {
+					return exactCand, nil
+				}
+				if st.IsDir() && !isDirLibraryRootOrAncestor(exactCand, rctx.LibraryRoots) && !isPathInsideAnyDirList(exactCand, rctx.ProtectedSeriesDirs) {
+					if vids, vErr := collectVideoCandidatesForImport(exactCand, rctx, isValidDownloadVideoFile); vErr == nil && len(vids) > 0 {
+						if chosen, ok := matchEpisodeFromTaskVideos(vids, false, exactCand); ok {
+							return chosen, nil
+						}
+						if len(vids) == 1 && isSingleVideoSafeForEpisode(vids[0]) {
+							return vids[0], nil
+						}
+					}
+				}
+			}
+			if entries, rErr := os.ReadDir(sDir); rErr == nil {
+				wantStem := strings.TrimSuffix(title, filepath.Ext(title))
+				for _, de := range entries {
+					if de.IsDir() || !IsMediaVideoFile(de.Name()) {
+						continue
+					}
+					stem := strings.TrimSuffix(de.Name(), filepath.Ext(de.Name()))
+					if strings.EqualFold(stem, title) || (wantStem != "" && strings.EqualFold(stem, wantStem)) {
+						candFile := filepath.Join(sDir, de.Name())
+						if isValidDownloadVideoFile(candFile) {
+							return candFile, nil
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3b. Shared SavePath scan (STRICTLY blocked on library roots/ancestors, and STRICTLY requires series title + episode match)
+	if rctx.AllowSharedSaveFallback {
+		for _, sDir := range saveDirs {
+			if isDirLibraryRootOrAncestor(sDir, rctx.LibraryRoots) || isPathInsideAnyDirList(sDir, rctx.ProtectedSeriesDirs) {
+				continue
+			}
+			info, err := os.Stat(sDir)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			videoFiles, err := collectVideoCandidatesForImport(sDir, rctx, isValidDownloadVideoFile)
+			if err != nil || len(videoFiles) == 0 {
+				continue
+			}
+			if chosen, ok := matchEpisodeFromTaskVideos(videoFiles, true, sDir); ok {
+				return chosen, nil
+			}
+		}
+	}
+
+	primaryPath := saveDirs[0]
+	if len(checkedPaths) > 0 {
+		primaryPath = checkedPaths[0]
+	}
 	hint := "请确认下载已完成，若下载器运行在 Docker 或远程 NAS，请在「下载客户端 → 高级设置」配置远程路径映射 (RemotePath → LocalPath)"
-	return "", fmt.Errorf("%w: 本地无法找到下载完成的视频文件 (%s)；%s", ErrValidation, primaryPath, hint)
+	return "", fmt.Errorf("%w: 本地无法找到与《%s》%s 匹配的下载完成视频文件 (%s)；%s",
+		ErrValidation, ser.Title, FormatEpisodeCode(ep.SeasonNumber, ep.EpisodeNumber), primaryPath, hint)
 }
 
-func collectVideoCandidatesForImport(rootDir string) ([]string, error) {
+func collectVideoCandidatesForImport(
+	rootDir string,
+	rctx DownloadResolveContext,
+	isValidFile func(string) bool,
+) ([]string, error) {
 	var videos []string
-	baseDepth := strings.Count(filepath.Clean(rootDir), string(os.PathSeparator))
-	err := filepath.WalkDir(rootDir, func(p string, d os.DirEntry, wErr error) error {
+	cleanRoot := filepath.Clean(rootDir)
+	baseDepth := strings.Count(cleanRoot, string(os.PathSeparator))
+	err := filepath.WalkDir(cleanRoot, func(p string, d os.DirEntry, wErr error) error {
 		if wErr != nil {
 			return nil
 		}
+		cleanP := filepath.Clean(p)
 		if d.IsDir() {
-			if p != rootDir && strings.HasPrefix(d.Name(), ".") {
-				return filepath.SkipDir
+			if cleanP != cleanRoot {
+				if strings.HasPrefix(d.Name(), ".") || isExtraOrSampleDir(d.Name()) {
+					return filepath.SkipDir
+				}
+				// Never descend into media library root folders or protected series/season folders
+				if isDirLibraryRootOrAncestor(cleanP, rctx.LibraryRoots) || isPathInsideAnyDirList(cleanP, rctx.ProtectedSeriesDirs) {
+					return filepath.SkipDir
+				}
+				if strings.Count(cleanP, string(os.PathSeparator))-baseDepth > 2 {
+					return filepath.SkipDir
+				}
 			}
-			if strings.Count(filepath.Clean(p), string(os.PathSeparator))-baseDepth > 3 {
-				return filepath.SkipDir
+			return nil
+		}
+		if isValidFile != nil {
+			if isValidFile(cleanP) {
+				videos = append(videos, cleanP)
 			}
 			return nil
 		}
@@ -2679,7 +3240,7 @@ func collectVideoCandidatesForImport(rootDir string) ([]string, error) {
 		if reSkipSampleFile.MatchString(stem) {
 			return nil
 		}
-		videos = append(videos, filepath.Clean(p))
+		videos = append(videos, cleanP)
 		return nil
 	})
 	return videos, err

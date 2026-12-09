@@ -8,8 +8,10 @@ import type {
   AutomationConfig,
   BootstrapPayload,
   CatalogSeriesItem,
+  DigestFlushOutcome,
   DownloadClient,
   FileSystemBrowsePayload,
+  HealthCheckReport,
   Indexer,
   IndexerQueryDiag,
   ManualBindCandidate,
@@ -20,6 +22,7 @@ import type {
   MetadataConfig,
   MetadataSearchResponse,
   MonitorStrategy,
+  NotificationItem,
   PublicIndexerPreset,
   PublicIndexerProbeOutcome,
   PublicIndexerProxyScope,
@@ -29,6 +32,8 @@ import type {
   RenameExecutionResult,
   RenamePreviewItem,
   RootFolder,
+  RssSyncReport,
+  ScheduledTaskInfo,
   Series,
   SeriesStatus,
   SeriesType,
@@ -36,6 +41,7 @@ import type {
   TOTPSetupPayload,
   UserProfile,
   UserRole,
+  WebhookTestOutcome,
   WorkspaceSnapshot,
 } from '@/types';
 
@@ -220,6 +226,43 @@ export const api = {
       { method: 'POST', body: JSON.stringify(payload) }
     ),
 
+  updateMember: (
+    id: string,
+    payload: {
+      role?: UserRole;
+      displayName?: string;
+      email?: string;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      member: UserProfile;
+      members: UserProfile[];
+      currentUser?: UserProfile;
+    }>(`/api/v3/members/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  resetMemberPassword: (
+    id: string,
+    payload: {
+      newPassword: string;
+      confirmPassword: string;
+      revokeSessions?: boolean;
+      resetTotp?: boolean;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      member: UserProfile;
+      members: UserProfile[];
+      currentUser?: UserProfile;
+    }>(`/api/v3/members/${encodeURIComponent(id)}/password`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   deleteMember: (id: string) =>
     request<{ ok: boolean; members: UserProfile[] }>(
       `/api/v3/members/${encodeURIComponent(id)}`,
@@ -337,11 +380,19 @@ export const api = {
     qualityProfileId?: string;
     rootFolder?: string;
     delete?: boolean;
+    deleteFiles?: boolean;
   }) =>
-    request<{ ok: boolean; affected: number; bootstrap: BootstrapPayload }>(
-      '/api/v3/series/mass-edit',
-      { method: 'POST', body: JSON.stringify(payload) }
-    ),
+    request<{
+      ok: boolean;
+      affected: number;
+      deletedFiles?: number;
+      deletedSidecars?: number;
+      deletedDirs?: number;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/series/mass-edit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   updateSeries: (
     id: string,
@@ -416,9 +467,16 @@ export const api = {
       body: JSON.stringify({ url, seriesId }),
     }),
 
-  deleteSeries: (id: string) =>
-    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
-      `/api/v3/series/${encodeURIComponent(id)}`,
+  deleteSeries: (id: string, deleteFiles = true) =>
+    request<{
+      ok: boolean;
+      deleteFiles?: boolean;
+      deletedFiles?: number;
+      deletedSidecars?: number;
+      deletedDirs?: number;
+      bootstrap: BootstrapPayload;
+    }>(
+      `/api/v3/series/${encodeURIComponent(id)}?deleteFiles=${deleteFiles}`,
       { method: 'DELETE' }
     ),
 
@@ -447,7 +505,13 @@ export const api = {
     ),
 
   deleteEpisodeFile: (id: string, episodeId: string) =>
-    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
+    request<{
+      ok: boolean;
+      deletedFiles?: number;
+      deletedSidecars?: number;
+      deletedDirs?: number;
+      bootstrap: BootstrapPayload;
+    }>(
       `/api/v3/series/${encodeURIComponent(id)}/episodes/${encodeURIComponent(episodeId)}/file`,
       { method: 'DELETE' }
     ),
@@ -1011,11 +1075,50 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  runScheduledTask: (id: string) =>
-    request<{ ok: boolean; result: string; bootstrap: BootstrapPayload }>(
-      `/api/v3/system/tasks/${encodeURIComponent(id)}/run`,
-      { method: 'POST' }
+  runScheduledTask: (id: string, opts?: { full?: boolean }) =>
+    request<{
+      ok: boolean;
+      result: string;
+      report?: HealthCheckReport;
+      rssReport?: RssSyncReport;
+      bootstrap: BootstrapPayload;
+    }>(
+      `/api/v3/system/tasks/${encodeURIComponent(id)}/run${opts?.full ? '?full=true' : ''}`,
+      {
+        method: 'POST',
+      }
     ),
+
+  resetRssSync: (runNow = true) =>
+    request<{
+      ok: boolean;
+      result: string;
+      rssReport?: RssSyncReport;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/system/rss-sync/reset', {
+      method: 'POST',
+      body: JSON.stringify({ runNow }),
+    }),
+
+  updateScheduledTaskInterval: (id: string, intervalMinutes: number) =>
+    request<{
+      ok: boolean;
+      task: ScheduledTaskInfo;
+      bootstrap: BootstrapPayload;
+    }>(`/api/v3/system/tasks/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ intervalMinutes }),
+    }),
+
+  runHealthCheck: () =>
+    request<{
+      ok: boolean;
+      result: string;
+      report: HealthCheckReport;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/system/health/check', {
+      method: 'POST',
+    }),
 
   markAllNotificationsRead: () =>
     request<{ ok: boolean; bootstrap: BootstrapPayload }>(
@@ -1030,10 +1133,33 @@ export const api = {
     ),
 
   sendTestNotification: () =>
-    request<{ ok: boolean; bootstrap: BootstrapPayload }>(
-      '/api/v3/notifications/test',
-      { method: 'POST' }
-    ),
+    request<{
+      ok: boolean;
+      item?: NotificationItem;
+      webhook?: WebhookTestOutcome;
+      user?: UserProfile;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/notifications/test', { method: 'POST' }),
+
+  testWebhook: (webhookUrl?: string) =>
+    request<{
+      ok: boolean;
+      webhook: WebhookTestOutcome;
+      user?: UserProfile;
+    }>('/api/v3/notifications/webhook/test', {
+      method: 'POST',
+      body: JSON.stringify({ webhookUrl: webhookUrl ?? '' }),
+    }),
+
+  flushNotificationDigest: () =>
+    request<{
+      ok: boolean;
+      digest: DigestFlushOutcome;
+      user: UserProfile;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/notifications/digest/flush', {
+      method: 'POST',
+    }),
 
   exportBackup: () => request<WorkspaceSnapshot>('/api/v3/system/backup'),
 

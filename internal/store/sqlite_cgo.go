@@ -256,6 +256,9 @@ func (s *SQLiteStore) Load() (model.FullDatabaseState, error) {
 		case "ai":
 			_ = json.Unmarshal(data, &state.Workspace.AI)
 			state.Workspace.AI = NormalizeAIConfig(state.Workspace.AI)
+		case "rss_sync":
+			_ = json.Unmarshal(data, &state.Workspace.RssSync)
+			state.Workspace.RssSync.SeenItemsCount = len(state.Workspace.RssSync.SeenItems)
 		case "accounts":
 			var item model.UserAccount
 			if json.Unmarshal(data, &item) == nil {
@@ -338,6 +341,9 @@ func (s *SQLiteStore) saveUnlocked(state model.FullDatabaseState) error {
 		return err
 	}
 	if err := insertRow("ai", "default", 0, NormalizeAIConfig(state.Workspace.AI)); err != nil {
+		return err
+	}
+	if err := insertRow("rss_sync", "default", 0, state.Workspace.RssSync); err != nil {
 		return err
 	}
 

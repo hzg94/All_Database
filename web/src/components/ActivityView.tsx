@@ -25,6 +25,7 @@ import {
 } from '@/types';
 import { formatEpisodeCode } from '@/lib/helpers';
 import { useSlidingIndicator } from '@/hooks/useSlidingIndicator';
+import { useI18n } from '@/i18n/context';
 import { GlassSelect } from './GlassSelect';
 
 interface ActivityViewProps {
@@ -52,15 +53,6 @@ interface ActivityViewProps {
 }
 
 type ActivityTab = 'queue' | 'history' | 'blocklist';
-
-const EVENT_LABELS: Record<HistoryEventType, { text: string; color: string }> = {
-  grabbed: { text: '已抓取', color: 'text-sky-600' },
-  imported: { text: '已入库', color: 'text-emerald-600' },
-  upgraded: { text: '画质升级', color: 'text-indigo-600' },
-  renamed: { text: '已重命名', color: 'text-teal-600' },
-  failed: { text: '下载失败', color: 'text-red-600' },
-  deleted: { text: '已移除', color: 'text-slate-500' },
-};
 
 const ACTIVITY_TAB_ORDER: ActivityTab[] = ['queue', 'history', 'blocklist'];
 const HISTORY_FILTER_ORDER: Array<'all' | HistoryEventType> = [
@@ -91,6 +83,7 @@ export function ActivityView({
   onClearBlocklist,
   onSelectSeries,
 }: ActivityViewProps) {
+  const { tr, localizeText } = useI18n();
   const [activeTab, setActiveTab] = useState<ActivityTab>('queue');
   const [tabDirection, setTabDirection] = useState<1 | -1>(1);
   const [hasSwitchedTab, setHasSwitchedTab] = useState(false);
@@ -102,10 +95,19 @@ export function ActivityView({
   const [historyQuery, setHistoryQuery] = useState('');
   const [syncingQueue, setSyncingQueue] = useState(false);
 
-  // Manual blocklist addition form
   const [blkSource, setBlkSource] = useState('');
-  const [blkReason, setBlkReason] = useState('包含水印或假源');
+  const [blkReason, setBlkReason] = useState('');
   const [blkQuality, setBlkQuality] = useState<QualityTier>('WEBDL-1080p');
+
+  const eventLabels: Record<HistoryEventType, { text: string; color: string }> =
+    {
+      grabbed: { text: tr('已抓取', 'Grabbed'), color: 'text-sky-600' },
+      imported: { text: tr('已入库', 'Imported'), color: 'text-emerald-600' },
+      upgraded: { text: tr('画质升级', 'Upgraded'), color: 'text-indigo-600' },
+      renamed: { text: tr('已重命名', 'Renamed'), color: 'text-teal-600' },
+      failed: { text: tr('下载失败', 'Failed'), color: 'text-red-600' },
+      deleted: { text: tr('已移除', 'Removed'), color: 'text-slate-500' },
+    };
 
   const [bindActivityTabs, tabRect, tabAnimate] =
     useSlidingIndicator(activeTab);
@@ -153,8 +155,8 @@ export function ActivityView({
     if (!blkSource.trim()) return;
     await onAddBlocklist({
       sourceTitle: blkSource.trim(),
-      indexer: '全局手动拦截',
-      reason: blkReason.trim() || '管理员手动拦截',
+      indexer: tr('全局手动拦截', 'Manual Rule'),
+      reason: blkReason.trim() || tr('包含水印或假源', 'Watermark or fake release'),
       quality: blkQuality,
     });
     setBlkSource('');
@@ -176,7 +178,7 @@ export function ActivityView({
         <div
           ref={bindActivityTabs}
           role="tablist"
-          aria-label="下载活动分类"
+          aria-label={tr('下载活动分类', 'Activity tabs')}
           className="glass-control relative inline-flex items-center gap-1 rounded-xl p-1"
         >
           {tabRect.ready && (
@@ -199,19 +201,19 @@ export function ActivityView({
             [
               {
                 id: 'queue',
-                label: '下载队列',
+                label: tr('下载队列', 'Queue'),
                 count: queue.length,
                 color: 'text-sky-600',
               },
               {
                 id: 'history',
-                label: '历史记录',
+                label: tr('历史记录', 'History'),
                 count: history.length,
                 color: 'text-slate-500',
               },
               {
                 id: 'blocklist',
-                label: '黑名单',
+                label: tr('黑名单', 'Blocklist'),
                 count: blocklist.length,
                 color: 'text-amber-600',
               },
@@ -255,7 +257,9 @@ export function ActivityView({
                     syncingQueue ? 'animate-spin' : ''
                   }`}
                 />
-                {syncingQueue ? '同步下载器中...' : '立即同步下载器'}
+                {syncingQueue
+                  ? tr('同步下载器中...', 'Syncing clients...')
+                  : tr('立即同步下载器', 'Sync Clients Now')}
               </button>
 
               <button
@@ -271,15 +275,15 @@ export function ActivityView({
               >
                 <Zap className="h-3.5 w-3.5" />
                 {automation.autoImportCompleted
-                  ? '完成后自动硬链接入库：已开启'
-                  : '完成后自动硬链接入库：已关闭'}
+                  ? tr('完成后自动硬链接入库：已开启', 'Auto Hardlink Import: ON')
+                  : tr('完成后自动硬链接入库：已关闭', 'Auto Hardlink Import: OFF')}
               </button>
             </>
           )}
 
           {activeTab === 'queue' && queue.length > 0 && (
             <p className="text-xs text-slate-600 font-mono tabular-nums">
-              总下行速率：
+              {tr('总下行速率：', 'Total Speed: ')}
               <span className="text-sky-600 font-semibold">
                 {queue
                   .reduce(
@@ -307,10 +311,13 @@ export function ActivityView({
               {queue.length === 0 ? (
                 <div className="px-6 py-16 text-center">
                   <p className="text-sm font-medium text-slate-900">
-                    当前下载队列为空
+                    {tr('当前下载队列为空', 'Download queue is empty')}
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
-                    当在剧集详情页抓取资源或 RSS 订阅命中时，任务将真实推送至配置的下载客户端，并通过 RPC 与 SSE 实时同步进度与物理入库。
+                    {tr(
+                      '当在剧集详情页抓取资源或 RSS 订阅命中时，任务将真实推送至配置的下载客户端，并通过 RPC 与 SSE 实时同步进度与物理入库。',
+                      'Grabbed releases and RSS matches are dispatched to your configured download clients and synced live over RPC & SSE.'
+                    )}
                   </p>
                 </div>
               ) : (
@@ -318,18 +325,22 @@ export function ActivityView({
                   <thead>
                     <tr className="border-b border-slate-900/10 bg-slate-900/[0.02] text-xs text-slate-500">
                       <th className="py-3.5 pl-5 pr-3 font-medium">
-                        剧集与分集
+                        {tr('剧集与分集', 'Series & Episode')}
                       </th>
                       <th className="px-3 py-3.5 font-medium">
-                        发布文件名与客户端状态
+                        {tr('发布文件名与客户端状态', 'Release & Client')}
                       </th>
-                      <th className="px-3 py-3.5 font-medium">画质</th>
-                      <th className="px-3 py-3.5 font-medium w-48">下载进度</th>
+                      <th className="px-3 py-3.5 font-medium">
+                        {tr('画质', 'Quality')}
+                      </th>
+                      <th className="px-3 py-3.5 font-medium w-48">
+                        {tr('下载进度', 'Progress')}
+                      </th>
                       <th className="px-3 py-3.5 font-medium text-right">
-                        速率 / 剩余
+                        {tr('速率 / 剩余', 'Speed / ETA')}
                       </th>
                       <th className="py-3.5 pl-3 pr-5 font-medium text-right">
-                        操作
+                        {tr('操作', 'Actions')}
                       </th>
                     </tr>
                   </thead>
@@ -345,13 +356,13 @@ export function ActivityView({
                       const isFailed = item.status === 'failed';
 
                       const statusText = isCompleted
-                        ? '已完成 · 待入库'
+                        ? tr('已完成 · 待入库', 'Completed · Ready')
                         : isFailed
-                          ? '下载异常'
+                          ? tr('下载异常', 'Failed')
                           : isPaused
-                            ? '已暂停'
+                            ? tr('已暂停', 'Paused')
                             : isQueued
-                              ? '队列等待中'
+                              ? tr('队列等待中', 'Queued')
                               : `${item.progress.toFixed(1)}%`;
 
                       const statusColor = isCompleted
@@ -389,7 +400,7 @@ export function ActivityView({
                               <span className="font-mono text-slate-700">
                                 {code}
                               </span>{' '}
-                              · {item.episodeTitle}
+                              · {localizeText(item.episodeTitle)}
                             </p>
                           </td>
                           <td className="px-3 py-3.5 max-w-sm align-top">
@@ -423,7 +434,7 @@ export function ActivityView({
                               >
                                 <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
                                 <span className="line-clamp-2">
-                                  {item.errorMessage}
+                                  {localizeText(item.errorMessage)}
                                 </span>
                               </p>
                             )}
@@ -453,14 +464,18 @@ export function ActivityView({
                             {isCompleted ? (
                               <>
                                 <p className="text-emerald-600 font-medium">
-                                  100% 完成
+                                  {tr('100% 完成', '100% Done')}
                                 </p>
-                                <p className="text-slate-500">等待磁盘归档</p>
+                                <p className="text-slate-500">
+                                  {tr('等待磁盘归档', 'Pending import')}
+                                </p>
                               </>
                             ) : isFailed ? (
                               <>
                                 <p className="text-rose-600">0.00 MB/s</p>
-                                <p className="text-rose-500">任务异常</p>
+                                <p className="text-rose-500">
+                                  {tr('任务异常', 'Task error')}
+                                </p>
                               </>
                             ) : isPaused || isQueued ? (
                               <>
@@ -474,8 +489,11 @@ export function ActivityView({
                                 </p>
                                 <p className="text-slate-500">
                                   {item.etaMinutes > 0
-                                    ? `约 ${item.etaMinutes} 分钟`
-                                    : '测算中'}
+                                    ? tr(
+                                        `约 ${item.etaMinutes} 分钟`,
+                                        `~${item.etaMinutes} min`
+                                      )
+                                    : tr('测算中', 'Calculating')}
                                 </p>
                               </>
                             )}
@@ -488,8 +506,14 @@ export function ActivityView({
                                     type="button"
                                     title={
                                       isPaused
-                                        ? '在下载客户端恢复该任务'
-                                        : '在下载客户端暂停该任务'
+                                        ? tr(
+                                            '在下载客户端恢复该任务',
+                                            'Resume task in client'
+                                          )
+                                        : tr(
+                                            '在下载客户端暂停该任务',
+                                            'Pause task in client'
+                                          )
                                     }
                                     onClick={() => onTogglePause(item.id)}
                                     className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-900/[0.06] hover:text-slate-900 transition-colors"
@@ -503,7 +527,10 @@ export function ActivityView({
                                 )}
                                 <button
                                   type="button"
-                                  title="校验下载完成文件并硬链接/移动重命名至媒体库"
+                                  title={tr(
+                                    '校验下载完成文件并硬链接/移动重命名至媒体库',
+                                    'Verify completed file and hardlink/move into library'
+                                  )}
                                   onClick={() => onCompleteImport(item.id)}
                                   className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                                     isCompleted
@@ -512,12 +539,15 @@ export function ActivityView({
                                   }`}
                                 >
                                   <CheckCircle2 className="h-3.5 w-3.5" />
-                                  立即入库
+                                  {tr('立即入库', 'Import Now')}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => onRemoveQueue(item.id, true)}
-                                  title="从下载器移除任务并加入黑名单"
+                                  title={tr(
+                                    '从下载器移除任务并加入黑名单',
+                                    'Remove task and add release to blocklist'
+                                  )}
                                   className="rounded-lg p-1.5 text-slate-500 hover:bg-red-50 dark:hover:bg-red-500/15 hover:text-red-600 dark:hover:text-red-400 transition-colors"
                                 >
                                   <Ban className="h-4 w-4" />
@@ -525,7 +555,10 @@ export function ActivityView({
                                 <button
                                   type="button"
                                   onClick={() => onRemoveQueue(item.id, false)}
-                                  title="从下载器取消并移除任务"
+                                  title={tr(
+                                    '从下载器取消并移除任务',
+                                    'Cancel and remove task'
+                                  )}
                                   className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-900/[0.06] hover:text-slate-900 transition-colors"
                                 >
                                   <Trash2 className="h-4 w-4" />
@@ -554,8 +587,11 @@ export function ActivityView({
                     type="search"
                     value={historyQuery}
                     onChange={(e) => setHistoryQuery(e.target.value)}
-                    placeholder="检索剧集或发布文件名..."
-                    aria-label="筛选历史记录"
+                    placeholder={tr(
+                      '检索剧集或发布文件名...',
+                      'Filter by series or release...'
+                    )}
+                    aria-label={tr('筛选历史记录', 'Filter history')}
                     className="glass-control w-full rounded-xl py-2 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-sky-500/70 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
                   />
                 </div>
@@ -588,13 +624,13 @@ export function ActivityView({
                     )}
                     {(
                       [
-                        ['all', '全部'],
-                        ['grabbed', '已抓取'],
-                        ['imported', '已入库'],
-                        ['upgraded', '画质升级'],
-                        ['renamed', '已重命名'],
-                        ['failed', '失败'],
-                        ['deleted', '已移除'],
+                        ['all', tr('全部', 'All')],
+                        ['grabbed', tr('已抓取', 'Grabbed')],
+                        ['imported', tr('已入库', 'Imported')],
+                        ['upgraded', tr('画质升级', 'Upgraded')],
+                        ['renamed', tr('已重命名', 'Renamed')],
+                        ['failed', tr('失败', 'Failed')],
+                        ['deleted', tr('已移除', 'Removed')],
                       ] as const
                     ).map(([key, label]) => {
                       const active = historyFilter === key;
@@ -623,7 +659,7 @@ export function ActivityView({
                       className="glass-control inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs text-slate-600 hover:text-rose-600"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      清空历史
+                      {tr('清空历史', 'Clear History')}
                     </button>
                   )}
                 </div>
@@ -646,29 +682,33 @@ export function ActivityView({
                 >
                   {filteredHistory.length === 0 ? (
                     <div className="px-6 py-16 text-center text-sm text-slate-500">
-                      暂无匹配的历史活动记录
+                      {tr('暂无匹配的历史活动记录', 'No matching history records')}
                     </div>
                   ) : (
                     <table className="w-full text-left text-sm">
                       <thead>
                         <tr className="border-b border-slate-900/10 bg-slate-900/[0.02] text-xs text-slate-500">
-                          <th className="py-3.5 pl-5 pr-3 font-medium">事件</th>
-                          <th className="px-3 py-3.5 font-medium">
-                            剧集与集号
+                          <th className="py-3.5 pl-5 pr-3 font-medium">
+                            {tr('事件', 'Event')}
                           </th>
-                          <th className="px-3 py-3.5 font-medium">画质</th>
                           <th className="px-3 py-3.5 font-medium">
-                            来源与说明
+                            {tr('剧集与集号', 'Series & Episode')}
+                          </th>
+                          <th className="px-3 py-3.5 font-medium">
+                            {tr('画质', 'Quality')}
+                          </th>
+                          <th className="px-3 py-3.5 font-medium">
+                            {tr('来源与说明', 'Source & Details')}
                           </th>
                           <th className="py-3.5 pl-3 pr-5 font-medium text-right">
-                            时间
+                            {tr('时间', 'Time')}
                           </th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-900/[0.07]">
                         {filteredHistory.map((rec) => {
                           const meta =
-                            EVENT_LABELS[rec.eventType] ?? EVENT_LABELS.grabbed;
+                            eventLabels[rec.eventType] ?? eventLabels.grabbed;
                           const code = formatEpisodeCode(
                             rec.seasonNumber,
                             rec.episodeNumber
@@ -701,7 +741,7 @@ export function ActivityView({
                                   {rec.sourceTitle}
                                 </p>
                                 <p className="mt-0.5 text-xs text-slate-500">
-                                  {rec.details}
+                                  {localizeText(rec.details)}
                                 </p>
                               </td>
                               <td className="py-3.5 pl-3 pr-5 text-right font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
@@ -727,7 +767,7 @@ export function ActivityView({
                 >
                   <div className="flex items-center justify-between gap-3 mb-3">
                     <h3 className="text-sm font-semibold text-slate-900">
-                      手动添加发布源黑名单规则
+                      {tr('手动添加发布源黑名单规则', 'Add Release Blocklist Rule')}
                     </h3>
                     {isAdmin && blocklist.length > 0 && (
                       <button
@@ -735,32 +775,42 @@ export function ActivityView({
                         onClick={onClearBlocklist}
                         className="text-xs text-slate-500 hover:text-rose-600"
                       >
-                        清空全部黑名单
+                        {tr('清空全部黑名单', 'Clear All Blocklist')}
                       </button>
                     )}
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                     <label className="sm:col-span-5 block text-xs">
-                      <span className="text-slate-600">精确发布资源名称</span>
+                      <span className="text-slate-600">
+                        {tr('精确发布资源名称', 'Exact Release Title')}
+                      </span>
                       <input
                         type="text"
                         value={blkSource}
                         onChange={(e) => setBlkSource(e.target.value)}
-                        placeholder="如 Deep.Orbit.S02E03.2160p.WEB.CAM-FAKEGRP"
+                        placeholder={tr(
+                          '如 Deep.Orbit.S02E03.2160p.WEB.CAM-FAKEGRP',
+                          'e.g. Deep.Orbit.S02E03.2160p.WEB.CAM-FAKEGRP'
+                        )}
                         className="glass-control mt-1 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"
                       />
                     </label>
                     <label className="sm:col-span-3 block text-xs">
-                      <span className="text-slate-600">拦截原因</span>
+                      <span className="text-slate-600">
+                        {tr('拦截原因', 'Reason')}
+                      </span>
                       <input
                         type="text"
                         value={blkReason}
                         onChange={(e) => setBlkReason(e.target.value)}
+                        placeholder={tr('包含水印或假源', 'Watermark or fake source')}
                         className="glass-control mt-1 w-full rounded-xl px-3 py-2 text-xs text-slate-900"
                       />
                     </label>
                     <div className="sm:col-span-2 block text-xs">
-                      <span className="text-slate-600">画质标记</span>
+                      <span className="text-slate-600">
+                        {tr('画质标记', 'Quality')}
+                      </span>
                       <div className="mt-1">
                         <GlassSelect
                           value={blkQuality}
@@ -780,7 +830,7 @@ export function ActivityView({
                         className="glass-cta w-full inline-flex items-center justify-center gap-1 rounded-full px-4 py-2 text-xs font-semibold text-white"
                       >
                         <Plus className="h-3.5 w-3.5" />
-                        加入黑名单
+                        {tr('加入黑名单', 'Add Rule')}
                       </button>
                     </div>
                   </div>
@@ -790,22 +840,26 @@ export function ActivityView({
               <div className="glass-panel overflow-x-auto rounded-2xl">
                 {blocklist.length === 0 ? (
                   <div className="px-6 py-16 text-center text-sm text-slate-600">
-                    当前没有被屏蔽的异常发布源
+                    {tr('当前没有被屏蔽的异常发布源', 'No blocked releases')}
                   </div>
                 ) : (
                   <table className="w-full text-left text-sm">
                     <thead>
                       <tr className="border-b border-slate-900/10 bg-slate-900/[0.02] text-xs text-slate-500">
-                        <th className="py-3.5 pl-5 pr-3 font-medium">剧集</th>
-                        <th className="px-3 py-3.5 font-medium">
-                          被拦截的资源名
+                        <th className="py-3.5 pl-5 pr-3 font-medium">
+                          {tr('剧集', 'Series')}
                         </th>
                         <th className="px-3 py-3.5 font-medium">
-                          画质 / 索引器
+                          {tr('被拦截的资源名', 'Blocked Release')}
                         </th>
-                        <th className="px-3 py-3.5 font-medium">拦截原因</th>
+                        <th className="px-3 py-3.5 font-medium">
+                          {tr('画质 / 索引器', 'Quality / Indexer')}
+                        </th>
+                        <th className="px-3 py-3.5 font-medium">
+                          {tr('拦截原因', 'Reason')}
+                        </th>
                         <th className="py-3.5 pl-3 pr-5 font-medium text-right">
-                          操作
+                          {tr('操作', 'Actions')}
                         </th>
                       </tr>
                     </thead>
@@ -817,7 +871,7 @@ export function ActivityView({
                         >
                           <td className="py-3.5 pl-5 pr-3 whitespace-nowrap">
                             <p className="font-medium text-slate-900">
-                              {blk.seriesTitle}
+                              {localizeText(blk.seriesTitle)}
                             </p>
                             <p className="font-mono text-xs text-slate-500">
                               {blk.episodeCode}
@@ -830,10 +884,10 @@ export function ActivityView({
                             <span className="font-mono text-slate-800">
                               {blk.quality}
                             </span>{' '}
-                            · {blk.indexer}
+                            · {localizeText(blk.indexer)}
                           </td>
                           <td className="px-3 py-3.5 text-xs text-amber-700 font-medium">
-                            {blk.reason}
+                            {localizeText(blk.reason)}
                           </td>
                           <td className="py-3.5 pl-3 pr-5 text-right whitespace-nowrap">
                             {canEdit && (
@@ -843,7 +897,7 @@ export function ActivityView({
                                 className="glass-control inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] hover:text-slate-900 transition-colors"
                               >
                                 <RotateCcw className="h-3.5 w-3.5" />
-                                移除黑名单
+                                {tr('移除黑名单', 'Unblock')}
                               </button>
                             )}
                           </td>

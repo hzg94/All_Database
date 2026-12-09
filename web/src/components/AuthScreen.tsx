@@ -12,7 +12,9 @@ import {
   User,
 } from 'lucide-react';
 import type { SetupOwnerPayload } from '@/types';
+import { useI18n } from '@/i18n/context';
 import { ThemeSwitcher } from './ThemeSwitcher';
+import { LanguageSwitcher } from './LanguageSwitcher';
 
 interface AuthScreenProps {
   isInitialized: boolean;
@@ -33,6 +35,7 @@ export function AuthScreen({
   onLogin,
   onInitializeOwner,
 }: AuthScreenProps) {
+  const { tr, localizeText } = useI18n();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
@@ -62,9 +65,17 @@ export function AuthScreen({
       if (!res.ok) {
         if (res.totpRequired) {
           setNeedsTotp(true);
-          setError('该账号已开启 TOTP 两步验证，请输入 6 位动态口令');
+          setError(
+            tr(
+              '该账号已开启 TOTP 两步验证，请输入 6 位动态口令',
+              'Two-factor authentication is enabled; enter your 6-digit TOTP code'
+            )
+          );
         } else {
-          setError(res.error ?? '登录失败，请检查账号和密码。');
+          setError(
+            res.error ??
+              tr('登录失败，请检查账号和密码。', 'Sign-in failed; check username and password.')
+          );
         }
       } else {
         setError('');
@@ -89,7 +100,10 @@ export function AuthScreen({
         rememberMe
       );
       if (!res.ok) {
-        setError(res.error ?? '初始化失败，请检查表单信息。');
+        setError(
+          res.error ??
+            tr('初始化失败，请检查表单信息。', 'Setup failed; please verify form fields.')
+        );
       } else {
         setError('');
       }
@@ -107,17 +121,21 @@ export function AuthScreen({
       transition={{ type: 'spring', stiffness: 320, damping: 30, mass: 0.9 }}
       className="relative z-10 min-h-screen flex flex-col items-center justify-center px-4 py-10 sm:px-8"
     >
-      <div className="fixed top-5 right-5 z-30">
+      <div className="fixed top-5 right-5 z-30 flex items-center gap-2">
+        <LanguageSwitcher />
         <ThemeSwitcher />
       </div>
 
       <div className="w-full max-w-[460px] space-y-6">
         <div className="text-center space-y-1.5">
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            剧脉
+            {tr('剧脉', 'Jumai', '劇脈')}
           </h1>
           <p className="text-xs text-slate-500">
-            剧集自动化管理平台 · Go + React 全栈引擎
+            {tr(
+              '剧集自动化管理平台 · Go + React 全栈引擎',
+              'Personal TV Library & Automation Platform · Go + React'
+            )}
           </p>
         </div>
 
@@ -127,7 +145,7 @@ export function AuthScreen({
               {isInitialized ? (
                 <>
                   <Lock className="h-4 w-4 text-sky-600" aria-hidden="true" />
-                  <span>控制台登录</span>
+                  <span>{tr('控制台登录', 'Console Sign In')}</span>
                 </>
               ) : (
                 <>
@@ -135,14 +153,25 @@ export function AuthScreen({
                     className="h-4 w-4 text-sky-600"
                     aria-hidden="true"
                   />
-                  <span>首次初始化 · 创建系统管理员</span>
+                  <span>
+                    {tr(
+                      '首次初始化 · 创建系统管理员',
+                      'Initial Setup · Create Administrator'
+                    )}
+                  </span>
                 </>
               )}
             </h2>
             <p className="mt-1 text-xs text-slate-500">
               {isInitialized
-                ? '私人实例已关闭公开注册，请使用管理员或受邀成员账号登录'
-                : '仅首次访问可创建管理员账号，凭据将通过 PBKDF2 安全持久化至 SQLite'}
+                ? tr(
+                    '私人实例已关闭公开注册，请使用管理员或受邀成员账号登录',
+                    'Public sign-up is disabled; sign in with an admin or invited member account'
+                  )
+                : tr(
+                    '仅首次访问可创建管理员账号，凭据将通过 PBKDF2 安全持久化至 SQLite',
+                    'One-time owner setup; credentials are hashed with PBKDF2 and stored in SQLite'
+                  )}
             </p>
           </div>
 
@@ -157,7 +186,7 @@ export function AuthScreen({
                 transition={{ type: 'spring', stiffness: 420, damping: 30 }}
                 className="mb-5 rounded-2xl border border-rose-200 bg-rose-50/90 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/12 dark:text-rose-300 px-4 py-3 text-xs font-medium"
               >
-                {error}
+                {localizeText(error)}
               </motion.div>
             )}
           </AnimatePresence>
@@ -169,7 +198,7 @@ export function AuthScreen({
                   htmlFor="login-identifier"
                   className="block text-xs font-medium text-slate-700 mb-1.5"
                 >
-                  用户名或电子邮箱
+                  {tr('用户名或电子邮箱', 'Username or Email')}
                 </label>
                 <div className="relative">
                   <User
@@ -185,7 +214,7 @@ export function AuthScreen({
                       setIdentifier(e.target.value);
                       if (error) setError('');
                     }}
-                    placeholder="输入用户名或电子邮箱"
+                    placeholder={tr('输入用户名或电子邮箱', 'Enter username or email')}
                     className="glass-control w-full rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                   />
                 </div>
@@ -196,7 +225,7 @@ export function AuthScreen({
                   htmlFor="login-password"
                   className="block text-xs font-medium text-slate-700 mb-1.5"
                 >
-                  登录密码
+                  {tr('登录密码', 'Password')}
                 </label>
                 <div className="relative">
                   <Lock
@@ -212,13 +241,17 @@ export function AuthScreen({
                       setPassword(e.target.value);
                       if (error) setError('');
                     }}
-                    placeholder="输入登录密码"
+                    placeholder={tr('输入登录密码', 'Enter password')}
                     className="glass-control w-full rounded-xl pl-10 pr-11 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword((v) => !v)}
-                    aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                    aria-label={
+                      showPassword
+                        ? tr('隐藏密码', 'Hide password')
+                        : tr('显示密码', 'Show password')
+                    }
                     className="absolute right-2.5 top-1/2 z-10 -translate-y-1/2 rounded-lg p-1.5 text-slate-400 hover:text-slate-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
                   >
                     {showPassword ? (
@@ -239,7 +272,7 @@ export function AuthScreen({
                     htmlFor="login-totp"
                     className="block text-xs font-medium text-sky-700 mb-1.5"
                   >
-                    两步验证动态口令 (6 位数字)
+                    {tr('两步验证动态口令 (6 位数字)', '2FA TOTP Code (6 digits)')}
                   </label>
                   <div className="relative">
                     <Smartphone
@@ -256,7 +289,10 @@ export function AuthScreen({
                       onChange={(e) =>
                         setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))
                       }
-                      placeholder="输入验证器 App 中的 6 位验证码"
+                      placeholder={tr(
+                        '输入验证器 App 中的 6 位验证码',
+                        '6-digit authenticator code'
+                      )}
                       className="glass-control w-full rounded-xl pl-10 pr-4 py-2.5 font-mono text-sm tracking-widest text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                     />
                   </div>
@@ -271,7 +307,7 @@ export function AuthScreen({
                     onChange={(e) => setRememberMe(e.target.checked)}
                     className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
                   />
-                  <span>保持登录会话 (30 天)</span>
+                  <span>{tr('保持登录会话 (30 天)', 'Keep me signed in (30 days)')}</span>
                 </label>
               </div>
 
@@ -280,7 +316,11 @@ export function AuthScreen({
                 disabled={submitting}
                 className="glass-cta w-full inline-flex items-center justify-center gap-2 rounded-full px-5 py-3 text-sm font-semibold text-white transition-all duration-150 disabled:opacity-50"
               >
-                <span>{submitting ? '正在验证...' : '进入剧脉控制台'}</span>
+                <span>
+                  {submitting
+                    ? tr('正在验证...', 'Verifying...')
+                    : tr('进入剧脉控制台', 'Sign In to Jumai')}
+                </span>
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </button>
             </form>
@@ -292,7 +332,7 @@ export function AuthScreen({
                     htmlFor="setup-username"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    管理员用户名
+                    {tr('管理员用户名', 'Admin Username')}
                   </label>
                   <div className="relative">
                     <User
@@ -308,7 +348,7 @@ export function AuthScreen({
                         setSetupUsername(e.target.value);
                         if (error) setError('');
                       }}
-                      placeholder="如 admin"
+                      placeholder={tr('如 admin', 'e.g. admin')}
                       className="glass-control w-full rounded-xl pl-9 pr-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                     />
                   </div>
@@ -318,7 +358,7 @@ export function AuthScreen({
                     htmlFor="setup-displayname"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    显示名称
+                    {tr('显示名称', 'Display Name')}
                   </label>
                   <input
                     id="setup-displayname"
@@ -328,7 +368,7 @@ export function AuthScreen({
                       setSetupDisplayName(e.target.value);
                       if (error) setError('');
                     }}
-                    placeholder="如 林深"
+                    placeholder={tr('如 林深', 'e.g. Alex')}
                     className="glass-control w-full rounded-xl px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                   />
                 </div>
@@ -339,7 +379,7 @@ export function AuthScreen({
                   htmlFor="setup-email"
                   className="block text-xs font-medium text-slate-700 mb-1"
                 >
-                  管理员电子邮箱
+                  {tr('管理员电子邮箱', 'Admin Email')}
                 </label>
                 <div className="relative">
                   <Mail
@@ -367,7 +407,7 @@ export function AuthScreen({
                     htmlFor="setup-password"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    设置登录密码
+                    {tr('设置登录密码', 'Password')}
                   </label>
                   <div className="relative">
                     <Lock
@@ -383,14 +423,16 @@ export function AuthScreen({
                         setSetupPassword(e.target.value);
                         if (error) setError('');
                       }}
-                      placeholder="至少 6 位字符"
+                      placeholder={tr('至少 6 位字符', 'Min 6 characters')}
                       className="glass-control w-full rounded-xl pl-9 pr-9 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                     />
                     <button
                       type="button"
                       onClick={() => setShowSetupPassword((v) => !v)}
                       aria-label={
-                        showSetupPassword ? '隐藏初始密码' : '显示初始密码'
+                        showSetupPassword
+                          ? tr('隐藏初始密码', 'Hide password')
+                          : tr('显示初始密码', 'Show password')
                       }
                       className="absolute right-2 top-1/2 z-10 -translate-y-1/2 rounded-lg p-1 text-slate-400 hover:text-slate-700"
                     >
@@ -408,7 +450,7 @@ export function AuthScreen({
                     htmlFor="setup-confirm"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    确认密码
+                    {tr('确认密码', 'Confirm Password')}
                   </label>
                   <input
                     id="setup-confirm"
@@ -419,7 +461,7 @@ export function AuthScreen({
                       setSetupConfirm(e.target.value);
                       if (error) setError('');
                     }}
-                    placeholder="再次输入密码"
+                    placeholder={tr('再次输入密码', 'Re-enter password')}
                     className="glass-control w-full rounded-xl px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                   />
                 </div>
@@ -432,7 +474,12 @@ export function AuthScreen({
                   onChange={(e) => setRememberMe(e.target.checked)}
                   className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
                 />
-                <span>初始化完成后保持本地登录状态</span>
+                <span>
+                  {tr(
+                    '初始化完成后保持本地登录状态',
+                    'Keep me signed in after setup'
+                  )}
+                </span>
               </label>
 
               <button
@@ -441,7 +488,11 @@ export function AuthScreen({
                 className="glass-cta w-full inline-flex items-center justify-center gap-2 rounded-full px-5 py-3 text-sm font-semibold text-white transition-all duration-150 disabled:opacity-50"
               >
                 <Check className="h-4 w-4" aria-hidden="true" />
-                <span>{submitting ? '正在创建...' : '完成初始化并进入控制台'}</span>
+                <span>
+                  {submitting
+                    ? tr('正在创建...', 'Creating...')
+                    : tr('完成初始化并进入控制台', 'Complete Setup & Enter Console')}
+                </span>
               </button>
             </form>
           )}

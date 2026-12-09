@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Bell,
@@ -8,25 +9,30 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Loader2,
   LogOut,
   Monitor,
   MonitorSmartphone,
   Moon,
   Palette,
+  Pencil,
   Plus,
   QrCode,
   RefreshCw,
   RotateCcw,
   Save,
+  Send,
   ShieldCheck,
   Sun,
   Trash2,
   User,
   Users,
+  X,
 } from 'lucide-react';
 import { api } from '@/api/client';
 import {
   ROLE_LABELS,
+  type BootstrapPayload,
   type DigestFrequency,
   type NotificationPrefs,
   type QualityProfile,
@@ -34,9 +40,21 @@ import {
   type ThemeMode,
   type UserProfile,
   type UserRole,
+  type WebhookTestOutcome,
 } from '@/types';
 import { useSlidingIndicator } from '@/hooks/useSlidingIndicator';
 import { ACCENT_THEMES, useTheme } from '@/hooks/useTheme';
+import {
+  type AppLocale,
+  LANGUAGE_OPTIONS as I18N_LANGUAGE_OPTIONS,
+  normalizeLocale,
+  useI18n,
+} from '@/i18n/context';
+import {
+  formatClockInTimezone,
+  getTimezoneOffsetLabel,
+  normalizeTimezone,
+} from '@/lib/timezone';
 import { GlassSelect } from './GlassSelect';
 import { QrCodeSvg } from './QrCodeSvg';
 
@@ -48,24 +66,24 @@ type UserCenterTab =
   | 'api'
   | 'notifications';
 
-const TIMEZONE_OPTIONS = [
-  { value: 'Asia/Shanghai', label: '中国标准时间 (Asia/Shanghai · UTC+8)' },
-  { value: 'Asia/Tokyo', label: '日本标准时间 (Asia/Tokyo · UTC+9)' },
-  { value: 'Asia/Hong_Kong', label: '香港时间 (Asia/Hong_Kong · UTC+8)' },
-  { value: 'UTC', label: '协调世界时 (UTC+0)' },
-];
+const ROLE_DESCRIPTIONS: Record<UserRole, string> = {
+  admin: '拥有完整系统管理权限，可配置索引器、下载客户端、存储目录与团队成员权限',
+  curator: '可添加/编辑剧集、手动绑定本地媒体文件、检索并推送下载任务，不可改动系统级设置',
+  viewer: '仅可浏览剧集海报墙、播出日历与状态看板，禁止修改剧集库或触发下载',
+};
 
-const LANGUAGE_OPTIONS = [
-  { value: 'zh-CN', label: '简体中文' },
-  { value: 'zh-TW', label: '繁體中文' },
-  { value: 'en-US', label: 'English (US)' },
-];
-
-const DIGEST_OPTIONS: Array<{ value: DigestFrequency; label: string }> = [
-  { value: 'realtime', label: '事件触发时实时推送' },
-  { value: 'daily', label: '每日晚间汇总 (21:00)' },
-  { value: 'weekly', label: '每周播出与入库周报' },
-];
+function generateTemporaryPassword(length = 12): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%';
+  const bytes = new Uint32Array(length);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * alphabet.length);
+    }
+  }
+  return Array.from(bytes, (v) => alphabet[v % alphabet.length]).join('');
+}
 
 interface UserCenterViewProps {
   user: UserProfile;
@@ -78,6 +96,7 @@ interface UserCenterViewProps {
     storageGB: number;
   };
   onUserUpdated: (user: UserProfile) => void;
+  onBootstrapUpdated?: (bootstrap: BootstrapPayload) => void;
   onResetInstance: () => Promise<void>;
   onLogout: () => Promise<void>;
   onNotify: (message: string) => void;
@@ -88,12 +107,20 @@ export function UserCenterView({
   qualityProfiles,
   workspaceStats,
   onUserUpdated,
+  onBootstrapUpdated,
   onResetInstance,
   onLogout,
   onNotify,
 }: UserCenterViewProps) {
   const isAdmin = user.role === 'admin';
   const { mode, isDark, accent, setMode, setAccent, resetTheme } = useTheme();
+  const {
+    tr,
+    localizeText,
+    roleLabel,
+    setLocale,
+    getTimezoneOptions,
+  } = useI18n();
   const tabOrder: UserCenterTab[] = isAdmin
     ? ['profile', 'appearance', 'security', 'members', 'api', 'notifications']
     : ['profile', 'appearance', 'security', 'api', 'notifications'];
@@ -107,12 +134,38 @@ export function UserCenterView({
   const [displayName, setDisplayName] = useState(user.displayName);
   const [email, setEmail] = useState(user.email);
   const [bio, setBio] = useState(user.bio);
-  const [timezone, setTimezone] = useState(user.timezone);
-  const [language, setLanguage] = useState(user.language);
+  const [timezone, setTimezone] = useState(() => normalizeTimezone(user.timezone));
+  const [language, setLanguage] = useState<AppLocale>(() =>
+    normalizeLocale(user.language)
+  );
   const [defaultQualityId, setDefaultQualityId] = useState(
     user.defaultQualityProfileId
   );
   const [profileError, setProfileError] = useState('');
+
+  useEffect(() => {
+    setTimezone(normalizeTimezone(user.timezone));
+  }, [user.timezone]);
+
+  useEffect(() => {
+    setLanguage(normalizeLocale(user.language));
+  }, [user.language]);
+
+  const timezoneSelectOptions = getTimezoneOptions(timezone);
+  const languageSelectOptions = I18N_LANGUAGE_OPTIONS.map((item) => ({
+    value: item.value,
+    label: item.label,
+  }));
+  const DIGEST_OPTIONS: Array<{ value: DigestFrequency; label: string }> = [
+    { value: 'realtime', label: tr('事件触发时实时推送', 'Real-time on event') },
+    { value: 'daily', label: tr('每日晚间汇总 (21:00)', 'Daily evening digest (21:00)') },
+    { value: 'weekly', label: tr('每周播出与入库周报', 'Weekly broadcast & import digest') },
+  ];
+  const ROLE_SELECT_OPTIONS: Array<{ value: UserRole; label: string }> = [
+    { value: 'curator', label: tr('媒体库策展', 'Library Curator') },
+    { value: 'viewer', label: tr('只读成员', 'Read-only Viewer') },
+    { value: 'admin', label: tr('系统管理员', 'Administrator') },
+  ];
 
   // Password drafts
   const [currentPassword, setCurrentPassword] = useState('');
@@ -134,6 +187,27 @@ export function UserCenterView({
   const [memEmail, setMemEmail] = useState('');
   const [memPassword, setMemPassword] = useState('');
   const [memRole, setMemRole] = useState<UserRole>('curator');
+  const [updatingRoleId, setUpdatingRoleId] = useState<string | null>(null);
+  const [confirmDeleteMemberId, setConfirmDeleteMemberId] = useState<string | null>(null);
+
+  // Edit Member Role & Info Modal
+  const [editingMember, setEditingMember] = useState<UserProfile | null>(null);
+  const [editMemDisplay, setEditMemDisplay] = useState('');
+  const [editMemEmail, setEditMemEmail] = useState('');
+  const [editMemRole, setEditMemRole] = useState<UserRole>('curator');
+  const [editMemError, setEditMemError] = useState('');
+  const [editMemSubmitting, setEditMemSubmitting] = useState(false);
+
+  // Reset Member Password Modal
+  const [resetPwdMember, setResetPwdMember] = useState<UserProfile | null>(null);
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [copiedResetPassword, setCopiedResetPassword] = useState(false);
+  const [resetRevokeSessions, setResetRevokeSessions] = useState(true);
+  const [resetClearTotp, setResetClearTotp] = useState(false);
+  const [resetPwdError, setResetPwdError] = useState('');
+  const [resetPwdSubmitting, setResetPwdSubmitting] = useState(false);
 
   // API key state
   const [revealApiKey, setRevealApiKey] = useState(false);
@@ -141,10 +215,26 @@ export function UserCenterView({
   const [copiedCurl, setCopiedCurl] = useState(false);
   const [confirmRotateKey, setConfirmRotateKey] = useState(false);
 
-  // Notification draft
+  // Notification draft & live Webhook / Digest probe state
   const [notifDraft, setNotifDraft] = useState<NotificationPrefs>(
     user.notifications
   );
+  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [flushingDigest, setFlushingDigest] = useState(false);
+  const [webhookProbe, setWebhookProbe] = useState<WebhookTestOutcome | null>(
+    null
+  );
+
+  useEffect(() => {
+    setNotifDraft((prev) => ({
+      ...prev,
+      pendingDigestCount: user.notifications.pendingDigestCount,
+      lastDigestSentAt: user.notifications.lastDigestSentAt,
+      lastWebhookSentAt: user.notifications.lastWebhookSentAt,
+      lastWebhookStatus: user.notifications.lastWebhookStatus,
+      lastWebhookDetail: user.notifications.lastWebhookDetail,
+    }));
+  }, [user.notifications]);
 
   // Confirm drawers
   const [confirmLogout, setConfirmLogout] = useState(false);
@@ -166,22 +256,63 @@ export function UserCenterView({
     setTab(next);
   };
 
+  const handleQuickTimezoneChange = async (nextTzRaw: string) => {
+    const normTz = normalizeTimezone(nextTzRaw);
+    setTimezone(normTz);
+    try {
+      const res = await api.updateProfile({ timezone: normTz });
+      setProfileError('');
+      onUserUpdated(res.user);
+      onNotify(
+        tr(
+          `播出日历时区已更新为 ${res.user.timezone}`,
+          `Broadcast calendar timezone updated to ${res.user.timezone}`
+        )
+      );
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : tr('保存时区失败', 'Failed to save timezone'));
+    }
+  };
+
+  const handleQuickLanguageChange = async (nextLangRaw: string) => {
+    const normLang = normalizeLocale(nextLangRaw);
+    setLanguage(normLang);
+    setLocale(normLang);
+    try {
+      const res = await api.updateProfile({ language: normLang });
+      setProfileError('');
+      onUserUpdated(res.user);
+      onNotify(
+        normLang === 'en-US'
+          ? 'Console language switched to English (US)'
+          : normLang === 'zh-TW'
+            ? '控制台介面語言已切換為繁體中文'
+            : '控制台界面语言已切换为简体中文'
+      );
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : tr('保存语言失败', 'Failed to save language'));
+    }
+  };
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const normTz = normalizeTimezone(timezone);
+      const normLang = normalizeLocale(language);
+      setLocale(normLang);
       const res = await api.updateProfile({
         displayName,
         email,
         bio,
-        timezone,
-        language,
+        timezone: normTz,
+        language: normLang,
         defaultQualityProfileId: defaultQualityId,
       });
       setProfileError('');
       onUserUpdated(res.user);
-      onNotify('个人资料与偏好设置已保存至数据库');
+      onNotify(tr('个人资料与偏好设置已保存至数据库', 'Profile and regional preferences saved'));
     } catch (err) {
-      setProfileError(err instanceof Error ? err.message : '保存失败');
+      setProfileError(err instanceof Error ? err.message : tr('保存失败', 'Failed to save'));
     }
   };
 
@@ -251,6 +382,21 @@ export function UserCenterView({
     }
   };
 
+  useEffect(() => {
+    if (!editingMember && !resetPwdMember) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (editingMember && !editMemSubmitting) {
+        setEditingMember(null);
+      }
+      if (resetPwdMember && !resetPwdSubmitting) {
+        setResetPwdMember(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [editingMember, editMemSubmitting, resetPwdMember, resetPwdSubmitting]);
+
   const handleCreateMember = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -272,10 +418,137 @@ export function UserCenterView({
     }
   };
 
+  const handleInlineRoleChange = async (member: UserProfile, nextRole: UserRole) => {
+    if (member.role === nextRole || updatingRoleId === member.id) return;
+    setUpdatingRoleId(member.id);
+    try {
+      const res = await api.updateMember(member.id, { role: nextRole });
+      setMembers(res.members);
+      if (res.currentUser) {
+        onUserUpdated(res.currentUser);
+      }
+      onNotify(`已将 @${member.username} 的角色权限更新为「${ROLE_LABELS[nextRole]}」`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '修改成员角色失败');
+    } finally {
+      setUpdatingRoleId(null);
+    }
+  };
+
+  const openEditMemberModal = (member: UserProfile) => {
+    setEditingMember(member);
+    setEditMemDisplay(member.displayName);
+    setEditMemEmail(member.email);
+    setEditMemRole(member.role);
+    setEditMemError('');
+    setConfirmDeleteMemberId(null);
+  };
+
+  const handleEditMemberSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingMember) return;
+    setEditMemSubmitting(true);
+    setEditMemError('');
+    try {
+      const payload: {
+        displayName: string;
+        email: string;
+        role?: UserRole;
+      } = {
+        displayName: editMemDisplay,
+        email: editMemEmail,
+      };
+      if (editingMember.id !== user.id) {
+        payload.role = editMemRole;
+      }
+      const res = await api.updateMember(editingMember.id, payload);
+      setMembers(res.members);
+      if (res.currentUser) {
+        onUserUpdated(res.currentUser);
+        setDisplayName(res.currentUser.displayName);
+        setEmail(res.currentUser.email);
+      }
+      setEditingMember(null);
+      onNotify(`已保存成员 @${res.member.username} 的资料与权限配置`);
+    } catch (err) {
+      setEditMemError(err instanceof Error ? err.message : '更新成员信息失败');
+    } finally {
+      setEditMemSubmitting(false);
+    }
+  };
+
+  const openResetPasswordModal = (member: UserProfile) => {
+    setResetPwdMember(member);
+    setResetNewPassword('');
+    setResetConfirmPassword('');
+    setShowResetPassword(false);
+    setCopiedResetPassword(false);
+    setResetRevokeSessions(member.id !== user.id);
+    setResetClearTotp(false);
+    setResetPwdError('');
+    setConfirmDeleteMemberId(null);
+  };
+
+  const handleGenerateResetPassword = () => {
+    const pwd = generateTemporaryPassword(12);
+    setResetNewPassword(pwd);
+    setResetConfirmPassword(pwd);
+    setShowResetPassword(true);
+    setCopiedResetPassword(false);
+    setResetPwdError('');
+  };
+
+  const handleCopyResetPassword = async () => {
+    if (!resetNewPassword) return;
+    try {
+      await navigator.clipboard.writeText(resetNewPassword);
+    } catch {
+      // ignore sandbox clipboard restriction
+    }
+    setCopiedResetPassword(true);
+    onNotify('临时登录密码已复制到剪贴板');
+    window.setTimeout(() => setCopiedResetPassword(false), 1800);
+  };
+
+  const handleResetMemberPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetPwdMember) return;
+    if (resetNewPassword.length < 6) {
+      setResetPwdError('新密码长度至少为 6 位字符');
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setResetPwdError('两次输入的新密码不一致');
+      return;
+    }
+    setResetPwdSubmitting(true);
+    setResetPwdError('');
+    try {
+      const res = await api.resetMemberPassword(resetPwdMember.id, {
+        newPassword: resetNewPassword,
+        confirmPassword: resetConfirmPassword,
+        revokeSessions: resetRevokeSessions,
+        resetTotp: resetClearTotp,
+      });
+      setMembers(res.members);
+      if (res.currentUser) {
+        onUserUpdated(res.currentUser);
+      }
+      const username = resetPwdMember.username;
+      setResetPwdMember(null);
+      onNotify(`已通过 PBKDF2 重置 @${username} 的登录密码`);
+    } catch (err) {
+      setResetPwdError(err instanceof Error ? err.message : '重置成员密码失败');
+    } finally {
+      setResetPwdSubmitting(false);
+    }
+  };
+
   const handleDeleteMember = async (id: string) => {
     try {
       const res = await api.deleteMember(id);
       setMembers(res.members);
+      setConfirmDeleteMemberId(null);
       onNotify('已移除该成员账号');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '移除成员失败');
@@ -304,29 +577,81 @@ export function UserCenterView({
 
   const qualityOptions = qualityProfiles.map((p) => ({
     value: p.id,
-    label: `${p.name}（目标 ${p.cutoff}）`,
+    label: `${localizeText(p.name)} (${tr('目标', 'Cutoff')} ${p.cutoff})`,
   }));
 
   const handleSaveNotifications = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
       const res = await api.updateProfile({ notifications: notifDraft });
+      setNotifDraft(res.user.notifications);
+      setWebhookProbe(null);
       onUserUpdated(res.user);
-      onNotify('自动化事件通知偏好已保存');
+      onNotify('自动化事件通知偏好与推送策略已保存');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '保存失败');
     }
   };
 
+  const handleTestWebhookLive = async () => {
+    const candidateUrl = (notifDraft.webhookUrl ?? '').trim();
+    if (!candidateUrl) {
+      onNotify('请先输入 http:// 或 https:// 外部 Webhook 回调地址');
+      return;
+    }
+    setTestingWebhook(true);
+    try {
+      const res = await api.testWebhook(candidateUrl);
+      setWebhookProbe(res.webhook);
+      if (res.user) {
+        onUserUpdated(res.user);
+      }
+      onNotify(
+        res.webhook.ok
+          ? `${res.webhook.provider || 'Webhook'} 测试推送成功 (${res.webhook.latencyMs ?? 1} ms)`
+          : `Webhook 测试推送失败：${res.webhook.detail}`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '测试 Webhook 失败');
+    } finally {
+      setTestingWebhook(false);
+    }
+  };
+
+  const handleFlushDigestNow = async () => {
+    setFlushingDigest(true);
+    try {
+      const res = await api.flushNotificationDigest();
+      onUserUpdated(res.user);
+      onBootstrapUpdated?.(res.bootstrap);
+      if (res.digest.webhook?.attempted) {
+        setWebhookProbe(res.digest.webhook);
+        onNotify(
+          res.digest.webhook.ok
+            ? `已立即合并 ${res.digest.bufferedEventsCount} 条事件并投递至 ${res.digest.webhook.provider || 'Webhook'}`
+            : `汇总投递失败（已保留待发队列）：${res.digest.webhook.detail}`
+        );
+      } else {
+        onNotify(
+          `已生成「${res.digest.summaryTitle}」并投递至站内通知中心（合并 ${res.digest.bufferedEventsCount} 条事件）`
+        );
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '发送汇总通知失败');
+    } finally {
+      setFlushingDigest(false);
+    }
+  };
+
   const tabItems = [
-    { id: 'profile' as const, label: '个人资料', icon: User },
-    { id: 'appearance' as const, label: '外观与主题', icon: Palette },
-    { id: 'security' as const, label: '安全与会话', icon: ShieldCheck },
+    { id: 'profile' as const, label: tr('个人资料', 'Profile'), icon: User },
+    { id: 'appearance' as const, label: tr('外观与主题', 'Appearance'), icon: Palette },
+    { id: 'security' as const, label: tr('安全与会话', 'Security & Sessions'), icon: ShieldCheck },
     ...(isAdmin
-      ? [{ id: 'members' as const, label: '成员与权限', icon: Users }]
+      ? [{ id: 'members' as const, label: tr('成员与权限', 'Team & RBAC'), icon: Users }]
       : []),
-    { id: 'api' as const, label: '自动化 API 密钥', icon: KeyRound },
-    { id: 'notifications' as const, label: '通知偏好', icon: Bell },
+    { id: 'api' as const, label: tr('自动化 API 密钥', 'API Keys'), icon: KeyRound },
+    { id: 'notifications' as const, label: tr('通知偏好', 'Notifications'), icon: Bell },
   ];
 
   return (
@@ -346,7 +671,7 @@ export function UserCenterView({
                   {user.displayName}
                 </h1>
                 <span className="text-xs font-medium text-sky-700">
-                  {ROLE_LABELS[user.role]}
+                  {roleLabel(user.role)}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
@@ -355,12 +680,12 @@ export function UserCenterView({
                 <span>{user.email}</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums">
-                  最近登录 {user.lastLoginAt}
+                  {tr('最近登录', 'Last login')} {localizeText(user.lastLoginAt)}
                 </span>
               </div>
               {user.bio && (
                 <p className="text-xs text-slate-600 pt-0.5 line-clamp-2">
-                  {user.bio}
+                  {localizeText(user.bio)}
                 </p>
               )}
             </div>
@@ -373,7 +698,7 @@ export function UserCenterView({
               className="glass-control inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-semibold text-slate-700 hover:text-rose-600 hover:border-rose-200 transition-colors whitespace-nowrap"
             >
               <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>退出登录</span>
+              <span>{tr('退出登录', 'Sign Out')}</span>
             </button>
           </div>
         </div>
@@ -467,11 +792,11 @@ export function UserCenterView({
           {tab === 'profile' && (
             <div className="space-y-6">
               <section
-                aria-label="当前工作区数据统计"
+                aria-label={tr('当前工作区数据统计', 'Workspace statistics')}
                 className="glass-panel rounded-2xl grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-900/8"
               >
                 <div className="p-5">
-                  <p className="text-xs text-slate-500">监控中剧集</p>
+                  <p className="text-xs text-slate-500">{tr('监控中剧集', 'Monitored Series')}</p>
                   <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-slate-900">
                     {workspaceStats.monitoredSeries}
                     <span className="ml-1 text-sm font-normal text-slate-400">
@@ -480,19 +805,19 @@ export function UserCenterView({
                   </p>
                 </div>
                 <div className="p-5">
-                  <p className="text-xs text-slate-500">已入库分集</p>
+                  <p className="text-xs text-slate-500">{tr('已入库分集', 'Downloaded Episodes')}</p>
                   <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-emerald-600">
                     {workspaceStats.downloadedEpisodes}
                   </p>
                 </div>
                 <div className="p-5">
-                  <p className="text-xs text-slate-500">活跃下载队列</p>
+                  <p className="text-xs text-slate-500">{tr('活跃下载队列', 'Active Queue')}</p>
                   <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-sky-600">
                     {workspaceStats.activeQueue}
                   </p>
                 </div>
                 <div className="p-5">
-                  <p className="text-xs text-slate-500">媒体库总占用</p>
+                  <p className="text-xs text-slate-500">{tr('媒体库总占用', 'Library Storage')}</p>
                   <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-slate-900">
                     {workspaceStats.storageGB.toFixed(1)}
                     <span className="ml-1 text-xs font-normal text-slate-500">
@@ -510,20 +835,23 @@ export function UserCenterView({
                 <div className="flex items-center justify-between gap-4 border-b border-slate-900/8 pb-4">
                   <div>
                     <h2 className="text-base font-semibold text-slate-900">
-                      基本资料与区域偏好
+                      {tr('基本资料与区域偏好', 'Profile & Regional Preferences')}
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-500">
-                      自定义控制台显示名称、播出日历时区与默认剧集画质配置
+                      {tr(
+                        '自定义控制台显示名称、播出日历时区、界面语言与默认剧集画质配置（切换语言与时区将立即生效并持久化）',
+                        'Customize display name, broadcast calendar timezone, console language, and default quality profile (language & timezone take effect immediately)'
+                      )}
                     </p>
                   </div>
                   <span className="font-mono text-xs text-slate-400 tabular-nums whitespace-nowrap">
-                    创建于 {user.createdAt}
+                    {tr('创建于', 'Created')} {user.createdAt}
                   </span>
                 </div>
 
                 {profileError && (
                   <div className="rounded-xl border border-rose-200 bg-rose-50/90 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/12 dark:text-rose-300 px-4 py-2.5 text-xs font-medium">
-                    {profileError}
+                    {localizeText(profileError)}
                   </div>
                 )}
 
@@ -533,7 +861,7 @@ export function UserCenterView({
                       htmlFor="uc-display-name"
                       className="block text-xs font-medium text-slate-700 mb-1.5"
                     >
-                      显示名称
+                      {tr('显示名称', 'Display Name')}
                     </label>
                     <input
                       id="uc-display-name"
@@ -548,7 +876,7 @@ export function UserCenterView({
                       htmlFor="uc-email"
                       className="block text-xs font-medium text-slate-700 mb-1.5"
                     >
-                      电子邮箱
+                      {tr('电子邮箱', 'Email Address')}
                     </label>
                     <input
                       id="uc-email"
@@ -565,7 +893,7 @@ export function UserCenterView({
                     htmlFor="uc-bio"
                     className="block text-xs font-medium text-slate-700 mb-1.5"
                   >
-                    个人备注 / 职责说明
+                    {tr('个人备注 / 职责说明', 'Bio / Role Notes')}
                   </label>
                   <textarea
                     id="uc-bio"
@@ -579,32 +907,47 @@ export function UserCenterView({
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
                   <div>
                     <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                      播出日历时区
+                      {tr('播出日历时区', 'Broadcast Calendar Timezone')}
                     </span>
                     <GlassSelect
                       value={timezone}
-                      onChange={setTimezone}
-                      options={TIMEZONE_OPTIONS}
+                      ariaLabel={tr('播出日历时区', 'Broadcast Calendar Timezone')}
+                      onChange={(val) => void handleQuickTimezoneChange(val)}
+                      options={timezoneSelectOptions}
+                      className="w-full"
                     />
+                    <p className="mt-1.5 text-[11px] text-slate-500 font-mono tabular-nums">
+                      {tr('当前时区时刻', 'Current local time')}: {formatClockInTimezone(timezone)} ({getTimezoneOffsetLabel(timezone)})
+                    </p>
                   </div>
                   <div>
                     <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                      控制台语言
+                      {tr('控制台语言', 'Console Language')}
                     </span>
                     <GlassSelect
                       value={language}
-                      onChange={setLanguage}
-                      options={LANGUAGE_OPTIONS}
+                      ariaLabel={tr('控制台语言', 'Console Language')}
+                      onChange={(val) => void handleQuickLanguageChange(val)}
+                      options={languageSelectOptions}
+                      className="w-full"
                     />
+                    <p className="mt-1.5 text-[11px] text-slate-500">
+                      {tr(
+                        '同步作用于全局界面文案与 iCal 订阅日历语言',
+                        'Applies immediately to UI labels and iCal calendar feed'
+                      )}
+                    </p>
                   </div>
                   <div>
                     <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                      默认剧集画质配置
+                      {tr('默认剧集画质配置', 'Default Quality Profile')}
                     </span>
                     <GlassSelect
                       value={defaultQualityId}
+                      ariaLabel={tr('默认剧集画质配置', 'Default Quality Profile')}
                       onChange={setDefaultQualityId}
                       options={qualityOptions}
+                      className="w-full"
                     />
                   </div>
                 </div>
@@ -615,7 +958,7 @@ export function UserCenterView({
                     className="glass-cta inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-semibold text-white"
                   >
                     <Save className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>保存个人资料</span>
+                    <span>{tr('保存个人资料', 'Save Profile')}</span>
                   </button>
                 </div>
               </form>
@@ -1327,11 +1670,7 @@ export function UserCenterView({
                         onChange={(v) => setMemRole(v as UserRole)}
                         size="sm"
                         className="w-full py-2 rounded-xl"
-                        options={[
-                          { value: 'curator', label: '媒体库策展' },
-                          { value: 'viewer', label: '只读成员' },
-                          { value: 'admin', label: '系统管理员' },
-                        ]}
+                        options={ROLE_SELECT_OPTIONS}
                       />
                     </div>
                   </div>
@@ -1361,42 +1700,129 @@ export function UserCenterView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-900/[0.07]">
-                    {members.map((m) => (
-                      <tr key={m.id} className="hover:bg-slate-900/[0.02]">
-                        <td className="py-3.5 pl-6 pr-3 whitespace-nowrap">
-                          <span className="font-semibold text-slate-900">
-                            {m.displayName}
-                          </span>
-                          <span className="ml-2 font-mono text-xs text-slate-500">
-                            @{m.username}
-                          </span>
-                        </td>
-                        <td className="px-3 py-3.5 text-xs text-slate-600">
-                          {m.email}
-                        </td>
-                        <td className="px-3 py-3.5 text-xs font-medium text-sky-700">
-                          {ROLE_LABELS[m.role]}
-                        </td>
-                        <td className="px-3 py-3.5 font-mono text-xs text-slate-500">
-                          {m.lastLoginAt}
-                        </td>
-                        <td className="py-3.5 pl-3 pr-6 text-right">
-                          {m.id === user.id ? (
-                            <span className="text-xs text-slate-400">
-                              当前账号
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteMember(m.id)}
-                              className="text-xs font-medium text-rose-600 hover:text-rose-700"
-                            >
-                              移除成员
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                    {members.map((m) => {
+                      const isSelf = m.id === user.id;
+                      const isRoleUpdating = updatingRoleId === m.id;
+                      const isConfirmingDelete = confirmDeleteMemberId === m.id;
+                      return (
+                        <tr key={m.id} className="hover:bg-slate-900/[0.02]">
+                          <td className="py-3.5 pl-6 pr-3 whitespace-nowrap">
+                            <div className="inline-flex items-center gap-2.5">
+                              <span
+                                aria-hidden="true"
+                                className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br ${m.avatarHue} text-xs font-bold text-white shadow-2xs`}
+                              >
+                                {m.avatarInitials}
+                              </span>
+                              <div>
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-semibold text-slate-900">
+                                    {m.displayName}
+                                  </span>
+                                  {isSelf && (
+                                    <span className="rounded-full border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-700">
+                                      当前账号
+                                    </span>
+                                  )}
+                                  {m.twoFactorEnabled && (
+                                    <span className="rounded-full border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
+                                      2FA
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="font-mono text-xs text-slate-500">
+                                  @{m.username}
+                                </span>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-3 py-3.5 text-xs text-slate-600 whitespace-nowrap">
+                            {m.email}
+                          </td>
+                          <td className="px-3 py-3.5 text-xs whitespace-nowrap">
+                            {isSelf ? (
+                              <span className="inline-flex items-center rounded-lg border border-sky-500/20 bg-sky-500/8 px-2.5 py-1 text-xs font-medium text-sky-700">
+                                {ROLE_LABELS[m.role]}
+                              </span>
+                            ) : (
+                              <div className="inline-flex items-center gap-2">
+                                <GlassSelect
+                                  value={m.role}
+                                  onChange={(val) =>
+                                    void handleInlineRoleChange(m, val as UserRole)
+                                  }
+                                  ariaLabel={`修改 @${m.username} 的角色权限`}
+                                  size="sm"
+                                  className="w-34 rounded-xl py-1.5 font-medium"
+                                  options={ROLE_SELECT_OPTIONS}
+                                />
+                                {isRoleUpdating && (
+                                  <Loader2
+                                    className="h-3.5 w-3.5 animate-spin text-sky-600"
+                                    aria-label="正在保存角色"
+                                  />
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3 py-3.5 font-mono text-xs text-slate-500 whitespace-nowrap">
+                            {m.lastLoginAt}
+                          </td>
+                          <td className="py-3.5 pl-3 pr-6 text-right whitespace-nowrap">
+                            {isConfirmingDelete ? (
+                              <div className="inline-flex items-center justify-end gap-2">
+                                <span className="text-xs text-rose-700">
+                                  确认移除 @{m.username}？
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteMemberId(null)}
+                                  className="glass-control rounded-full px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900"
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteMember(m.id)}
+                                  className="rounded-full bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-500"
+                                >
+                                  确认移除
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditMemberModal(m)}
+                                  className="glass-control inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-medium text-slate-700 hover:text-sky-700"
+                                >
+                                  <Pencil className="h-3 w-3" aria-hidden="true" />
+                                  <span>编辑</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openResetPasswordModal(m)}
+                                  className="glass-control inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-medium text-slate-700 hover:text-amber-700"
+                                >
+                                  <KeyRound className="h-3 w-3" aria-hidden="true" />
+                                  <span>重置密码</span>
+                                </button>
+                                {!isSelf && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteMemberId(m.id)}
+                                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 transition-colors"
+                                  >
+                                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                    <span>移除</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </section>
@@ -1622,8 +2048,8 @@ export function UserCenterView({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
-                <div>
-                  <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-medium text-slate-700">
                     推送汇总频率
                   </span>
                   <GlassSelect
@@ -1636,25 +2062,115 @@ export function UserCenterView({
                     }
                     options={DIGEST_OPTIONS}
                   />
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    {notifDraft.digestFrequency === 'daily'
+                      ? `事件将持久缓冲至待发队列，每日 21:00 (${user.timezone || 'Asia/Shanghai'}) 自动合并投递`
+                      : notifDraft.digestFrequency === 'weekly'
+                        ? `事件将持久缓冲至待发队列，每周日 21:00 (${user.timezone || 'Asia/Shanghai'}) 合并未来 7 天播出排期与入库周报投递`
+                        : '事件触发时立即写入通知中心，并异步向已配置的外部 Webhook 实时发送 HTTP 推送'}
+                  </p>
                 </div>
-                <label className="block text-xs">
-                  <span className="font-medium text-slate-700">
+
+                <div className="space-y-1.5 text-xs">
+                  <label
+                    htmlFor="uc-webhook-url"
+                    className="block font-medium text-slate-700"
+                  >
                     外部 Webhook 回调地址（选填）
-                  </span>
-                  <input
-                    type="url"
-                    value={notifDraft.webhookUrl ?? ''}
-                    onChange={(e) =>
-                      setNotifDraft((prev) => ({
-                        ...prev,
-                        webhookUrl: e.target.value,
-                      }))
-                    }
-                    placeholder="https://bark.local/push 或 Discord Webhook"
-                    className="glass-control mt-1.5 w-full rounded-xl px-3.5 py-2 font-mono text-xs text-slate-900"
-                  />
-                </label>
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="uc-webhook-url"
+                      type="url"
+                      value={notifDraft.webhookUrl ?? ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setWebhookProbe(null);
+                        setNotifDraft((prev) => ({
+                          ...prev,
+                          webhookUrl: val,
+                        }));
+                      }}
+                      placeholder="https://bark.local/push 或 Discord / 飞书 / 钉钉 / 企微 Webhook"
+                      className="glass-control flex-1 min-w-0 rounded-xl px-3.5 py-2 font-mono text-xs text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      disabled={testingWebhook || !(notifDraft.webhookUrl ?? '').trim()}
+                      onClick={handleTestWebhookLive}
+                      className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold text-sky-700 hover:bg-white dark:hover:bg-white/[0.08] whitespace-nowrap shrink-0 disabled:opacity-45"
+                    >
+                      {testingWebhook ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5 text-sky-600" />
+                      )}
+                      <span>{testingWebhook ? '推送中...' : '测试推送'}</span>
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    原生识别 Bark、Discord、飞书/Lark、钉钉、企业微信、Slack、Telegram、Gotify 及标准 JSON Webhook
+                  </p>
+                </div>
               </div>
+
+              {(webhookProbe || user.notifications.lastWebhookDetail) && (
+                <div
+                  className={`rounded-xl border px-4 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                    (webhookProbe ? webhookProbe.ok : user.notifications.lastWebhookStatus === 'ok')
+                      ? 'border-emerald-200 bg-emerald-50/70 dark:border-emerald-500/30 dark:bg-emerald-500/12 text-emerald-900'
+                      : 'border-rose-200 bg-rose-50/90 dark:border-rose-500/30 dark:bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  <span className="font-medium">
+                    {webhookProbe
+                      ? webhookProbe.detail
+                      : user.notifications.lastWebhookDetail}
+                  </span>
+                  {user.notifications.lastWebhookSentAt && (
+                    <span className="font-mono text-[11px] opacity-80 tabular-nums">
+                      最近投递 {user.notifications.lastWebhookSentAt}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {(notifDraft.digestFrequency !== 'realtime' ||
+                (user.notifications.pendingDigestCount ?? 0) > 0 ||
+                Boolean(user.notifications.lastDigestSentAt)) && (
+                <div className="rounded-xl border border-sky-500/20 bg-sky-500/[0.06] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-slate-900">
+                      待汇总队列：{' '}
+                      <span className="font-mono text-sky-700 tabular-nums">
+                        {user.notifications.pendingDigestCount ?? 0}
+                      </span>{' '}
+                      条事件
+                      {user.notifications.lastDigestSentAt && (
+                        <span className="ml-2 font-normal text-slate-500 font-mono tabular-nums">
+                          · 上次汇总 {user.notifications.lastDigestSentAt}
+                        </span>
+                      )}
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Go 后台调度器会自动在窗口时刻投递，也可随时点击右侧按钮立即合并发送当前汇总简报
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={flushingDigest}
+                    onClick={handleFlushDigestNow}
+                    className="glass-control inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold text-sky-700 hover:bg-white dark:hover:bg-white/[0.08] whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    {flushingDigest ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
+                    ) : (
+                      <Send className="h-3.5 w-3.5 text-sky-600" />
+                    )}
+                    <span>{flushingDigest ? '正在投递...' : '立即发送汇总'}</span>
+                  </button>
+                </div>
+              )}
 
               <div className="flex justify-end pt-3 border-t border-slate-900/8">
                 <button
@@ -1669,6 +2185,359 @@ export function UserCenterView({
           )}
         </motion.div>
       </div>
+
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {editingMember && (
+              <motion.div
+                key="edit-member-modal"
+                className="fixed inset-0 z-50 flex items-center justify-center p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="edit-member-modal-title"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+              >
+                <motion.button
+                  type="button"
+                  aria-label="关闭成员编辑弹窗"
+                  onClick={() => {
+                    if (!editMemSubmitting) setEditingMember(null);
+                  }}
+                  className="glass-backdrop fixed inset-0"
+                />
+                <motion.div
+                  initial={{ opacity: 0, y: 20, scale: 0.96 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 14, scale: 0.97 }}
+                  transition={{ type: 'spring', stiffness: 410, damping: 32 }}
+                  className="glass-modal relative z-10 w-full max-w-md overflow-hidden rounded-2xl"
+                >
+                  <div className="flex items-center justify-between border-b border-slate-900/10 px-6 py-4">
+                    <div>
+                      <h2
+                        id="edit-member-modal-title"
+                        className="text-base font-semibold text-slate-900"
+                      >
+                        编辑成员资料与权限
+                      </h2>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        账号 <span className="font-mono">@{editingMember.username}</span> · 创建于 {editingMember.createdAt}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!editMemSubmitting) setEditingMember(null);
+                      }}
+                      aria-label="关闭弹窗"
+                      className="rounded-xl p-2 text-slate-500 hover:bg-slate-900/[0.06] hover:text-slate-900"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleEditMemberSubmit} className="p-6 space-y-4" noValidate>
+                    {editMemError && (
+                      <div className="rounded-xl border border-rose-200 bg-rose-50/90 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/12 dark:text-rose-300 px-3.5 py-2 text-xs font-medium">
+                        {editMemError}
+                      </div>
+                    )}
+
+                    <div>
+                      <label
+                        htmlFor="edit-member-display"
+                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                      >
+                        显示名称
+                      </label>
+                      <input
+                        id="edit-member-display"
+                        type="text"
+                        value={editMemDisplay}
+                        onChange={(e) => setEditMemDisplay(e.target.value)}
+                        placeholder="成员昵称或姓名"
+                        className="glass-control w-full rounded-xl px-3.5 py-2 text-sm text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="edit-member-email"
+                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                      >
+                        电子邮箱
+                      </label>
+                      <input
+                        id="edit-member-email"
+                        type="email"
+                        value={editMemEmail}
+                        onChange={(e) => setEditMemEmail(e.target.value)}
+                        placeholder="member@jumai.local"
+                        className="glass-control w-full rounded-xl px-3.5 py-2 text-sm text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                        角色权限
+                      </span>
+                      {editingMember.id === user.id ? (
+                        <div className="rounded-xl border border-sky-500/25 bg-sky-500/8 px-3.5 py-2.5 text-xs text-slate-600">
+                          <span className="font-semibold text-sky-700">
+                            {ROLE_LABELS[editingMember.role]}
+                          </span>
+                          <span className="ml-1.5">
+                            （当前登录管理员账号不可降级自身权限）
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          <GlassSelect
+                            value={editMemRole}
+                            onChange={(val) => setEditMemRole(val as UserRole)}
+                            options={ROLE_SELECT_OPTIONS}
+                            className="w-full"
+                          />
+                          <p className="text-[11px] leading-relaxed text-slate-500">
+                            {ROLE_DESCRIPTIONS[editMemRole]}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-900/10">
+                      <button
+                        type="button"
+                        disabled={editMemSubmitting}
+                        onClick={() => setEditingMember(null)}
+                        className="glass-control rounded-full px-4 py-2 text-xs font-medium text-slate-700"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={editMemSubmitting}
+                        className="glass-cta inline-flex items-center gap-1.5 rounded-full px-5 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                      >
+                        {editMemSubmitting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Save className="h-3.5 w-3.5" />
+                        )}
+                        <span>保存修改</span>
+                      </button>
+                    </div>
+                  </form>
+                </motion.div>
+              </motion.div>
+            )}
+
+            {resetPwdMember && (
+              <motion.div
+                key="reset-member-pwd-modal"
+                className="fixed inset-0 z-50 flex items-center justify-center p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="reset-member-pwd-title"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+              >
+                <motion.button
+                  type="button"
+                  aria-label="关闭重置密码弹窗"
+                  onClick={() => {
+                    if (!resetPwdSubmitting) setResetPwdMember(null);
+                  }}
+                  className="glass-backdrop fixed inset-0"
+                />
+                <motion.div
+                  initial={{ opacity: 0, y: 20, scale: 0.96 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 14, scale: 0.97 }}
+                  transition={{ type: 'spring', stiffness: 410, damping: 32 }}
+                  className="glass-modal relative z-10 w-full max-w-md overflow-hidden rounded-2xl"
+                >
+                  <div className="flex items-center justify-between border-b border-slate-900/10 px-6 py-4">
+                    <div>
+                      <h2
+                        id="reset-member-pwd-title"
+                        className="text-base font-semibold text-slate-900"
+                      >
+                        重置成员登录密码
+                      </h2>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        为 {resetPwdMember.displayName}（<span className="font-mono">@{resetPwdMember.username}</span>）签发新密码
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!resetPwdSubmitting) setResetPwdMember(null);
+                      }}
+                      aria-label="关闭弹窗"
+                      className="rounded-xl p-2 text-slate-500 hover:bg-slate-900/[0.06] hover:text-slate-900"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <form
+                    onSubmit={handleResetMemberPasswordSubmit}
+                    className="p-6 space-y-4"
+                    noValidate
+                  >
+                    {resetPwdError && (
+                      <div className="rounded-xl border border-rose-200 bg-rose-50/90 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/12 dark:text-rose-300 px-3.5 py-2 text-xs font-medium">
+                        {resetPwdError}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-slate-500">
+                        使用 PBKDF2-HMAC-SHA256 加密存储
+                      </span>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleGenerateResetPassword}
+                          className="glass-control inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-medium text-sky-700 hover:text-sky-800"
+                        >
+                          <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                          <span>随机生成</span>
+                        </button>
+                        {resetNewPassword && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyResetPassword()}
+                            className="glass-control inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-medium text-slate-700 hover:text-slate-900"
+                          >
+                            {copiedResetPassword ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-600" />
+                                <span>已复制</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                <span>复制</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setShowResetPassword((v) => !v)}
+                          aria-label={showResetPassword ? '隐藏密码' : '显示密码'}
+                          className="glass-control rounded-full p-1.5 text-slate-500 hover:text-slate-900"
+                        >
+                          {showResetPassword ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="reset-member-new-pwd"
+                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                      >
+                        新登录密码
+                      </label>
+                      <input
+                        id="reset-member-new-pwd"
+                        type={showResetPassword ? 'text' : 'password'}
+                        value={resetNewPassword}
+                        onChange={(e) => setResetNewPassword(e.target.value)}
+                        placeholder="至少 6 位字符"
+                        autoComplete="new-password"
+                        className="glass-control w-full rounded-xl px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:font-sans"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="reset-member-confirm-pwd"
+                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                      >
+                        确认新密码
+                      </label>
+                      <input
+                        id="reset-member-confirm-pwd"
+                        type={showResetPassword ? 'text' : 'password'}
+                        value={resetConfirmPassword}
+                        onChange={(e) => setResetConfirmPassword(e.target.value)}
+                        placeholder="再次输入新登录密码"
+                        autoComplete="new-password"
+                        className="glass-control w-full rounded-xl px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:font-sans"
+                      />
+                    </div>
+
+                    <div className="space-y-2.5 rounded-xl border border-slate-900/8 bg-slate-900/[0.02] p-3.5 text-xs">
+                      <label className="flex items-start gap-2.5 cursor-pointer text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={resetRevokeSessions}
+                          onChange={(e) => setResetRevokeSessions(e.target.checked)}
+                          className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-sky-600"
+                        />
+                        <span>
+                          {resetPwdMember.id === user.id
+                            ? '同时注销除当前设备外的其他登录会话'
+                            : `强制下线该成员已登录的设备会话（当前 ${resetPwdMember.sessions.length} 个会话）`}
+                        </span>
+                      </label>
+
+                      {resetPwdMember.twoFactorEnabled && (
+                        <label className="flex items-start gap-2.5 cursor-pointer text-slate-700">
+                          <input
+                            type="checkbox"
+                            checked={resetClearTotp}
+                            onChange={(e) => setResetClearTotp(e.target.checked)}
+                            className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-amber-600"
+                          />
+                          <span>
+                            同时解绑该成员的 TOTP 两步动态口令（适用于丢失手机验证器场景）
+                          </span>
+                        </label>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-900/10">
+                      <button
+                        type="button"
+                        disabled={resetPwdSubmitting}
+                        onClick={() => setResetPwdMember(null)}
+                        className="glass-control rounded-full px-4 py-2 text-xs font-medium text-slate-700"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={resetPwdSubmitting}
+                        className="glass-cta inline-flex items-center gap-1.5 rounded-full px-5 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                      >
+                        {resetPwdSubmitting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <KeyRound className="h-3.5 w-3.5" />
+                        )}
+                        <span>确认重置密码</span>
+                      </button>
+                    </div>
+                  </form>
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body
+        )}
     </div>
   );
 }

@@ -40,13 +40,23 @@ var (
 )
 
 type Service struct {
-	mu        sync.RWMutex
-	store     store.Store
-	hub       *sse.Hub
-	meta      *metadata.Provider
-	ai        *ai.Client
-	state     model.FullDatabaseState
-	startedAt time.Time
+	mu               sync.RWMutex
+	healthCheckMu    sync.Mutex
+	rssMu            sync.Mutex
+	schedMu          sync.Mutex
+	autoTaskInFlight map[string]bool
+	taskLastRun      map[string]time.Time
+	lastHealthDigest string
+	schedNotify      chan struct{}
+	webhookWG        sync.WaitGroup
+	digestRetryMu    sync.Mutex
+	digestRetryAfter map[string]time.Time
+	store            store.Store
+	hub              *sse.Hub
+	meta             *metadata.Provider
+	ai               *ai.Client
+	state            model.FullDatabaseState
+	startedAt        time.Time
 }
 
 var legacyDefaultRootFolderIDs = map[string]bool{
@@ -149,46 +159,35 @@ func NewService(st store.Store, hub *sse.Hub) (*Service, error) {
 		loaded.Workspace.Naming = normNaming
 		migrated = true
 	}
-	hasAutoRenameTask := false
-	hasAIScanTask := false
-	for _, t := range loaded.Workspace.ScheduledTasks {
-		if t.ID == "task-auto-rename" {
-			hasAutoRenameTask = true
+	for i := range loaded.Accounts {
+		acc := &loaded.Accounts[i]
+		if freq, fErr := NormalizeDigestFrequency(acc.Profile.Notifications.DigestFrequency); fErr == nil {
+			if acc.Profile.Notifications.DigestFrequency != freq {
+				acc.Profile.Notifications.DigestFrequency = freq
+				migrated = true
+			}
+		} else {
+			acc.Profile.Notifications.DigestFrequency = model.DigestRealtime
+			migrated = true
 		}
-		if t.ID == "task-ai-scan" {
-			hasAIScanTask = true
-		}
+		acc.Profile.Notifications.PendingDigestCount = len(acc.PendingDigest)
 	}
-	if !hasAutoRenameTask {
-		loaded.Workspace.ScheduledTasks = append(loaded.Workspace.ScheduledTasks, model.ScheduledTaskInfo{
-			ID:              "task-auto-rename",
-			Name:            "媒体库自动重命名与目录整理",
-			Description:     "扫描存储目录未规范视频与已入库分集，按模板自动重命名视频及同目录外挂字幕",
-			IntervalMinutes: 30,
-			LastRunAt:       "尚未运行",
-			LastResult:      "等待首次执行",
-		})
-		migrated = true
-	}
-	if !hasAIScanTask {
-		loaded.Workspace.ScheduledTasks = append(loaded.Workspace.ScheduledTasks, model.ScheduledTaskInfo{
-			ID:              "task-ai-scan",
-			Name:            "AI 智能扫描路径与影视入库",
-			Description:     "调用已配置的 AI 模型扫描媒体库根目录新增影片与剧集，自动匹配元数据并入库",
-			IntervalMinutes: 60,
-			LastRunAt:       "尚未运行",
-			LastResult:      "等待首次执行",
-		})
+	loaded.Workspace.RssSync.SeenItemsCount = len(loaded.Workspace.RssSync.SeenItems)
+	if ReconcileScheduledTasksLocked(&loaded.Workspace) {
 		migrated = true
 	}
 	svc := &Service{
-		store:     st,
-		hub:       hub,
-		meta:      metadata.NewProvider(),
-		ai:        ai.NewClient(),
-		state:     loaded,
-		startedAt: time.Now(),
+		autoTaskInFlight: make(map[string]bool),
+		taskLastRun:      make(map[string]time.Time),
+		schedNotify:      make(chan struct{}, 1),
+		store:            st,
+		hub:              hub,
+		meta:             metadata.NewProvider(),
+		ai:               ai.NewClient(),
+		state:            loaded,
+		startedAt:        time.Now(),
 	}
+	svc.seedScheduledTaskTimestampsLocked()
 	if migrated {
 		_ = svc.persistLocked()
 	}
@@ -199,6 +198,43 @@ func (s *Service) persistLocked() error {
 	return s.store.Save(s.state)
 }
 
+func (s *Service) primaryUserPrefsLocked() (timezone string, language string) {
+	for _, acc := range s.state.Accounts {
+		if acc.Profile.Role == model.RoleAdmin {
+			tz := strings.TrimSpace(acc.Profile.Timezone)
+			if tz == "" {
+				tz = "Asia/Shanghai"
+			}
+			lang := strings.TrimSpace(acc.Profile.Language)
+			if lang == "" {
+				lang = LocaleZhCN
+			}
+			return tz, lang
+		}
+	}
+	if len(s.state.Accounts) > 0 {
+		tz := strings.TrimSpace(s.state.Accounts[0].Profile.Timezone)
+		if tz == "" {
+			tz = "Asia/Shanghai"
+		}
+		lang := strings.TrimSpace(s.state.Accounts[0].Profile.Language)
+		if lang == "" {
+			lang = LocaleZhCN
+		}
+		return tz, lang
+	}
+	return "Asia/Shanghai", LocaleZhCN
+}
+
+func (s *Service) primaryLocationLocked() (*time.Location, string) {
+	tz, _ := s.primaryUserPrefsLocked()
+	loc, canonical, err := ResolveTimezoneLocation(tz)
+	if err != nil || loc == nil {
+		return time.FixedZone("Asia/Shanghai", 8*3600), "Asia/Shanghai"
+	}
+	return loc, canonical
+}
+
 func (s *Service) broadcastState(eventType string, extra any) {
 	if s.hub == nil {
 		return
@@ -207,41 +243,81 @@ func (s *Service) broadcastState(eventType string, extra any) {
 }
 
 func (s *Service) pushNotificationLocked(category, title, message, seriesID string) {
-	// Respect primary admin notification prefs if configured
-	if len(s.state.Accounts) > 0 {
-		prefs := s.state.Accounts[0].Profile.Notifications
-		switch category {
-		case "grab":
-			if !prefs.OnGrab {
-				return
-			}
-		case "import":
-			if !prefs.OnImport {
-				return
-			}
-		case "upgrade":
-			if !prefs.OnUpgrade {
-				return
-			}
-		case "health":
-			if !prefs.OnHealthIssue {
-				return
-			}
+	now := time.Now()
+	nowLabel := FormatLocalTimestamp(now)
+	nowRFC3339 := now.Format(time.RFC3339)
+
+	if len(s.state.Accounts) == 0 {
+		item := model.NotificationItem{
+			ID:        security.GenerateID("ntf"),
+			Category:  category,
+			Title:     title,
+			Message:   message,
+			SeriesID:  seriesID,
+			Timestamp: nowLabel,
+			Read:      false,
 		}
+		s.state.Workspace.Notifications = append([]model.NotificationItem{item}, s.state.Workspace.Notifications...)
+		if len(s.state.Workspace.Notifications) > 50 {
+			s.state.Workspace.Notifications = s.state.Workspace.Notifications[:50]
+		}
+		return
 	}
 
-	item := model.NotificationItem{
-		ID:        security.GenerateID("ntf"),
-		Category:  category,
-		Title:     title,
-		Message:   message,
-		SeriesID:  seriesID,
-		Timestamp: FormatLocalTimestamp(time.Now()),
-		Read:      false,
-	}
-	s.state.Workspace.Notifications = append([]model.NotificationItem{item}, s.state.Workspace.Notifications...)
-	if len(s.state.Workspace.Notifications) > 50 {
-		s.state.Workspace.Notifications = s.state.Workspace.Notifications[:50]
+	for i := range s.state.Accounts {
+		acc := &s.state.Accounts[i]
+		prefs := acc.Profile.Notifications
+		if !NotificationCategoryEnabled(prefs, category) {
+			continue
+		}
+		freq, err := NormalizeDigestFrequency(prefs.DigestFrequency)
+		if err != nil {
+			freq = model.DigestRealtime
+		}
+
+		loc := LoadAccountTimezone(acc.Profile.Timezone)
+		accLocalNow := now.In(loc)
+		accTimestamp := FormatLocalTimestamp(accLocalNow)
+
+		if freq == model.DigestDaily || freq == model.DigestWeekly {
+			s.appendPendingDigestEventLocked(i, model.DigestBufferedEvent{
+				ID:        security.GenerateID("dge"),
+				Category:  category,
+				Title:     title,
+				Message:   message,
+				SeriesID:  seriesID,
+				Timestamp: accTimestamp,
+			})
+			continue
+		}
+
+		if i == 0 {
+			item := model.NotificationItem{
+				ID:        security.GenerateID("ntf"),
+				Category:  category,
+				Title:     title,
+				Message:   message,
+				SeriesID:  seriesID,
+				Timestamp: accTimestamp,
+				Read:      false,
+			}
+			s.state.Workspace.Notifications = append([]model.NotificationItem{item}, s.state.Workspace.Notifications...)
+		if len(s.state.Workspace.Notifications) > 50 {
+				s.state.Workspace.Notifications = s.state.Workspace.Notifications[:50]
+			}
+		}
+
+		if whURL := strings.TrimSpace(prefs.WebhookURL); whURL != "" {
+			s.dispatchRealtimeWebhookAsync(acc.Profile.ID, whURL, WebhookEventPayload{
+				EventType: category,
+				Frequency: model.DigestRealtime,
+				Title:     title,
+				Message:   message,
+				SeriesID:  seriesID,
+				Timestamp: accTimestamp,
+				SentAt:    nowRFC3339,
+			})
+		}
 	}
 }
 
@@ -256,6 +332,12 @@ type AuthStatusResponse struct {
 
 func sanitizeUserForSession(acc model.UserAccount, currentTokenHash string) model.UserProfile {
 	prof := acc.Profile
+	if freq, err := NormalizeDigestFrequency(prof.Notifications.DigestFrequency); err == nil {
+		prof.Notifications.DigestFrequency = freq
+	} else {
+		prof.Notifications.DigestFrequency = model.DigestRealtime
+	}
+	prof.Notifications.PendingDigestCount = len(acc.PendingDigest)
 	sessions := make([]model.UserSessionDevice, 0, len(prof.Sessions))
 	for _, sess := range prof.Sessions {
 		copySess := sess
@@ -625,11 +707,19 @@ func (s *Service) UpdateProfile(userID, tokenHash string, input UpdateProfileInp
 	if input.Bio != nil {
 		prof.Bio = strings.TrimSpace(*input.Bio)
 	}
-	if input.Timezone != nil && *input.Timezone != "" {
-		prof.Timezone = *input.Timezone
+	if input.Timezone != nil && strings.TrimSpace(*input.Timezone) != "" {
+		_, canonicalTZ, err := ResolveTimezoneLocation(*input.Timezone)
+		if err != nil {
+			return model.UserProfile{}, err
+		}
+		prof.Timezone = canonicalTZ
 	}
-	if input.Language != nil && *input.Language != "" {
-		prof.Language = *input.Language
+	if input.Language != nil && strings.TrimSpace(*input.Language) != "" {
+		normLang, err := NormalizeLocale(*input.Language)
+		if err != nil {
+			return model.UserProfile{}, err
+		}
+		prof.Language = normLang
 	}
 	if input.ThemeMode != nil && *input.ThemeMode != "" {
 		tm := strings.ToLower(strings.TrimSpace(*input.ThemeMode))
@@ -649,7 +739,11 @@ func (s *Service) UpdateProfile(userID, tokenHash string, input UpdateProfileInp
 		prof.DefaultQualityProfileID = *input.DefaultQualityProfileID
 	}
 	if input.Notifications != nil {
-		prof.Notifications = *input.Notifications
+		normNotif, err := NormalizeAndValidateNotificationPrefs(*input.Notifications, prof.Notifications)
+		if err != nil {
+			return model.UserProfile{}, err
+		}
+		prof.Notifications = normNotif
 	}
 
 	if err := s.persistLocked(); err != nil {
@@ -831,14 +925,36 @@ func (s *Service) ResetInstanceAuth() error {
 }
 
 // Member Management (Admin RBAC)
+func maskMemberProfile(acc model.UserAccount) model.UserProfile {
+	p := sanitizeUserForSession(acc, "")
+	if len(p.APIKey) >= 6 {
+		p.APIKey = p.APIKey[:6] + "••••••••"
+	} else if p.APIKey != "" {
+		p.APIKey = "••••••••"
+	}
+	return p
+}
+
+func isValidUserRole(role model.UserRole) bool {
+	return role == model.RoleAdmin || role == model.RoleCurator || role == model.RoleViewer
+}
+
+func (s *Service) countAdminsLocked() int {
+	cnt := 0
+	for _, acc := range s.state.Accounts {
+		if acc.Profile.Role == model.RoleAdmin {
+			cnt++
+		}
+	}
+	return cnt
+}
+
 func (s *Service) ListMembers() []model.UserProfile {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]model.UserProfile, 0, len(s.state.Accounts))
 	for _, acc := range s.state.Accounts {
-		p := sanitizeUserForSession(acc, "")
-		p.APIKey = p.APIKey[:6] + "••••••••"
-		out = append(out, p)
+		out = append(out, maskMemberProfile(acc))
 	}
 	return out
 }
@@ -870,8 +986,10 @@ func (s *Service) CreateMember(input CreateMemberInput) (model.UserProfile, erro
 	if len(input.Password) < 6 {
 		return model.UserProfile{}, fmt.Errorf("%w: 初始密码至少 6 位字符", ErrValidation)
 	}
-	if input.Role != model.RoleAdmin && input.Role != model.RoleCurator && input.Role != model.RoleViewer {
+	if strings.TrimSpace(string(input.Role)) == "" {
 		input.Role = model.RoleViewer
+	} else if !isValidUserRole(input.Role) {
+		return model.UserProfile{}, fmt.Errorf("%w: 不支持的角色权限 %s", ErrValidation, input.Role)
 	}
 	for _, acc := range s.state.Accounts {
 		if strings.EqualFold(acc.Profile.Username, username) || strings.EqualFold(acc.Profile.Email, email) {
@@ -916,14 +1034,150 @@ func (s *Service) CreateMember(input CreateMemberInput) (model.UserProfile, erro
 		},
 		Sessions: []model.UserSessionDevice{},
 	}
-	s.state.Accounts = append(s.state.Accounts, model.UserAccount{
+	acc := model.UserAccount{
 		Profile:      prof,
 		PasswordHash: hash,
-	})
+	}
+	s.state.Accounts = append(s.state.Accounts, acc)
 	if err := s.persistLocked(); err != nil {
 		return model.UserProfile{}, err
 	}
-	return prof, nil
+	return maskMemberProfile(acc), nil
+}
+
+type UpdateMemberInput struct {
+	Role        *model.UserRole `json:"role,omitempty"`
+	DisplayName *string         `json:"displayName,omitempty"`
+	Email       *string         `json:"email,omitempty"`
+}
+
+func (s *Service) UpdateMember(actorID, targetID string, input UpdateMemberInput) (model.UserProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if input.Role == nil && input.DisplayName == nil && input.Email == nil {
+		return model.UserProfile{}, fmt.Errorf("%w: 未提供待更新的成员属性", ErrValidation)
+	}
+
+	idx := -1
+	for i, acc := range s.state.Accounts {
+		if acc.Profile.ID == targetID {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 {
+		return model.UserProfile{}, ErrNotFound
+	}
+
+	prof := &s.state.Accounts[idx].Profile
+	if input.Role != nil {
+		nextRole := model.UserRole(strings.ToLower(strings.TrimSpace(string(*input.Role))))
+		if !isValidUserRole(nextRole) {
+			return model.UserProfile{}, fmt.Errorf("%w: 不支持的角色权限 %s", ErrValidation, *input.Role)
+		}
+		if actorID == targetID && nextRole != model.RoleAdmin {
+			return model.UserProfile{}, fmt.Errorf("%w: 不能降级当前登录管理员自身的权限角色", ErrValidation)
+		}
+		if prof.Role == model.RoleAdmin && nextRole != model.RoleAdmin && s.countAdminsLocked() <= 1 {
+			return model.UserProfile{}, fmt.Errorf("%w: 系统中至少需要保留一名系统管理员", ErrValidation)
+		}
+		prof.Role = nextRole
+	}
+
+	if input.DisplayName != nil {
+		dn := strings.TrimSpace(*input.DisplayName)
+		if dn == "" {
+			return model.UserProfile{}, fmt.Errorf("%w: 显示名称不能为空", ErrValidation)
+		}
+		prof.DisplayName = dn
+		prof.AvatarInitials = DeriveAvatarInitials(dn, prof.Username)
+	}
+
+	if input.Email != nil {
+		em := strings.ToLower(strings.TrimSpace(*input.Email))
+		if !emailPattern.MatchString(em) {
+			return model.UserProfile{}, fmt.Errorf("%w: 请输入有效邮箱地址", ErrValidation)
+		}
+		for i, other := range s.state.Accounts {
+			if i != idx && strings.EqualFold(other.Profile.Email, em) {
+				return model.UserProfile{}, fmt.Errorf("%w: 该邮箱已被其他成员账号使用", ErrValidation)
+			}
+		}
+		prof.Email = em
+	}
+
+	if err := s.persistLocked(); err != nil {
+		return model.UserProfile{}, err
+	}
+	return maskMemberProfile(s.state.Accounts[idx]), nil
+}
+
+type ResetMemberPasswordInput struct {
+	NewPassword     string `json:"newPassword"`
+	ConfirmPassword string `json:"confirmPassword"`
+	RevokeSessions  *bool  `json:"revokeSessions,omitempty"`
+	ResetTotp       bool   `json:"resetTotp,omitempty"`
+}
+
+func (s *Service) ResetMemberPassword(actorID, actorTokenHash, targetID string, input ResetMemberPasswordInput) (model.UserProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := -1
+	for i, acc := range s.state.Accounts {
+		if acc.Profile.ID == targetID {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 {
+		return model.UserProfile{}, ErrNotFound
+	}
+
+	if len(input.NewPassword) < 6 {
+		return model.UserProfile{}, fmt.Errorf("%w: 新密码长度至少为 6 位字符", ErrValidation)
+	}
+	if input.NewPassword != input.ConfirmPassword {
+		return model.UserProfile{}, fmt.Errorf("%w: 两次输入的新密码不一致", ErrValidation)
+	}
+
+	hash, err := security.HashPassword(input.NewPassword)
+	if err != nil {
+		return model.UserProfile{}, err
+	}
+
+	target := &s.state.Accounts[idx]
+	target.PasswordHash = hash
+
+	revoke := true
+	if input.RevokeSessions != nil {
+		revoke = *input.RevokeSessions
+	}
+	if revoke {
+		if actorID == targetID && actorTokenHash != "" {
+			kept := make([]model.UserSessionDevice, 0, 1)
+			for _, sess := range target.Profile.Sessions {
+				if sess.TokenHash == actorTokenHash {
+					kept = append(kept, sess)
+				}
+			}
+			target.Profile.Sessions = kept
+		} else {
+			target.Profile.Sessions = []model.UserSessionDevice{}
+		}
+	}
+
+	if input.ResetTotp {
+		target.TotpSecret = ""
+		target.PendingTotpSecret = ""
+		target.Profile.TwoFactorEnabled = false
+	}
+
+	if err := s.persistLocked(); err != nil {
+		return model.UserProfile{}, err
+	}
+	return maskMemberProfile(*target), nil
 }
 
 func (s *Service) DeleteMember(actorID, targetID string) error {
@@ -957,26 +1211,78 @@ type FullBootstrapPayload struct {
 	SystemStatus model.SystemStatus      `json:"systemStatus"`
 }
 
+func cloneWorkspaceSnapshotForRead(src model.WorkspaceSnapshot) model.WorkspaceSnapshot {
+	ws := src
+	ws.QualityProfiles = append([]model.QualityProfile(nil), src.QualityProfiles...)
+	ws.Indexers = append([]model.Indexer(nil), src.Indexers...)
+	ws.DownloadClients = append([]model.DownloadClient(nil), src.DownloadClients...)
+	ws.RootFolders = append([]model.RootFolder(nil), src.RootFolders...)
+	ws.Queue = append([]model.QueueItem(nil), src.Queue...)
+	ws.History = append([]model.HistoryRecord(nil), src.History...)
+	ws.Blocklist = append([]model.BlocklistItem(nil), src.Blocklist...)
+	ws.Catalog = append([]model.CatalogSeriesItem(nil), src.Catalog...)
+	ws.Notifications = append([]model.NotificationItem(nil), src.Notifications...)
+	ws.ScheduledTasks = append([]model.ScheduledTaskInfo(nil), src.ScheduledTasks...)
+	if len(src.Series) > 0 {
+		ws.Series = make([]model.Series, len(src.Series))
+		for i, ser := range src.Series {
+			serCopy := ser
+			if len(ser.Seasons) > 0 {
+				serCopy.Seasons = make([]model.Season, len(ser.Seasons))
+				for j, sea := range ser.Seasons {
+					seaCopy := sea
+					seaCopy.Episodes = append([]model.Episode(nil), sea.Episodes...)
+					serCopy.Seasons[j] = seaCopy
+				}
+			}
+			ws.Series[i] = serCopy
+		}
+	} else {
+		ws.Series = []model.Series{}
+	}
+	ws.RssSync.SeenItemsCount = len(src.RssSync.SeenItems)
+	ws.RssSync.SeenItems = nil
+	if len(src.RssSync.Cursors) > 0 {
+		cursors := make(map[string]model.RssIndexerCursor, len(src.RssSync.Cursors))
+		for k, v := range src.RssSync.Cursors {
+			cursors[k] = v
+		}
+		ws.RssSync.Cursors = cursors
+	}
+	if src.RssSync.LastReport != nil {
+		repCopy := *src.RssSync.LastReport
+		repCopy.GrabbedItems = append([]model.RssGrabbedItemSummary(nil), src.RssSync.LastReport.GrabbedItems...)
+		repCopy.IndexerSummaries = append([]model.RssIndexerSyncSummary(nil), src.RssSync.LastReport.IndexerSummaries...)
+		ws.RssSync.LastReport = &repCopy
+	}
+	return ws
+}
+
 func (s *Service) GetBootstrapPayload() FullBootstrapPayload {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	ws := cloneWorkspaceSnapshotForRead(s.state.Workspace)
+	sys := s.buildSystemStatusLocked()
+	sys.ScheduledTasks = ws.ScheduledTasks
 	return FullBootstrapPayload{
-		Workspace:    s.state.Workspace,
-		SystemStatus: s.buildSystemStatusLocked(),
+		Workspace:    ws,
+		SystemStatus: sys,
 	}
 }
 
 func (s *Service) buildSystemStatusLocked() model.SystemStatus {
+	loc, _ := s.primaryLocationLocked()
+	tasksCopy := append([]model.ScheduledTaskInfo(nil), s.state.Workspace.ScheduledTasks...)
 	return model.SystemStatus{
 		Version:        "2.4.0",
 		GoVersion:      runtime.Version(),
 		StorageEngine:  s.store.EngineName(),
 		DatabasePath:   s.store.Path(),
 		UptimeSeconds:  int64(time.Since(s.startedAt).Seconds()),
-		StartedAt:      FormatLocalTimestamp(s.startedAt),
-		ServerTime:     FormatLocalTimestamp(time.Now()),
-		HealthChecks:   ComputeHealthChecks(s.state.Workspace),
-		ScheduledTasks: s.state.Workspace.ScheduledTasks,
+		StartedAt:      FormatLocalTimestamp(s.startedAt.In(loc)),
+		ServerTime:     FormatLocalTimestamp(time.Now().In(loc)),
+		HealthChecks:   ComputeHealthChecksWithStore(s.state.Workspace, s.store.Path()),
+		ScheduledTasks: tasksCopy,
 	}
 }
 
@@ -1187,6 +1493,9 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 	}
 
 	s.state.Workspace.Series = append([]model.Series{created}, s.state.Workspace.Series...)
+	if created.Monitored {
+		s.bumpRssLibraryMonitorVersionLocked()
+	}
 
 	if s.state.Workspace.Naming.RenameEpisodes && s.state.Workspace.Naming.AutoRenameOnScan {
 		s.executeRenameLocked(map[string]bool{seriesID: true}, nil, nil, true, false, "新增剧集目录自动识别重命名")
@@ -1278,14 +1587,19 @@ func (s *Service) UpdateSeries(seriesID string, input UpdateSeriesInput) (model.
 		if input.Status != nil && *input.Status != "" {
 			ser.Status = *input.Status
 		}
+		rssMatchRelevantChanged := pathRelevantChanged
 		if input.SeriesType != nil && *input.SeriesType != "" {
 			if ser.SeriesType != *input.SeriesType {
 				ser.SeriesType = *input.SeriesType
 				pathRelevantChanged = true
+				rssMatchRelevantChanged = true
 			}
 		}
 		if input.QualityProfileID != nil && *input.QualityProfileID != "" {
-			ser.QualityProfileID = *input.QualityProfileID
+			if ser.QualityProfileID != *input.QualityProfileID {
+				ser.QualityProfileID = *input.QualityProfileID
+				rssMatchRelevantChanged = true
+			}
 		}
 		if input.RootFolder != nil && *input.RootFolder != "" {
 			if ser.RootFolder != *input.RootFolder {
@@ -1294,7 +1608,13 @@ func (s *Service) UpdateSeries(seriesID string, input UpdateSeriesInput) (model.
 			}
 		}
 		if input.Monitored != nil {
+			if !ser.Monitored && *input.Monitored {
+				rssMatchRelevantChanged = true
+			}
 			ser.Monitored = *input.Monitored
+		}
+		if ser.Monitored && rssMatchRelevantChanged {
+			s.bumpRssLibraryMonitorVersionLocked()
 		}
 		if input.Overview != nil {
 			ser.Overview = strings.TrimSpace(*input.Overview)
@@ -1354,47 +1674,155 @@ type MassEditSeriesInput struct {
 	QualityProfileID string   `json:"qualityProfileId,omitempty"`
 	RootFolder       string   `json:"rootFolder,omitempty"`
 	Delete           bool     `json:"delete,omitempty"`
+	DeleteFiles      *bool    `json:"deleteFiles,omitempty"`
+}
+
+func sumSeriesDownloadedSizeGB(ser model.Series) float64 {
+	var total float64
+	for _, sea := range ser.Seasons {
+		for _, ep := range sea.Episodes {
+			if ep.Status == model.EpisodeDownloaded && ep.SizeGB > 0 {
+				total += ep.SizeGB
+			}
+		}
+	}
+	return total
+}
+
+func formatSeriesDeletedHistoryDetail(deleteFiles bool, stats DeleteMediaStats) string {
+	if !deleteFiles {
+		return "已从剧集库移除剧集记录（保留磁盘物理文件）"
+	}
+	if stats.DeletedFiles > 0 || stats.DeletedDirs > 0 {
+		parts := make([]string, 0, 3)
+		if stats.DeletedFiles > 0 {
+			parts = append(parts, fmt.Sprintf("删除 %d 个视频文件", stats.DeletedFiles))
+		}
+		if stats.DeletedSidecars > 0 {
+			parts = append(parts, fmt.Sprintf("%d 个外挂字幕/NFO", stats.DeletedSidecars))
+		}
+		if stats.DeletedDirs > 0 {
+			parts = append(parts, fmt.Sprintf("清理 %d 个剧集/分季目录", stats.DeletedDirs))
+		}
+		return "已从剧集库移除并同步清理磁盘物理文件（" + strings.Join(parts, "，") + "）"
+	}
+	return "已从剧集库移除（磁盘无已入库物理文件）"
 }
 
 func (s *Service) MassEditSeries(input MassEditSeriesInput) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	affected, _, err := s.MassEditSeriesEx(input)
+	return affected, err
+}
 
+func (s *Service) MassEditSeriesEx(input MassEditSeriesInput) (int, DeleteMediaStats, error) {
+	s.mu.Lock()
+
+	var stats DeleteMediaStats
 	if len(input.SeriesIDs) == 0 {
-		return 0, fmt.Errorf("%w: 请至少选择一部剧集", ErrValidation)
+		s.mu.Unlock()
+		return 0, stats, fmt.Errorf("%w: 请至少选择一部剧集", ErrValidation)
 	}
 	idSet := make(map[string]bool, len(input.SeriesIDs))
 	for _, id := range input.SeriesIDs {
 		idSet[id] = true
 	}
 
+	var cleanups []*postImportClientCleanup
 	affected := 0
 	if input.Delete {
+		deleteFiles := true
+		if input.DeleteFiles != nil {
+			deleteFiles = *input.DeleteFiles
+		}
+
+		deletedSeries := make([]model.Series, 0, len(input.SeriesIDs))
 		nextSeries := make([]model.Series, 0, len(s.state.Workspace.Series))
 		for _, ser := range s.state.Workspace.Series {
 			if idSet[ser.ID] {
+				deletedSeries = append(deletedSeries, ser)
 				affected++
 				continue
 			}
 			nextSeries = append(nextSeries, ser)
 		}
+
+		if deleteFiles && len(deletedSeries) > 0 {
+			delStats, delErr := s.deleteSeriesPhysicalFilesLocked(deletedSeries, nextSeries)
+			if delErr != nil {
+				s.mu.Unlock()
+				return 0, delStats, delErr
+			}
+			stats = delStats
+		}
+
 		nextQueue := make([]model.QueueItem, 0, len(s.state.Workspace.Queue))
 		for _, q := range s.state.Workspace.Queue {
 			if !idSet[q.SeriesID] {
 				nextQueue = append(nextQueue, q)
+				continue
+			}
+			if q.ExternalID != "" || q.InfoHash != "" {
+				if dc, ok := resolveClientForQueueItem(s.state.Workspace.DownloadClients, q); ok && dc.Enabled {
+					cleanups = append(cleanups, &postImportClientCleanup{
+						client:      dc,
+						externalID:  q.ExternalID,
+						infoHash:    q.InfoHash,
+						deleteFiles: deleteFiles || dc.RemoveFailedDownloads || q.Status != "completed",
+					})
+				}
 			}
 		}
+
 		s.state.Workspace.Series = nextSeries
 		s.state.Workspace.Queue = nextQueue
+
+		if deleteFiles {
+			for _, ser := range deletedSeries {
+				reclaim := sumSeriesDownloadedSizeGB(ser)
+				if reclaim <= 0 {
+					continue
+				}
+				for rfIdx := range s.state.Workspace.RootFolders {
+					if s.state.Workspace.RootFolders[rfIdx].Path == ser.RootFolder && s.state.Workspace.RootFolders[rfIdx].IsSimulated {
+						s.state.Workspace.RootFolders[rfIdx].FreeSpaceGB = math.Round((s.state.Workspace.RootFolders[rfIdx].FreeSpaceGB+reclaim)*100) / 100
+					}
+				}
+			}
+		}
+		for i := range s.state.Workspace.RootFolders {
+			s.state.Workspace.RootFolders[i] = ProbeRootFolder(s.state.Workspace.RootFolders[i], s.state.Workspace.Series)
+		}
+
+		nowLabel := FormatLocalTimestamp(time.Now())
+		detail := formatSeriesDeletedHistoryDetail(deleteFiles, stats)
+		for _, ser := range deletedSeries {
+			hist := model.HistoryRecord{
+				ID:          security.GenerateID("hist"),
+				SeriesID:    ser.ID,
+				SeriesTitle: ser.Title,
+				EventType:   model.HistoryDeleted,
+				SourceTitle: ser.RootFolder,
+				Timestamp:   nowLabel,
+				Details:     detail,
+			}
+			s.state.Workspace.History = append([]model.HistoryRecord{hist}, s.state.Workspace.History...)
+		}
 	} else {
+		rssBump := false
 		for i := range s.state.Workspace.Series {
 			if !idSet[s.state.Workspace.Series[i].ID] {
 				continue
 			}
 			if input.Monitored != nil {
+				if !s.state.Workspace.Series[i].Monitored && *input.Monitored {
+					rssBump = true
+				}
 				s.state.Workspace.Series[i].Monitored = *input.Monitored
 			}
 			if input.QualityProfileID != "" {
+				if s.state.Workspace.Series[i].QualityProfileID != input.QualityProfileID {
+					rssBump = true
+				}
 				s.state.Workspace.Series[i].QualityProfileID = input.QualityProfileID
 			}
 			if input.RootFolder != "" {
@@ -1402,49 +1830,126 @@ func (s *Service) MassEditSeries(input MassEditSeriesInput) (int, error) {
 			}
 			affected++
 		}
+		if rssBump {
+			s.bumpRssLibraryMonitorVersionLocked()
+		}
 		if input.RootFolder != "" && s.state.Workspace.Naming.RenameEpisodes && s.state.Workspace.Naming.AutoRenameOnUpdate {
 			s.executeRenameLocked(idSet, nil, nil, false, false, "批量变更根目录自动重命名")
 		}
 	}
 
 	if err := s.persistLocked(); err != nil {
-		return 0, err
+		s.mu.Unlock()
+		return 0, stats, err
 	}
-	s.broadcastState("workspace_updated", map[string]any{"massEdit": affected})
-	return affected, nil
+	s.mu.Unlock()
+
+	for _, c := range cleanups {
+		c.run()
+	}
+
+	s.broadcastState("workspace_updated", map[string]any{
+		"massEdit":     affected,
+		"deletedFiles": stats.DeletedFiles,
+	})
+	return affected, stats, nil
 }
 
 func (s *Service) DeleteSeries(seriesID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	_, err := s.DeleteSeriesWithOptions(seriesID, true)
+	return err
+}
 
+func (s *Service) DeleteSeriesWithOptions(seriesID string, deleteFiles bool) (DeleteMediaStats, error) {
+	s.mu.Lock()
+
+	var stats DeleteMediaStats
+	var targetSer model.Series
 	found := false
 	next := make([]model.Series, 0, len(s.state.Workspace.Series))
 	for _, ser := range s.state.Workspace.Series {
 		if ser.ID == seriesID {
 			found = true
+			targetSer = ser
 			continue
 		}
 		next = append(next, ser)
 	}
 	if !found {
-		return ErrNotFound
+		s.mu.Unlock()
+		return stats, ErrNotFound
 	}
-	s.state.Workspace.Series = next
 
+	if deleteFiles {
+		delStats, err := s.deleteSeriesPhysicalFilesLocked([]model.Series{targetSer}, next)
+		if err != nil {
+			s.mu.Unlock()
+			return delStats, err
+		}
+		stats = delStats
+	}
+
+	var cleanups []*postImportClientCleanup
 	nextQ := make([]model.QueueItem, 0, len(s.state.Workspace.Queue))
 	for _, q := range s.state.Workspace.Queue {
 		if q.SeriesID != seriesID {
 			nextQ = append(nextQ, q)
+			continue
+		}
+		if q.ExternalID != "" || q.InfoHash != "" {
+			if dc, ok := resolveClientForQueueItem(s.state.Workspace.DownloadClients, q); ok && dc.Enabled {
+				cleanups = append(cleanups, &postImportClientCleanup{
+					client:      dc,
+					externalID:  q.ExternalID,
+					infoHash:    q.InfoHash,
+					deleteFiles: deleteFiles || dc.RemoveFailedDownloads || q.Status != "completed",
+				})
+			}
 		}
 	}
+
+	s.state.Workspace.Series = next
 	s.state.Workspace.Queue = nextQ
 
-	if err := s.persistLocked(); err != nil {
-		return err
+	if deleteFiles {
+		if reclaim := sumSeriesDownloadedSizeGB(targetSer); reclaim > 0 {
+			for rfIdx := range s.state.Workspace.RootFolders {
+				if s.state.Workspace.RootFolders[rfIdx].Path == targetSer.RootFolder && s.state.Workspace.RootFolders[rfIdx].IsSimulated {
+					s.state.Workspace.RootFolders[rfIdx].FreeSpaceGB = math.Round((s.state.Workspace.RootFolders[rfIdx].FreeSpaceGB+reclaim)*100) / 100
+				}
+			}
+		}
 	}
-	s.broadcastState("workspace_updated", map[string]any{"deletedSeriesId": seriesID})
-	return nil
+	for i := range s.state.Workspace.RootFolders {
+		s.state.Workspace.RootFolders[i] = ProbeRootFolder(s.state.Workspace.RootFolders[i], s.state.Workspace.Series)
+	}
+
+	hist := model.HistoryRecord{
+		ID:          security.GenerateID("hist"),
+		SeriesID:    targetSer.ID,
+		SeriesTitle: targetSer.Title,
+		EventType:   model.HistoryDeleted,
+		SourceTitle: targetSer.RootFolder,
+		Timestamp:   FormatLocalTimestamp(time.Now()),
+		Details:     formatSeriesDeletedHistoryDetail(deleteFiles, stats),
+	}
+	s.state.Workspace.History = append([]model.HistoryRecord{hist}, s.state.Workspace.History...)
+
+	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
+		return stats, err
+	}
+	s.mu.Unlock()
+
+	for _, c := range cleanups {
+		c.run()
+	}
+
+	s.broadcastState("workspace_updated", map[string]any{
+		"deletedSeriesId": seriesID,
+		"deletedFiles":    stats.DeletedFiles,
+	})
+	return stats, nil
 }
 
 func (s *Service) ToggleSeriesMonitor(seriesID string) (model.Series, error) {
@@ -1453,6 +1958,9 @@ func (s *Service) ToggleSeriesMonitor(seriesID string) (model.Series, error) {
 	for i := range s.state.Workspace.Series {
 		if s.state.Workspace.Series[i].ID == seriesID {
 			s.state.Workspace.Series[i].Monitored = !s.state.Workspace.Series[i].Monitored
+			if s.state.Workspace.Series[i].Monitored {
+				s.bumpRssLibraryMonitorVersionLocked()
+			}
 			if err := s.persistLocked(); err != nil {
 				return model.Series{}, err
 			}
@@ -1478,6 +1986,9 @@ func (s *Service) ToggleSeasonMonitor(seriesID string, seasonNumber int) (model.
 				for k := range season.Episodes {
 					season.Episodes[k].Monitored = next
 				}
+				if next {
+					s.bumpRssLibraryMonitorVersionLocked()
+				}
 				if err := s.persistLocked(); err != nil {
 					return model.Series{}, err
 				}
@@ -1501,6 +2012,9 @@ func (s *Service) ToggleEpisodeMonitor(seriesID, episodeID string) (model.Series
 				ep := &s.state.Workspace.Series[i].Seasons[j].Episodes[k]
 				if ep.ID == episodeID {
 					ep.Monitored = !ep.Monitored
+					if ep.Monitored {
+						s.bumpRssLibraryMonitorVersionLocked()
+					}
 					if err := s.persistLocked(); err != nil {
 						return model.Series{}, err
 					}
@@ -1513,10 +2027,47 @@ func (s *Service) ToggleEpisodeMonitor(seriesID, episodeID string) (model.Series
 	return model.Series{}, ErrNotFound
 }
 
-// DeleteEpisodeFile removes the imported media file state of an episode and marks it as missing.
+// DeleteEpisodeFile removes the physical media file (plus matching sidecars) of an episode from disk and marks it as missing.
 func (s *Service) DeleteEpisodeFile(seriesID, episodeID string) (model.Series, error) {
+	ser, _, err := s.DeleteEpisodeFileEx(seriesID, episodeID)
+	return ser, err
+}
+
+// DeleteEpisodeFileEx deletes the physical episode video file & sidecars on disk, prunes empty season folders, and resets episode state to missing.
+func (s *Service) DeleteEpisodeFileEx(seriesID, episodeID string) (model.Series, DeleteMediaStats, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	var stats DeleteMediaStats
+
+	stillReferencedFiles := make(map[string]bool)
+	mountedRoots := make(map[string]bool, len(s.state.Workspace.RootFolders)+len(s.state.Workspace.Series))
+	protectedRoots := make(map[string]bool, len(s.state.Workspace.RootFolders)+len(s.state.Workspace.Series))
+
+	for _, rf := range s.state.Workspace.RootFolders {
+		if clean := filepath.Clean(strings.TrimSpace(rf.Path)); clean != "" && strings.HasPrefix(clean, "/") {
+			mountedRoots[clean] = true
+			protectedRoots[clean] = true
+		}
+	}
+	for _, otherSer := range s.state.Workspace.Series {
+		if rawRoot := strings.TrimSpace(otherSer.RootFolder); rawRoot != "" && strings.HasPrefix(rawRoot, "/") {
+			cleanRoot := filepath.Clean(rawRoot)
+			mountedRoots[cleanRoot] = true
+			protectedRoots[cleanRoot] = true
+		}
+		for _, sea := range otherSer.Seasons {
+			for _, otherEp := range sea.Episodes {
+				if otherSer.ID == seriesID && otherEp.ID == episodeID {
+					continue
+				}
+				if rawFP := strings.TrimSpace(otherEp.FilePath); rawFP != "" && strings.HasPrefix(rawFP, "/") {
+					stillReferencedFiles[filepath.Clean(rawFP)] = true
+				}
+			}
+		}
+	}
+
 	for i := range s.state.Workspace.Series {
 		if s.state.Workspace.Series[i].ID != seriesID {
 			continue
@@ -1530,20 +2081,54 @@ func (s *Service) DeleteEpisodeFile(seriesID, episodeID string) (model.Series, e
 				}
 				oldSize := ep.SizeGB
 				oldQuality := ep.Quality
-				oldPath := ep.FilePath
+				oldPath := strings.TrimSpace(ep.FilePath)
 
+				delStats, sharedWithOther, fileExisted, delErr := s.deleteSingleEpisodePhysicalFileLocked(
+					oldPath,
+					ser.RootFolder,
+					stillReferencedFiles,
+					protectedRoots,
+					mountedRoots,
+				)
+				if delErr != nil {
+					return model.Series{}, delStats, delErr
+				}
+				stats = delStats
+
+				nowLabel := FormatLocalTimestamp(time.Now())
 				ep.Status = model.EpisodeMissing
 				ep.Quality = ""
 				ep.SizeGB = 0
 				ep.ReleaseGroup = ""
 				ep.FilePath = ""
 				ep.ManualInPlace = false
+				ser.LastRefreshedAt = nowLabel
+				if ser.Monitored && ep.Monitored {
+					s.bumpRssLibraryMonitorVersionLocked()
+				}
 
-				// Reclaim simulated root folder disk space if virtual
-				for rfIdx := range s.state.Workspace.RootFolders {
-					if s.state.Workspace.RootFolders[rfIdx].Path == ser.RootFolder && s.state.Workspace.RootFolders[rfIdx].IsSimulated {
-						s.state.Workspace.RootFolders[rfIdx].FreeSpaceGB = math.Round((s.state.Workspace.RootFolders[rfIdx].FreeSpaceGB+oldSize)*100) / 100
+				// Reclaim simulated root folder disk space if virtual, and refresh real Statfs disk capacity
+				if !sharedWithOther && oldSize > 0 {
+					for rfIdx := range s.state.Workspace.RootFolders {
+						if s.state.Workspace.RootFolders[rfIdx].Path == ser.RootFolder && s.state.Workspace.RootFolders[rfIdx].IsSimulated {
+							s.state.Workspace.RootFolders[rfIdx].FreeSpaceGB = math.Round((s.state.Workspace.RootFolders[rfIdx].FreeSpaceGB+oldSize)*100) / 100
+						}
 					}
+				}
+				for rfIdx := range s.state.Workspace.RootFolders {
+					s.state.Workspace.RootFolders[rfIdx] = ProbeRootFolder(s.state.Workspace.RootFolders[rfIdx], s.state.Workspace.Series)
+				}
+
+				details := "已移除分集入库记录，状态重置为缺失"
+				switch {
+				case stats.DeletedFiles > 0 && stats.DeletedSidecars > 0:
+					details = fmt.Sprintf("已从磁盘删除分集物理视频文件（同步删除 %d 个外挂字幕/NFO），状态重置为缺失", stats.DeletedSidecars)
+				case stats.DeletedFiles > 0:
+					details = "已从磁盘删除分集物理视频文件，状态重置为缺失"
+				case sharedWithOther:
+					details = "该物理视频文件仍被其他分集共用，已解除本集关联并重置为缺失"
+				case !fileExisted && oldPath != "":
+					details = "原磁盘物理文件已不存在，已清理入库记录并重置为缺失"
 				}
 
 				hist := model.HistoryRecord{
@@ -1556,20 +2141,23 @@ func (s *Service) DeleteEpisodeFile(seriesID, episodeID string) (model.Series, e
 					EventType:     model.HistoryDeleted,
 					Quality:       oldQuality,
 					SourceTitle:   oldPath,
-					Timestamp:     FormatLocalTimestamp(time.Now()),
-					Details:       "已从媒体库移除本地分集文件，状态重置为缺失",
+					Timestamp:     nowLabel,
+					Details:       details,
 				}
 				s.state.Workspace.History = append([]model.HistoryRecord{hist}, s.state.Workspace.History...)
 
 				if err := s.persistLocked(); err != nil {
-					return model.Series{}, err
+					return model.Series{}, stats, err
 				}
-				s.broadcastState("workspace_updated", nil)
-				return *ser, nil
+				s.broadcastState("workspace_updated", map[string]any{
+					"deletedEpisodeFile": episodeID,
+					"deletedFiles":       stats.DeletedFiles,
+				})
+				return *ser, stats, nil
 			}
 		}
 	}
-	return model.Series{}, ErrNotFound
+	return model.Series{}, stats, ErrNotFound
 }
 
 // RefreshSeriesMetadata syncs external TMDB/Douban metadata when linked, flips aired upcoming episodes to missing, normalizes file paths, and updates timestamp.
@@ -1610,8 +2198,10 @@ func (s *Service) RefreshSeriesMetadata(seriesID string) (updatedEpisodes int, e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	today := FormatTodayISO(time.Now())
-	nowLabel := FormatLocalTimestamp(time.Now())
+	loc, canonicalTZ := s.primaryLocationLocked()
+	nowInTZ := time.Now().In(loc)
+	today := FormatTodayISO(nowInTZ)
+	nowLabel := FormatLocalTimestamp(nowInTZ)
 	found := false
 
 	for i := range s.state.Workspace.Series {
@@ -1627,9 +2217,15 @@ func (s *Service) RefreshSeriesMetadata(seriesID string) (updatedEpisodes int, e
 		for j := range ser.Seasons {
 			for k := range ser.Seasons[j].Episodes {
 				ep := &ser.Seasons[j].Episodes[k]
-				if ep.Status == model.EpisodeUpcoming && ep.AirDate != "" && ep.AirDate <= today {
-					ep.Status = model.EpisodeMissing
-					updatedEpisodes++
+				if ep.Status == model.EpisodeUpcoming && ep.AirDate != "" {
+					aired := ep.AirDate <= today
+					if slot, ok := ConvertEpisodeAirSlot(*ser, *ep, canonicalTZ); ok {
+						aired = slot.LocalDateISO <= today
+					}
+					if aired {
+						ep.Status = model.EpisodeMissing
+						updatedEpisodes++
+					}
 				}
 				if ep.Status == model.EpisodeDownloaded && ep.FilePath == "" {
 					grp := ep.ReleaseGroup
@@ -1958,6 +2554,8 @@ func (s *Service) grabReleaseLocked(
 		InfoHash:         infoHash,
 		MagnetURL:        strings.TrimSpace(rel.MagnetURL),
 		DownloadURL:      strings.TrimSpace(rel.DownloadURL),
+		ClientTaskName:   strings.TrimSpace(submitted.Name),
+		TaskFiles:        append([]string(nil), submitted.Files...),
 		ContentPath:      strings.TrimSpace(submitted.ContentPath),
 		SavePath:         strings.TrimSpace(submitted.SavePath),
 		ClientState:      strings.TrimSpace(submitted.ClientState),
@@ -2435,6 +3033,155 @@ func (c *postImportClientCleanup) run() {
 	_ = RemoveDownloadTask(ctx, c.client, c.externalID, c.infoHash, c.deleteFiles)
 }
 
+func (s *Service) buildDownloadResolveContextLocked(dc model.DownloadClient, item model.QueueItem, allowSharedFallback bool) DownloadResolveContext {
+	naming, _ := NormalizeNamingConfig(s.state.Workspace.Naming, false)
+
+	seenRoots := make(map[string]bool)
+	roots := make([]string, 0, len(s.state.Workspace.RootFolders)+4)
+	addRoot := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || !strings.HasPrefix(trimmed, "/") {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if clean != "" && clean != "." && !seenRoots[clean] {
+			seenRoots[clean] = true
+			roots = append(roots, clean)
+		}
+	}
+	for _, rf := range s.state.Workspace.RootFolders {
+		addRoot(rf.Path)
+	}
+	for _, ser := range s.state.Workspace.Series {
+		addRoot(ser.RootFolder)
+	}
+
+	downloadRoots := make(map[string]bool)
+	for _, rawDL := range []string{item.SavePath, dc.SavePath, dc.LocalPath} {
+		if mapped := MapDownloadClientPath(dc, rawDL); mapped != "" && mapped != "/" {
+			downloadRoots[filepath.Clean(mapped)] = true
+		}
+	}
+
+	seenProtected := make(map[string]bool)
+	protected := make([]string, 0, len(s.state.Workspace.Series)*2)
+	addProtected := func(dir string) {
+		clean := filepath.Clean(strings.TrimSpace(dir))
+		if clean == "" || clean == "." || clean == "/" || seenRoots[clean] || downloadRoots[clean] || seenProtected[clean] {
+			return
+		}
+		seenProtected[clean] = true
+		protected = append(protected, clean)
+	}
+
+	bound := make(map[string]string)
+	for _, ser := range s.state.Workspace.Series {
+		for _, candDir := range candidateDedicatedSeriesDirs(ser, naming) {
+			addProtected(candDir)
+		}
+		for _, sea := range ser.Seasons {
+			for _, otherEp := range sea.Episodes {
+				rawFP := strings.TrimSpace(otherEp.FilePath)
+				if otherEp.Status != model.EpisodeDownloaded || rawFP == "" || !strings.HasPrefix(rawFP, "/") {
+					continue
+				}
+				cleanFP := filepath.Clean(rawFP)
+				bound[cleanFP] = otherEp.ID
+				epDir := filepath.Dir(cleanFP)
+				if isPathInsideAnyDirList(epDir, roots) {
+					addProtected(epDir)
+				}
+			}
+		}
+	}
+
+	return DownloadResolveContext{
+		LibraryRoots:            roots,
+		ProtectedSeriesDirs:     protected,
+		BoundEpisodeFiles:       bound,
+		AllowSharedSaveFallback: allowSharedFallback,
+	}
+}
+
+// resolveEpisodeImportDestination builds the target library path for a newly downloaded episode.
+// If the series already has in-place bound episodes organized in a dedicated series/season folder under ser.RootFolder
+// (e.g. /media/动漫/F/FX战士久留美(2026)/Season 01 when RootFolder is /media), it archives new episodes into that
+// existing series directory instead of splitting the series across two folders.
+func resolveEpisodeImportDestination(
+	ser model.Series,
+	ep model.Episode,
+	qual model.QualityTier,
+	grp string,
+	srcBaseName string,
+	srcExt string,
+	naming model.MediaNamingConfig,
+) (folderPath string, fileName string, dstFullPath string) {
+	folderPath, fileName, dstFullPath = BuildEpisodeFilePathWithExt(
+		ser,
+		ep,
+		qual,
+		grp,
+		srcBaseName,
+		srcExt,
+		naming,
+	)
+
+	rawRoot := strings.TrimSpace(ser.RootFolder)
+	if rawRoot == "" || !strings.HasPrefix(rawRoot, "/") {
+		return folderPath, fileName, dstFullPath
+	}
+	cleanRoot := filepath.Clean(rawRoot)
+
+	// 1. Check same-season existing in-place bound episodes inside ser.RootFolder
+	for _, sea := range ser.Seasons {
+		if sea.SeasonNumber != ep.SeasonNumber {
+			continue
+		}
+		for _, other := range sea.Episodes {
+			if other.ID == ep.ID || other.Status != model.EpisodeDownloaded || !other.ManualInPlace || strings.TrimSpace(other.FilePath) == "" {
+				continue
+			}
+			epDir := filepath.Dir(filepath.Clean(strings.TrimSpace(other.FilePath)))
+			if epDir == cleanRoot || !strings.HasPrefix(epDir, cleanRoot+string(os.PathSeparator)) {
+				continue
+			}
+			if st, err := os.Stat(epDir); err != nil || !st.IsDir() {
+				continue
+			}
+			parentDir := filepath.Dir(epDir)
+			dirSeason, isSeasonDir := inferSeasonFromDir(epDir)
+			if (isSeasonDir && dirSeason == ep.SeasonNumber && filenameMatchesSeriesTitle(filepath.Base(parentDir), ser)) ||
+				filenameMatchesSeriesTitle(filepath.Base(epDir), ser) {
+				return epDir, fileName, filepath.Join(epDir, fileName)
+			}
+		}
+	}
+
+	// 2. Check other-season existing in-place bound episodes inside ser.RootFolder to anchor the series folder
+	seasonDirName := FormatSeasonFolder(naming.SeasonFolderFormat, ep.SeasonNumber, naming.ReplaceIllegalCharacters)
+	for _, sea := range ser.Seasons {
+		for _, other := range sea.Episodes {
+			if other.Status != model.EpisodeDownloaded || !other.ManualInPlace || strings.TrimSpace(other.FilePath) == "" {
+				continue
+			}
+			epDir := filepath.Dir(filepath.Clean(strings.TrimSpace(other.FilePath)))
+			if _, isSeasonDir := inferSeasonFromDir(epDir); !isSeasonDir {
+				continue
+			}
+			seriesDirOnDisk := filepath.Dir(epDir)
+			if seriesDirOnDisk == cleanRoot || !strings.HasPrefix(seriesDirOnDisk, cleanRoot+string(os.PathSeparator)) {
+				continue
+			}
+			if st, err := os.Stat(seriesDirOnDisk); err == nil && st.IsDir() && filenameMatchesSeriesTitle(filepath.Base(seriesDirOnDisk), ser) {
+				targetDir := filepath.Join(seriesDirOnDisk, seasonDirName)
+				return targetDir, fileName, filepath.Join(targetDir, fileName)
+			}
+		}
+	}
+
+	return folderPath, fileName, dstFullPath
+}
+
 // importQueueItemPhysicalLocked locates the real downloaded video on disk, hardlinks/copies/moves it (plus sidecar subtitles)
 // into the series root folder using the configured naming template, and updates library state.
 func (s *Service) importQueueItemPhysicalLocked(queueID string) (*postImportClientCleanup, string, error) {
@@ -2485,11 +3232,14 @@ func (s *Service) importQueueItemPhysicalLocked(queueID string) (*postImportClie
 		return nil, "", fmt.Errorf("%w: 剧集《%s》尚未配置媒体库存储根目录，无法归档入库", ErrValidation, ser.Title)
 	}
 
-	srcVideoPath, resolveErr := ResolveCompletedVideoFile(dc, item, *ser, *ep)
+	// Verify download actually completed BEFORE resolving disk files (prevents importing pre-allocated incomplete files)
+	if item.Status != "completed" && item.Progress < 99.9 {
+		return nil, "", fmt.Errorf("%w: 任务在 %s 中尚未下载完成（当前真实进度 %.1f%%），请等待下载 100%% 完成后再入库", ErrValidation, item.DownloadClient, item.Progress)
+	}
+
+	rctx := s.buildDownloadResolveContextLocked(dc, item, true)
+	srcVideoPath, resolveErr := ResolveCompletedVideoFileWithContext(dc, item, *ser, *ep, rctx)
 	if resolveErr != nil {
-		if item.Progress < 99.9 && item.Status != "completed" {
-			return nil, "", fmt.Errorf("%w: 任务在 %s 中尚未下载完成（当前真实进度 %.1f%%），请等待下载 100%% 完成后再入库", ErrValidation, item.DownloadClient, item.Progress)
-		}
 		return nil, "", resolveErr
 	}
 
@@ -2505,7 +3255,7 @@ func (s *Service) importQueueItemPhysicalLocked(queueID string) (*postImportClie
 	}
 
 	naming, _ := NormalizeNamingConfig(s.state.Workspace.Naming, false)
-	folderPath, fileName, dstFullPath := BuildEpisodeFilePathWithExt(
+	folderPath, fileName, dstFullPath := resolveEpisodeImportDestination(
 		*ser,
 		*ep,
 		qual,
@@ -2907,6 +3657,7 @@ func (s *Service) RemoveBlocklistItem(id string) error {
 		return ErrNotFound
 	}
 	s.state.Workspace.Blocklist = next
+	s.bumpRssLibraryMonitorVersionLocked()
 	if err := s.persistLocked(); err != nil {
 		return err
 	}
@@ -2918,6 +3669,7 @@ func (s *Service) ClearBlocklist() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.Workspace.Blocklist = []model.BlocklistItem{}
+	s.bumpRssLibraryMonitorVersionLocked()
 	if err := s.persistLocked(); err != nil {
 		return err
 	}
@@ -2928,6 +3680,9 @@ func (s *Service) ClearBlocklist() error {
 func matchLiveDownloadTask(q model.QueueItem, tasks []LiveDownloadTask) (LiveDownloadTask, bool) {
 	wantExt := strings.ToLower(strings.TrimSpace(q.ExternalID))
 	wantHash := NormalizeInfoHash(q.InfoHash)
+	if wantHash == "" && q.MagnetURL != "" {
+		wantHash = NormalizeInfoHash(q.MagnetURL)
+	}
 	if wantHash == "" && len(wantExt) == 40 {
 		wantHash = wantExt
 	}
@@ -2935,21 +3690,27 @@ func matchLiveDownloadTask(q model.QueueItem, tasks []LiveDownloadTask) (LiveDow
 	if wantExt != "" {
 		for _, t := range tasks {
 			if strings.EqualFold(strings.TrimSpace(t.ExternalID), wantExt) ||
-				(t.PreviousExternalID != "" && strings.EqualFold(strings.TrimSpace(t.PreviousExternalID), wantExt)) {
+				(t.PreviousExternalID != "" && strings.EqualFold(strings.TrimSpace(t.PreviousExternalID), wantExt)) ||
+				(t.InfoHashV2 != "" && strings.HasPrefix(strings.ToLower(t.InfoHashV2), wantExt)) {
 				return t, true
 			}
 		}
 	}
 	if wantHash != "" {
 		for _, t := range tasks {
-			if NormalizeInfoHash(t.InfoHash) == wantHash || strings.EqualFold(strings.TrimSpace(t.ExternalID), wantHash) {
+			if NormalizeInfoHash(t.InfoHash) == wantHash ||
+				strings.EqualFold(strings.TrimSpace(t.ExternalID), wantHash) ||
+				(t.InfoHashV2 != "" && strings.HasPrefix(strings.ToLower(t.InfoHashV2), wantHash)) {
 				return t, true
 			}
 		}
 	}
 
-	wantTitle := strings.ToLower(strings.TrimSpace(q.ReleaseTitle))
-	if wantTitle != "" {
+	for _, rawTitle := range []string{q.ClientTaskName, q.ReleaseTitle} {
+		wantTitle := strings.ToLower(strings.TrimSpace(rawTitle))
+		if wantTitle == "" {
+			continue
+		}
 		for _, t := range tasks {
 			tn := strings.ToLower(strings.TrimSpace(t.Name))
 			if tn == "" {
@@ -3071,8 +3832,13 @@ func (s *Service) syncDownloadQueueInternal(allowAutoImport bool) (syncedCount i
 
 		live, matched := matchLiveDownloadTask(*q, pr.tasks)
 		if !matched {
-			// Check if file already finished on disk (e.g. client auto-removed torrent after completion)
-			if q.ContentPath != "" || q.SavePath != "" {
+			// Only check disk for auto-removed completed tasks when the task was already marked completed (>=99.9%)
+			// OR had an explicit task-specific ContentPath/TaskFiles (never scan shared SavePath on an unmatched task!).
+			hasSpecificPath := len(q.TaskFiles) > 0 ||
+				(strings.TrimSpace(q.ContentPath) != "" &&
+					!sameCleanSlashPath(q.ContentPath, q.SavePath) &&
+					!sameCleanSlashPath(q.ContentPath, dc.SavePath))
+			if q.Status == "completed" || q.Progress >= 99.9 || (hasSpecificPath && q.Progress >= 95.0) {
 				var serMatch *model.Series
 				var epMatch *model.Episode
 				for si := range s.state.Workspace.Series {
@@ -3088,7 +3854,8 @@ func (s *Service) syncDownloadQueueInternal(allowAutoImport bool) (syncedCount i
 					}
 				}
 				if serMatch != nil && epMatch != nil {
-					if _, rErr := ResolveCompletedVideoFile(dc, *q, *serMatch, *epMatch); rErr == nil {
+					rctx := s.buildDownloadResolveContextLocked(dc, *q, false)
+					if _, rErr := ResolveCompletedVideoFileWithContext(dc, *q, *serMatch, *epMatch, rctx); rErr == nil {
 						if q.Status != "completed" || q.Progress != 100 {
 							q.Status = "completed"
 							q.Progress = 100
@@ -3127,6 +3894,14 @@ func (s *Service) syncDownloadQueueInternal(allowAutoImport bool) (syncedCount i
 		}
 		if live.InfoHash != "" && q.InfoHash == "" {
 			q.InfoHash = live.InfoHash
+			changed = true
+		}
+		if strings.TrimSpace(live.Name) != "" && q.ClientTaskName != strings.TrimSpace(live.Name) {
+			q.ClientTaskName = strings.TrimSpace(live.Name)
+			changed = true
+		}
+		if len(live.Files) > 0 && len(live.Files) != len(q.TaskFiles) {
+			q.TaskFiles = append([]string(nil), live.Files...)
 			changed = true
 		}
 		if live.SavePath != "" && q.SavePath != live.SavePath {
@@ -3370,8 +4145,6 @@ func (s *Service) SaveIndexer(idx model.Indexer) (model.Indexer, error) {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if idx.ID == "" {
 		idx.ID = security.GenerateID("idx")
 		s.state.Workspace.Indexers = append(s.state.Workspace.Indexers, idx)
@@ -3388,8 +4161,21 @@ func (s *Service) SaveIndexer(idx model.Indexer) (model.Indexer, error) {
 			s.state.Workspace.Indexers = append(s.state.Workspace.Indexers, idx)
 		}
 	}
+	wakeRss := false
+	if idx.EnableRss && (prev == nil || !prev.EnableRss || prev.URL != idx.URL) {
+		_, hasCursor := s.state.Workspace.RssSync.Cursors[idx.ID]
+		if !hasCursor || s.state.Workspace.RssSync.LastReport == nil || s.state.Workspace.RssSync.LastReport.EnabledRssIndexers == 0 {
+			wakeRss = true
+		}
+	}
 	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
 		return model.Indexer{}, err
+	}
+	s.mu.Unlock()
+	if wakeRss {
+		s.clearScheduledTaskRun("task-rss-sync")
+		s.notifyScheduler()
 	}
 	s.broadcastState("workspace_updated", nil)
 	return idx, nil
@@ -3411,6 +4197,19 @@ func (s *Service) DeleteIndexer(id string) error {
 		return ErrNotFound
 	}
 	s.state.Workspace.Indexers = next
+	if s.state.Workspace.RssSync.Cursors != nil {
+		delete(s.state.Workspace.RssSync.Cursors, id)
+	}
+	if len(s.state.Workspace.RssSync.SeenItems) > 0 {
+		keptSeen := make([]model.RssSeenItem, 0, len(s.state.Workspace.RssSync.SeenItems))
+		for _, item := range s.state.Workspace.RssSync.SeenItems {
+			if item.IndexerID != id {
+				keptSeen = append(keptSeen, item)
+			}
+		}
+		s.state.Workspace.RssSync.SeenItems = keptSeen
+		s.state.Workspace.RssSync.SeenItemsCount = len(keptSeen)
+	}
 	if err := s.persistLocked(); err != nil {
 		return err
 	}
@@ -3512,7 +4311,6 @@ func (s *Service) SaveDownloadClient(dc model.DownloadClient) (model.DownloadCli
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if dc.ID == "" {
 		dc.ID = security.GenerateID("dc")
 		s.state.Workspace.DownloadClients = append(s.state.Workspace.DownloadClients, dc)
@@ -3529,8 +4327,17 @@ func (s *Service) SaveDownloadClient(dc model.DownloadClient) (model.DownloadCli
 			s.state.Workspace.DownloadClients = append(s.state.Workspace.DownloadClients, dc)
 		}
 	}
+	retryDeferredRss := dc.Enabled && dc.Status == "online" &&
+		s.state.Workspace.RssSync.LastReport != nil &&
+		s.state.Workspace.RssSync.LastReport.SkippedDownloaderReason != ""
 	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
 		return model.DownloadClient{}, err
+	}
+	s.mu.Unlock()
+	if retryDeferredRss {
+		s.clearScheduledTaskRun("task-rss-sync")
+		s.notifyScheduler()
 	}
 	s.broadcastState("workspace_updated", nil)
 	return dc, nil
@@ -3627,11 +4434,18 @@ func (s *Service) AddRootFolder(path string, totalSpaceGB, freeSpaceGB float64) 
 		freeSpaceGB = math.Round(totalSpaceGB*0.65*10) / 10
 	}
 
+	info, statErr := os.Stat(clean)
+	if statErr == nil && !info.IsDir() {
+		return model.RootFolder{}, fmt.Errorf("%w: 目标路径存在但不是文件夹 (%s)", ErrValidation, clean)
+	}
+	isSimulated := statErr != nil
+
 	rf := ProbeRootFolder(model.RootFolder{
 		ID:           security.GenerateID("rf"),
 		Path:         clean,
 		TotalSpaceGB: totalSpaceGB,
 		FreeSpaceGB:  freeSpaceGB,
+		IsSimulated:  isSimulated,
 	}, s.state.Workspace.Series)
 
 	s.state.Workspace.RootFolders = append(s.state.Workspace.RootFolders, rf)
@@ -3677,7 +4491,6 @@ func (s *Service) DeleteRootFolder(id string) error {
 
 func (s *Service) UpdateNamingConfig(cfg model.MediaNamingConfig) (model.MediaNamingConfig, model.RenameExecutionResult, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	normCfg, _ := NormalizeNamingConfig(cfg, false)
 	s.state.Workspace.Naming = normCfg
 	var renameRes model.RenameExecutionResult
@@ -3685,26 +4498,49 @@ func (s *Service) UpdateNamingConfig(cfg model.MediaNamingConfig) (model.MediaNa
 		renameRes = s.executeRenameLocked(nil, nil, nil, normCfg.AutoRenameOnScan, false, "命名规则变更自动重命名")
 	}
 	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
 		return model.MediaNamingConfig{}, model.RenameExecutionResult{}, err
 	}
+	s.mu.Unlock()
 	s.broadcastState("workspace_updated", map[string]any{"namingUpdated": true, "renamed": renameRes.RenamedCount})
+	s.notifyScheduler()
 	return normCfg, renameRes, nil
 }
 
 func (s *Service) UpdateAutomationConfig(cfg model.AutomationConfig) (model.AutomationConfig, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if cfg.RssSyncIntervalMinutes < 1 {
-		cfg.RssSyncIntervalMinutes = 15
+	cfg.RssSyncIntervalMinutes = ClampTaskIntervalMinutes(cfg.RssSyncIntervalMinutes, 15)
+	if cfg.HealthCheckIntervalMinutes < MinScheduledIntervalMinutes {
+		curHealth := s.state.Workspace.Automation.HealthCheckIntervalMinutes
+		if curHealth < MinScheduledIntervalMinutes {
+			for _, t := range s.state.Workspace.ScheduledTasks {
+				if t.ID == "task-health-check" && t.IntervalMinutes >= MinScheduledIntervalMinutes {
+					curHealth = t.IntervalMinutes
+					break
+				}
+			}
+		}
+		cfg.HealthCheckIntervalMinutes = ClampTaskIntervalMinutes(curHealth, 30)
+	} else {
+		cfg.HealthCheckIntervalMinutes = ClampTaskIntervalMinutes(cfg.HealthCheckIntervalMinutes, 30)
 	}
 	if cfg.MinSeeders < 1 {
 		cfg.MinSeeders = 1
 	}
 	s.state.Workspace.Automation = cfg
+	ReconcileScheduledTasksLocked(&s.state.Workspace)
+	cfg = s.state.Workspace.Automation
 	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
 		return model.AutomationConfig{}, err
 	}
-	s.broadcastState("workspace_updated", nil)
+	s.mu.Unlock()
+	s.broadcastState("workspace_updated", map[string]any{
+		"automationUpdated":          true,
+		"rssSyncIntervalMinutes":     cfg.RssSyncIntervalMinutes,
+		"healthCheckIntervalMinutes": cfg.HealthCheckIntervalMinutes,
+	})
+	s.notifyScheduler()
 	return cfg, nil
 }
 
@@ -3713,63 +4549,21 @@ func (s *Service) UpdateAutomationConfig(cfg model.AutomationConfig) (model.Auto
 // ============================================================================
 
 func (s *Service) RunScheduledTask(taskID string) (string, error) {
-	nowLabel := FormatLocalTimestamp(time.Now())
+	now := time.Now()
+	nowLabel := FormatLocalTimestamp(now)
 	var result string
 
 	if taskID == "task-rss-sync" {
-		s.mu.RLock()
-		rssIndexers := 0
-		for _, ix := range s.state.Workspace.Indexers {
-			if ix.EnableRss {
-				rssIndexers++
-			}
-		}
-		targets := make([]episodeSearchTarget, 0, 2)
-		if rssIndexers > 0 {
-			for _, ser := range s.state.Workspace.Series {
-				if !ser.Monitored {
-					continue
-				}
-				for _, sea := range ser.Seasons {
-					for _, ep := range sea.Episodes {
-						if ep.Monitored && ep.Status == model.EpisodeMissing && len(targets) < 2 {
-							targets = append(targets, episodeSearchTarget{seriesID: ser.ID, episodeID: ep.ID})
-						}
-					}
-				}
-			}
-		}
-		s.mu.RUnlock()
-
-		if rssIndexers == 0 || len(targets) == 0 {
-			result = fmt.Sprintf("已轮询 %d 个 RSS 索引器，新增自动抓取 0 集", rssIndexers)
-		} else {
-			grabbed, searchErr := s.searchAndGrabEpisodes(targets)
-			if searchErr != nil {
-				result = fmt.Sprintf("已轮询 %d 个 RSS 索引器，但因下载器不可用跳过自动抓取：%s", rssIndexers, trimValidationPrefix(searchErr.Error()))
-			} else {
-				result = fmt.Sprintf("已轮询 %d 个 RSS 索引器，新增自动抓取 %d 集", rssIndexers, grabbed)
-			}
-		}
-
-		s.mu.Lock()
-		for i := range s.state.Workspace.ScheduledTasks {
-			if s.state.Workspace.ScheduledTasks[i].ID == taskID {
-				s.state.Workspace.ScheduledTasks[i].LastRunAt = nowLabel
-				s.state.Workspace.ScheduledTasks[i].LastResult = result
-				break
-			}
-		}
-		if err := s.persistLocked(); err != nil {
-			s.mu.Unlock()
-			return "", err
-		}
-		s.mu.Unlock()
-		s.broadcastState("workspace_updated", map[string]any{"task": taskID, "result": result})
-		return result, nil
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_, res, err := s.RunRssSync(ctx, RssSyncOptions{Trigger: "manual"})
+		return res, err
 	}
 
 	if taskID == "task-ai-scan" {
+		s.setScheduledTaskRunning(taskID, true)
+		defer s.setScheduledTaskRunning(taskID, false)
+
 		aiCfg := s.getAIConfigSnapshot()
 		if err := ai.ValidateConfig(aiCfg, true); err != nil {
 			result = "AI 智能扫描未启用或配置不完整，请先前往「系统设置 → AI 智能扫描」配置并启用"
@@ -3794,11 +4588,14 @@ func (s *Service) RunScheduledTask(taskID string) (string, error) {
 			}
 		}
 
+		finNow := time.Now()
+		nowLabel = FormatLocalTimestamp(finNow)
 		s.mu.Lock()
 		for i := range s.state.Workspace.ScheduledTasks {
 			if s.state.Workspace.ScheduledTasks[i].ID == taskID {
 				s.state.Workspace.ScheduledTasks[i].LastRunAt = nowLabel
 				s.state.Workspace.ScheduledTasks[i].LastResult = result
+				s.state.Workspace.ScheduledTasks[i].Running = false
 				break
 			}
 		}
@@ -3807,15 +4604,54 @@ func (s *Service) RunScheduledTask(taskID string) (string, error) {
 			return "", err
 		}
 		s.mu.Unlock()
+		s.recordScheduledTaskRun(taskID, finNow)
 		s.broadcastState("workspace_updated", map[string]any{"task": taskID, "result": result})
 		return result, nil
 	}
 
+	if taskID == "task-health-check" {
+		report, err := s.RunHealthCheckLive(context.Background())
+		if err != nil {
+			return "", err
+		}
+		return report.Summary, nil
+	}
+
+	if taskID == "task-notification-digest" {
+		s.setScheduledTaskRunning(taskID, true)
+		defer s.setScheduledTaskRunning(taskID, false)
+
+		finNow := time.Now()
+		nowLabel = FormatLocalTimestamp(finNow)
+		_, summary := s.FlushAllConfiguredDigests(finNow)
+		s.mu.Lock()
+		for i := range s.state.Workspace.ScheduledTasks {
+			if s.state.Workspace.ScheduledTasks[i].ID == taskID {
+				s.state.Workspace.ScheduledTasks[i].LastRunAt = nowLabel
+				s.state.Workspace.ScheduledTasks[i].LastResult = summary
+				s.state.Workspace.ScheduledTasks[i].Running = false
+				break
+			}
+		}
+		if err := s.persistLocked(); err != nil {
+			s.mu.Unlock()
+			return "", err
+		}
+		s.mu.Unlock()
+		s.recordScheduledTaskRun(taskID, finNow)
+		s.broadcastState("workspace_updated", map[string]any{"task": taskID, "result": summary})
+		return summary, nil
+	}
+
+	if taskID != "task-auto-rename" && taskID != "task-refresh-series" {
+		return "", ErrNotFound
+	}
+
+	s.setScheduledTaskRunning(taskID, true)
+	defer s.setScheduledTaskRunning(taskID, false)
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	switch taskID {
-
 	case "task-auto-rename":
 		renameRes := s.executeRenameLocked(nil, nil, nil, true, true, "定时任务自动重命名整理")
 		if renameRes.RenamedCount == 0 && renameRes.ImportedCount == 0 {
@@ -3828,16 +4664,26 @@ func (s *Service) RunScheduledTask(taskID string) (string, error) {
 		}
 
 	case "task-refresh-series":
-		today := FormatTodayISO(time.Now())
+		loc, canonicalTZ := s.primaryLocationLocked()
+		nowInTZ := time.Now().In(loc)
+		today := FormatTodayISO(nowInTZ)
+		nowLabel = FormatLocalTimestamp(nowInTZ)
 		flipped := 0
 		for i := range s.state.Workspace.Series {
-			s.state.Workspace.Series[i].LastRefreshedAt = nowLabel
-			for j := range s.state.Workspace.Series[i].Seasons {
-				for k := range s.state.Workspace.Series[i].Seasons[j].Episodes {
-					ep := &s.state.Workspace.Series[i].Seasons[j].Episodes[k]
-					if ep.Status == model.EpisodeUpcoming && ep.AirDate != "" && ep.AirDate <= today {
-						ep.Status = model.EpisodeMissing
-						flipped++
+			ser := &s.state.Workspace.Series[i]
+			ser.LastRefreshedAt = nowLabel
+			for j := range ser.Seasons {
+				for k := range ser.Seasons[j].Episodes {
+					ep := &ser.Seasons[j].Episodes[k]
+					if ep.Status == model.EpisodeUpcoming && ep.AirDate != "" {
+						aired := ep.AirDate <= today
+						if slot, ok := ConvertEpisodeAirSlot(*ser, *ep, canonicalTZ); ok {
+							aired = slot.LocalDateISO <= today
+						}
+						if aired {
+							ep.Status = model.EpisodeMissing
+							flipped++
+						}
 					}
 				}
 			}
@@ -3855,37 +4701,23 @@ func (s *Service) RunScheduledTask(taskID string) (string, error) {
 		} else {
 			result = fmt.Sprintf("已同步 %d 部剧集排期（%d 集转入待抓状态）并刷新磁盘余量", len(s.state.Workspace.Series), flipped)
 		}
-
-	case "task-health-check":
-		checks := ComputeHealthChecks(s.state.Workspace)
-		issues := 0
-		for _, c := range checks {
-			if c.Severity != "ok" {
-				issues++
-			}
-		}
-		if issues == 0 {
-			result = "巡检完成：所有组件健康"
-		} else {
-			result = fmt.Sprintf("巡检完成：发现 %d 项待关注提醒", issues)
-			s.pushNotificationLocked("health", "系统健康巡检报告", result, "")
-		}
-
-	default:
-		return "", ErrNotFound
 	}
 
 	for i := range s.state.Workspace.ScheduledTasks {
 		if s.state.Workspace.ScheduledTasks[i].ID == taskID {
 			s.state.Workspace.ScheduledTasks[i].LastRunAt = nowLabel
 			s.state.Workspace.ScheduledTasks[i].LastResult = result
+			s.state.Workspace.ScheduledTasks[i].Running = false
 			break
 		}
 	}
 
 	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
 		return "", err
 	}
+	s.mu.Unlock()
+	s.recordScheduledTaskRun(taskID, time.Now())
 	s.broadcastState("workspace_updated", map[string]any{"task": taskID, "result": result})
 	return result, nil
 }
@@ -3915,22 +4747,108 @@ func (s *Service) ClearNotifications() error {
 }
 
 func (s *Service) SendTestNotification() (model.NotificationItem, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	item, _, _, err := s.SendTestNotificationForUser("", "")
+	return item, err
+}
+
+func (s *Service) SendTestNotificationForUser(userID, tokenHash string) (model.NotificationItem, model.WebhookTestOutcome, *model.UserProfile, error) {
+	s.mu.RLock()
+	accIdx := -1
+	if userID != "" {
+		for i, acc := range s.state.Accounts {
+			if acc.Profile.ID == userID {
+				accIdx = i
+				break
+			}
+		}
+	} else if len(s.state.Accounts) > 0 {
+		accIdx = 0
+	}
+	var webhookURL string
+	var freq model.DigestFrequency = model.DigestRealtime
+	var tz string = "Asia/Shanghai"
+	var targetUserID string
+	if accIdx >= 0 {
+		acc := s.state.Accounts[accIdx]
+		targetUserID = acc.Profile.ID
+		webhookURL = strings.TrimSpace(acc.Profile.Notifications.WebhookURL)
+		if normF, fErr := NormalizeDigestFrequency(acc.Profile.Notifications.DigestFrequency); fErr == nil {
+			freq = normF
+		}
+		if strings.TrimSpace(acc.Profile.Timezone) != "" {
+			tz = acc.Profile.Timezone
+		}
+	}
+	s.mu.RUnlock()
+
+	now := time.Now().In(LoadAccountTimezone(tz))
+	nowLabel := FormatLocalTimestamp(now)
+	title := "测试通知推送成功"
+	msg := "剧脉自动化通知管道连接正常，抓取、入库、洗版与健康巡检事件将按偏好送达。"
+
+	var whOutcome model.WebhookTestOutcome
+	if webhookURL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		whOutcome = DeliverWebhookLive(ctx, webhookURL, WebhookEventPayload{
+			EventType: "test",
+			Frequency: freq,
+			Title:     title,
+			Message:   msg,
+			Timestamp: nowLabel,
+			SentAt:    now.Format(time.RFC3339),
+		})
+		cancel()
+		if whOutcome.OK {
+			msg = fmt.Sprintf("通知中心与外部 %s 均已真实送达 (%d ms)。", whOutcome.Provider, whOutcome.LatencyMs)
+		} else {
+			title = "站内通知正常 · Webhook 推送异常"
+			msg = fmt.Sprintf("站内通知已写入，但外部 Webhook 投递失败：%s", whOutcome.Detail)
+		}
+	}
+
 	item := model.NotificationItem{
 		ID:        security.GenerateID("ntf"),
 		Category:  "system",
-		Title:     "测试通知推送成功",
-		Message:   "剧脉自动化通知管道连接正常，抓取、入库、洗版与健康巡检事件将实时送达。",
-		Timestamp: FormatLocalTimestamp(time.Now()),
+		Title:     title,
+		Message:   msg,
+		Timestamp: nowLabel,
 		Read:      false,
 	}
+
+	var userPtr *model.UserProfile
+	s.mu.Lock()
 	s.state.Workspace.Notifications = append([]model.NotificationItem{item}, s.state.Workspace.Notifications...)
-	if err := s.persistLocked(); err != nil {
-		return model.NotificationItem{}, err
+	if len(s.state.Workspace.Notifications) > 50 {
+		s.state.Workspace.Notifications = s.state.Workspace.Notifications[:50]
 	}
+	if targetUserID != "" {
+		for i := range s.state.Accounts {
+			if s.state.Accounts[i].Profile.ID != targetUserID {
+				continue
+			}
+			if whOutcome.Attempted && strings.TrimSpace(s.state.Accounts[i].Profile.Notifications.WebhookURL) == webhookURL {
+				prefs := &s.state.Accounts[i].Profile.Notifications
+				prefs.LastWebhookSentAt = nowLabel
+				if whOutcome.OK {
+					prefs.LastWebhookStatus = "ok"
+				} else {
+					prefs.LastWebhookStatus = "error"
+				}
+				prefs.LastWebhookDetail = whOutcome.Detail
+			}
+			u := sanitizeUserForSession(s.state.Accounts[i], tokenHash)
+			userPtr = &u
+			break
+		}
+	}
+	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
+		return model.NotificationItem{}, whOutcome, nil, err
+	}
+	s.mu.Unlock()
+
 	s.broadcastState("workspace_updated", nil)
-	return item, nil
+	return item, whOutcome, userPtr, nil
 }
 
 func (s *Service) ExportWorkspaceBackup() model.WorkspaceSnapshot {
@@ -3941,8 +4859,8 @@ func (s *Service) ExportWorkspaceBackup() model.WorkspaceSnapshot {
 
 func (s *Service) ImportWorkspaceBackup(snapshot model.WorkspaceSnapshot) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if len(snapshot.QualityProfiles) == 0 {
+		s.mu.Unlock()
 		return fmt.Errorf("%w: 备份文件缺少必要的画质方案配置", ErrValidation)
 	}
 	if snapshot.RootFolders == nil {
@@ -3957,17 +4875,39 @@ func (s *Service) ImportWorkspaceBackup(snapshot model.WorkspaceSnapshot) error 
 	snapshot.Metadata = store.NormalizeMetadataConfig(snapshot.Metadata)
 	snapshot.AI = store.NormalizeAIConfig(snapshot.AI)
 	snapshot.Naming, _ = NormalizeNamingConfig(snapshot.Naming, true)
+	snapshot.RssSync.SeenItemsCount = len(snapshot.RssSync.SeenItems)
+	ReconcileScheduledTasksLocked(&snapshot)
 	s.state.Workspace = snapshot
+	s.seedScheduledTaskTimestampsLocked()
 	s.meta.ClearCache()
 	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
 		return err
 	}
+	s.mu.Unlock()
 	s.broadcastState("workspace_updated", map[string]any{"restored": true})
+	s.notifyScheduler()
 	return nil
 }
 
 func (s *Service) GenerateICSFeed(includeUnmonitored bool) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return BuildCalendarICS(s.state.Workspace.Series, includeUnmonitored)
+	tz, lang := s.primaryUserPrefsLocked()
+	return BuildCalendarICSWithPrefs(s.state.Workspace.Series, includeUnmonitored, tz, lang)
+}
+
+func (s *Service) GenerateICSFeedForUser(includeUnmonitored bool, timezone, language string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	defTZ, defLang := s.primaryUserPrefsLocked()
+	tz := strings.TrimSpace(timezone)
+	if tz == "" {
+		tz = defTZ
+	}
+	lang := strings.TrimSpace(language)
+	if lang == "" {
+		lang = defLang
+	}
+	return BuildCalendarICSWithPrefs(s.state.Workspace.Series, includeUnmonitored, tz, lang)
 }

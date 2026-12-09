@@ -163,24 +163,27 @@ func searchEZTV(ctx context.Context, client *http.Client, idx model.Indexer, req
 		ageHours, pubLabel := computeAgeAndPubLabel(pubTime, pubOK)
 
 		out = append(out, model.ReleaseCandidate{
-			ID:           makeCandidateID(idx.ID, title, infoHash),
-			Title:        title,
-			Indexer:      idx.Name,
-			Protocol:     "Torrent",
-			Quality:      ParseQuality(title),
-			SizeGB:       BytesToGB(int64(r.SizeBytes)),
-			Seeders:      int(r.Seeds),
-			Leechers:     int(r.Peers),
-			SeedersKnown: true,
-			AgeHours:     ageHours,
-			PublishedAt:  pubLabel,
-			Language:     ParseLanguage(title),
-			ReleaseGroup: ExtractReleaseGroup(title),
-			DownloadURL:  strings.TrimSpace(r.TorrentURL),
-			MagnetURL:    magnet,
-			InfoHash:     infoHash,
-			PageURL:      strings.TrimSpace(r.EpisodeURL),
-			Rejections:   []string{},
+			ID:            makeCandidateID(idx.ID, title, infoHash),
+			GUID:          strconv.FormatInt(int64(r.ID), 10),
+			Title:         title,
+			Indexer:       idx.Name,
+			Protocol:      "Torrent",
+			Quality:       ParseQuality(title),
+			SizeGB:        BytesToGB(int64(r.SizeBytes)),
+			Seeders:       int(r.Seeds),
+			Leechers:      int(r.Peers),
+			SeedersKnown:  true,
+			Freeleech:     detectTitleFreeleech(title),
+			AgeHours:      ageHours,
+			PublishedAt:   pubLabel,
+			PublishedUnix: computePubUnix(pubTime, pubOK),
+			Language:      ParseLanguage(title),
+			ReleaseGroup:  ExtractReleaseGroup(title),
+			DownloadURL:   strings.TrimSpace(r.TorrentURL),
+			MagnetURL:     magnet,
+			InfoHash:      infoHash,
+			PageURL:       strings.TrimSpace(r.EpisodeURL),
+			Rejections:    []string{},
 		})
 	}
 
@@ -345,24 +348,27 @@ func searchYTS(ctx context.Context, client *http.Client, idx model.Indexer, req 
 			ageHours, pubLabel := computeAgeAndPubLabel(pubTime, pubOK)
 
 			out = append(out, model.ReleaseCandidate{
-				ID:           makeCandidateID(idx.ID, relTitle, infoHash),
-				Title:        relTitle,
-				Indexer:      idx.Name,
-				Protocol:     "Torrent",
-				Quality:      ParseQuality(relTitle),
-				SizeGB:       sizeGB,
-				Seeders:      int(tor.Seeds),
-				Leechers:     int(tor.Peers),
-				SeedersKnown: true,
-				AgeHours:     ageHours,
-				PublishedAt:  pubLabel,
-				Language:     ParseLanguage(relTitle),
-				ReleaseGroup: "YTS",
-				DownloadURL:  strings.TrimSpace(tor.URL),
-				MagnetURL:    magnet,
-				InfoHash:     infoHash,
-				PageURL:      strings.TrimSpace(m.URL),
-				Rejections:   []string{},
+				ID:            makeCandidateID(idx.ID, relTitle, infoHash),
+				GUID:          infoHash,
+				Title:         relTitle,
+				Indexer:       idx.Name,
+				Protocol:      "Torrent",
+				Quality:       ParseQuality(relTitle),
+				SizeGB:        sizeGB,
+				Seeders:       int(tor.Seeds),
+				Leechers:      int(tor.Peers),
+				SeedersKnown:  true,
+				Freeleech:     true,
+				AgeHours:      ageHours,
+				PublishedAt:   pubLabel,
+				PublishedUnix: computePubUnix(pubTime, pubOK),
+				Language:      ParseLanguage(relTitle),
+				ReleaseGroup:  "YTS",
+				DownloadURL:   strings.TrimSpace(tor.URL),
+				MagnetURL:     magnet,
+				InfoHash:      infoHash,
+				PageURL:       strings.TrimSpace(m.URL),
+				Rejections:    []string{},
 			})
 		}
 	}
@@ -439,22 +445,25 @@ func searchApibay(ctx context.Context, client *http.Client, idx model.Indexer, r
 		ageHours, pubLabel := computeAgeAndPubLabel(pubTime, pubOK)
 
 		out = append(out, model.ReleaseCandidate{
-			ID:           makeCandidateID(idx.ID, title, infoHash),
-			Title:        title,
-			Indexer:      idx.Name,
-			Protocol:     "Torrent",
-			Quality:      ParseQuality(title),
-			SizeGB:       BytesToGB(int64(r.Size)),
-			Seeders:      int(r.Seeders),
-			Leechers:     int(r.Leechers),
-			SeedersKnown: true,
-			AgeHours:     ageHours,
-			PublishedAt:  pubLabel,
-			Language:     ParseLanguage(title),
-			ReleaseGroup: ExtractReleaseGroup(title),
-			MagnetURL:    magnet,
-			InfoHash:     infoHash,
-			Rejections:   []string{},
+			ID:            makeCandidateID(idx.ID, title, infoHash),
+			GUID:          strings.TrimSpace(r.ID),
+			Title:         title,
+			Indexer:       idx.Name,
+			Protocol:      "Torrent",
+			Quality:       ParseQuality(title),
+			SizeGB:        BytesToGB(int64(r.Size)),
+			Seeders:       int(r.Seeders),
+			Leechers:      int(r.Leechers),
+			SeedersKnown:  true,
+			Freeleech:     detectTitleFreeleech(title),
+			AgeHours:      ageHours,
+			PublishedAt:   pubLabel,
+			PublishedUnix: computePubUnix(pubTime, pubOK),
+			Language:      ParseLanguage(title),
+			ReleaseGroup:  ExtractReleaseGroup(title),
+			MagnetURL:     magnet,
+			InfoHash:      infoHash,
+			Rejections:    []string{},
 		})
 	}
 	return out, target, nil
@@ -505,7 +514,11 @@ func searchInternetArchive(ctx context.Context, client *http.Client, idx model.I
 	vals.Add("fl[]", "item_size")
 	vals.Add("fl[]", "publicdate")
 	vals.Add("fl[]", "year")
-	vals.Add("sort[]", "downloads desc")
+	if cleanQ == "" {
+		vals.Add("sort[]", "publicdate desc")
+	} else {
+		vals.Add("sort[]", "downloads desc")
+	}
 	vals.Set("rows", strconv.Itoa(rows))
 	vals.Set("page", "1")
 	vals.Set("output", "json")
@@ -540,20 +553,23 @@ func searchInternetArchive(ctx context.Context, client *http.Client, idx model.I
 		ageHours, pubLabel := computeAgeAndPubLabel(pubTime, pubOK)
 
 		out = append(out, model.ReleaseCandidate{
-			ID:           makeCandidateID(idx.ID, title, ident),
-			Title:        title,
-			Indexer:      idx.Name,
-			Protocol:     "Torrent",
-			Quality:      ParseQuality(title),
-			SizeGB:       BytesToGB(int64(doc.ItemSize)),
-			SeedersKnown: false,
-			AgeHours:     ageHours,
-			PublishedAt:  pubLabel,
-			Language:     ParseLanguage(title),
-			ReleaseGroup: "ArchiveOrg",
-			DownloadURL:  dlURL,
-			PageURL:      pageURL,
-			Rejections:   []string{},
+			ID:            makeCandidateID(idx.ID, title, ident),
+			GUID:          ident,
+			Title:         title,
+			Indexer:       idx.Name,
+			Protocol:      "Torrent",
+			Quality:       ParseQuality(title),
+			SizeGB:        BytesToGB(int64(doc.ItemSize)),
+			SeedersKnown:  false,
+			Freeleech:     true,
+			AgeHours:      ageHours,
+			PublishedAt:   pubLabel,
+			PublishedUnix: computePubUnix(pubTime, pubOK),
+			Language:      ParseLanguage(title),
+			ReleaseGroup:  "ArchiveOrg",
+			DownloadURL:   dlURL,
+			PageURL:       pageURL,
+			Rejections:    []string{},
 		})
 	}
 	return out, target, nil
@@ -637,24 +653,27 @@ func searchBangumiMoe(ctx context.Context, client *http.Client, idx model.Indexe
 						ageHours, pubLabel := computeAgeAndPubLabel(pubTime, pubOK)
 
 						out = append(out, model.ReleaseCandidate{
-							ID:           makeCandidateID(idx.ID, title, infoHash+t.ID),
-							Title:        title,
-							Indexer:      idx.Name,
-							Protocol:     "Torrent",
-							Quality:      ParseQuality(title),
-							SizeGB:       ParseSizeGB(t.Size),
-							Seeders:      int(t.Seeders),
-							Leechers:     int(t.Leechers),
-							SeedersKnown: true,
-							AgeHours:     ageHours,
-							PublishedAt:  pubLabel,
-							Language:     ParseLanguage(title),
-							ReleaseGroup: ExtractReleaseGroup(title),
-							DownloadURL:  dlURL,
-							MagnetURL:    magnet,
-							InfoHash:     infoHash,
-							PageURL:      pageURL,
-							Rejections:   []string{},
+							ID:            makeCandidateID(idx.ID, title, infoHash+t.ID),
+							GUID:          strings.TrimSpace(t.ID),
+							Title:         title,
+							Indexer:       idx.Name,
+							Protocol:      "Torrent",
+							Quality:       ParseQuality(title),
+							SizeGB:        ParseSizeGB(t.Size),
+							Seeders:       int(t.Seeders),
+							Leechers:      int(t.Leechers),
+							SeedersKnown:  true,
+							Freeleech:     detectTitleFreeleech(title),
+							AgeHours:      ageHours,
+							PublishedAt:   pubLabel,
+							PublishedUnix: computePubUnix(pubTime, pubOK),
+							Language:      ParseLanguage(title),
+							ReleaseGroup:  ExtractReleaseGroup(title),
+							DownloadURL:   dlURL,
+							MagnetURL:     magnet,
+							InfoHash:      infoHash,
+							PageURL:       pageURL,
+							Rejections:    []string{},
 						})
 					}
 					return out, searchURL, nil

@@ -21,6 +21,10 @@ type AIConfig struct {
 	BatchSize          int            `json:"batchSize,omitempty"`
 	AutoScanOnSchedule bool           `json:"autoScanOnSchedule,omitempty"`
 	DefaultImportMode  ManualBindMode `json:"defaultImportMode,omitempty"`
+	Status             string         `json:"status,omitempty"`
+	LatencyMs          int            `json:"latencyMs,omitempty"`
+	LastMessage        string         `json:"lastMessage,omitempty"`
+	LastCheckedAt      string         `json:"lastCheckedAt,omitempty"`
 }
 
 // AIScanRequest configures a path scan & AI identification run.

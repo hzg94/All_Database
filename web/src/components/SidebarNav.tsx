@@ -9,8 +9,9 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { ROLE_LABELS, type UserProfile } from '@/types';
+import type { UserProfile } from '@/types';
 import { useSlidingIndicator } from '@/hooks/useSlidingIndicator';
+import { useI18n } from '@/i18n/context';
 
 export type NavSection =
   | 'series'
@@ -33,19 +34,6 @@ interface SidebarNavProps {
   onCloseMobile: () => void;
 }
 
-const NAV_ITEMS: Array<{
-  id: NavSection;
-  label: string;
-  icon: typeof Clapperboard;
-}> = [
-  { id: 'series', label: '剧集库', icon: Clapperboard },
-  { id: 'calendar', label: '播出日历', icon: CalendarDays },
-  { id: 'activity', label: '下载活动', icon: Activity },
-  { id: 'wanted', label: '缺失与升级', icon: AlertCircle },
-  { id: 'settings', label: '系统设置', icon: Settings },
-  { id: 'account', label: '用户中心', icon: User },
-];
-
 function SidebarNavPanel({
   activeSection,
   onNavigate,
@@ -57,7 +45,21 @@ function SidebarNavPanel({
   onLogout,
   onCloseMobile,
 }: Omit<SidebarNavProps, 'mobileOpen'>) {
+  const { tr, roleLabel } = useI18n();
   const [bindNav, rect, shouldAnimate] = useSlidingIndicator(activeSection);
+
+  const navItems: Array<{
+    id: NavSection;
+    label: string;
+    icon: typeof Clapperboard;
+  }> = [
+    { id: 'series', label: tr('剧集库', 'Series Library'), icon: Clapperboard },
+    { id: 'calendar', label: tr('播出日历', 'Broadcast Calendar'), icon: CalendarDays },
+    { id: 'activity', label: tr('下载活动', 'Activity'), icon: Activity },
+    { id: 'wanted', label: tr('缺失与升级', 'Wanted & Cutoff'), icon: AlertCircle },
+    { id: 'settings', label: tr('系统设置', 'System Settings'), icon: Settings },
+    { id: 'account', label: tr('用户中心', 'User Center'), icon: User },
+  ];
 
   const getCount = (id: NavSection): number | null => {
     if (id === 'series') return seriesCount;
@@ -78,7 +80,7 @@ function SidebarNavPanel({
           }}
           className="flex items-baseline gap-2 text-left text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 rounded-sm"
         >
-          <span>剧脉</span>
+          <span>{tr('剧脉', 'Jumai', '劇脈')}</span>
           <span className="text-[11px] font-mono font-medium text-sky-600">
             Go · v2.4
           </span>
@@ -86,14 +88,14 @@ function SidebarNavPanel({
         <button
           type="button"
           onClick={onCloseMobile}
-          aria-label="关闭侧边导航"
+          aria-label={tr('关闭侧边导航', 'Close navigation')}
           className="lg:hidden p-2 text-slate-500 hover:text-slate-900 rounded-xl hover:bg-slate-900/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
         >
           <X className="h-5 w-5" />
         </button>
       </div>
 
-      <nav aria-label="主导航" className="flex-1 px-3 py-5">
+      <nav aria-label={tr('主导航', 'Main navigation')} className="flex-1 px-3 py-5">
         <div ref={bindNav} className="relative flex flex-col gap-1.5">
           {rect.ready && (
             <motion.div
@@ -109,7 +111,7 @@ function SidebarNavPanel({
             />
           )}
 
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeSection === item.id;
             const count = getCount(item.id);
@@ -167,7 +169,10 @@ function SidebarNavPanel({
               onNavigate('account');
               onCloseMobile();
             }}
-            aria-label={`进入 ${currentUser.displayName} 的用户中心`}
+            aria-label={tr(
+              `进入 ${currentUser.displayName} 的用户中心`,
+              `Open ${currentUser.displayName}'s profile`
+            )}
             className="flex items-center gap-2.5 min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 rounded-xl"
           >
             <div
@@ -181,7 +186,7 @@ function SidebarNavPanel({
                 {currentUser.displayName}
               </p>
               <p className="text-[11px] text-slate-500 truncate">
-                {ROLE_LABELS[currentUser.role]}
+                {roleLabel(currentUser.role)}
               </p>
             </div>
           </button>
@@ -191,8 +196,8 @@ function SidebarNavPanel({
               onCloseMobile();
               onLogout();
             }}
-            aria-label="退出当前账号"
-            title="退出登录"
+            aria-label={tr('退出当前账号', 'Sign out')}
+            title={tr('退出登录', 'Sign Out')}
             className="rounded-xl p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/15 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
           >
             <LogOut className="h-4 w-4" aria-hidden="true" />
@@ -215,6 +220,7 @@ export function SidebarNav({
   mobileOpen,
   onCloseMobile,
 }: SidebarNavProps) {
+  const { tr } = useI18n();
   return (
     <>
       <aside className="relative z-20 hidden lg:block w-[248px] shrink-0 h-screen sticky top-0">
@@ -237,11 +243,11 @@ export function SidebarNav({
             className="fixed inset-0 z-50 lg:hidden flex"
             role="dialog"
             aria-modal="true"
-            aria-label="移动端导航菜单"
+            aria-label={tr('移动端导航菜单', 'Mobile navigation menu')}
           >
             <motion.button
               type="button"
-              aria-label="关闭菜单遮罩"
+              aria-label={tr('关闭菜单遮罩', 'Close menu overlay')}
               onClick={onCloseMobile}
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}

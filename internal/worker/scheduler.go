@@ -2,47 +2,129 @@ package worker
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"jumai/internal/engine"
 )
 
+// Options configures the polling cadence and interval scaling of the background Scheduler.
+type Options struct {
+	QueueInterval time.Duration
+	CheckInterval time.Duration
+	MinuteUnit    time.Duration
+	StartupDelay  time.Duration
+}
+
+// Scheduler drives real-time download client RPC queue synchronization and dynamically triggers
+// all configured scheduled tasks (RSS incremental subscription sync, live component health checks,
+// media auto-renaming, series air-date/disk refresh, scheduled AI path scan, and notification digests)
+// strictly according to Workspace.ScheduledTasks / Workspace.Automation intervals.
 type Scheduler struct {
-	svc *engine.Service
+	svc  *engine.Service
+	opts Options
+
+	mu       sync.Mutex
+	inFlight map[string]bool
+	wg       sync.WaitGroup
 }
 
 func NewScheduler(svc *engine.Service) *Scheduler {
-	return &Scheduler{svc: svc}
+	return NewSchedulerWithOptions(svc, Options{})
 }
 
-// Start runs background automation loops until ctx is cancelled.
-func (s *Scheduler) Start(ctx context.Context) {
-	queueTicker := time.NewTicker(2500 * time.Millisecond)
-	renameTicker := time.NewTicker(3 * time.Minute)
-	refreshTicker := time.NewTicker(10 * time.Minute)
-	aiScanTicker := time.NewTicker(15 * time.Minute)
+func NewSchedulerWithOptions(svc *engine.Service, opts Options) *Scheduler {
+	if opts.QueueInterval <= 0 {
+		opts.QueueInterval = 2500 * time.Millisecond
+	}
+	if opts.CheckInterval <= 0 {
+		opts.CheckInterval = 5 * time.Second
+	}
+	if opts.MinuteUnit <= 0 {
+		opts.MinuteUnit = time.Minute
+	}
+	return &Scheduler{
+		svc:      svc,
+		opts:     opts,
+		inFlight: make(map[string]bool),
+	}
+}
 
+// Start runs background download queue synchronization and dynamic scheduled task evaluation until ctx is cancelled.
+func (s *Scheduler) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
+
+		queueTicker := time.NewTicker(s.opts.QueueInterval)
+		checkTicker := time.NewTicker(s.opts.CheckInterval)
 		defer queueTicker.Stop()
-		defer renameTicker.Stop()
-		defer refreshTicker.Stop()
-		defer aiScanTicker.Stop()
+		defer checkTicker.Stop()
 
 		_, _, _ = s.svc.SyncDownloadQueue()
 
+		if s.opts.StartupDelay > 0 {
+			timer := time.NewTimer(s.opts.StartupDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+
+		s.dispatchDueTasks(ctx)
+
+		notifyCh := s.svc.SchedulerNotify()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-queueTicker.C:
 				_, _, _ = s.svc.SyncDownloadQueue()
-			case <-renameTicker.C:
-				s.svc.RunAutoRenameScan()
-			case <-refreshTicker.C:
-				_, _ = s.svc.RefreshSeriesMetadata("")
-			case <-aiScanTicker.C:
-				s.svc.RunScheduledAIScanIfEnabled()
+			case <-checkTicker.C:
+				s.dispatchDueTasks(ctx)
+			case <-notifyCh:
+				s.dispatchDueTasks(ctx)
 			}
 		}
 	}()
+}
+
+// Wait blocks until the scheduler supervisor and all dispatched in-flight background tasks finish after ctx cancellation.
+func (s *Scheduler) Wait() {
+	s.wg.Wait()
+}
+
+func (s *Scheduler) dispatchDueTasks(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	dueIDs := s.svc.DueScheduledTasks(time.Now(), s.opts.MinuteUnit)
+	for _, id := range dueIDs {
+		if ctx.Err() != nil {
+			return
+		}
+		s.mu.Lock()
+		if s.inFlight[id] {
+			s.mu.Unlock()
+			continue
+		}
+		s.inFlight[id] = true
+		s.wg.Add(1)
+		s.mu.Unlock()
+
+		go func(taskID string) {
+			defer func() {
+				s.mu.Lock()
+				delete(s.inFlight, taskID)
+				s.mu.Unlock()
+				s.wg.Done()
+			}()
+			s.svc.RunScheduledTaskAuto(ctx, taskID)
+		}(id)
+	}
 }

@@ -80,18 +80,26 @@ const (
 )
 
 type MetadataConfig struct {
-	TmdbEnabled      bool           `json:"tmdbEnabled"`
-	TmdbAPIKey       string         `json:"tmdbApiKey"`
-	TmdbBaseURL      string         `json:"tmdbBaseUrl"`
-	TmdbImageBaseURL string         `json:"tmdbImageBaseUrl"`
-	TmdbLanguage     string         `json:"tmdbLanguage"`
-	DoubanEnabled    bool           `json:"doubanEnabled"`
-	DoubanBaseURL    string         `json:"doubanBaseUrl"`
-	DoubanMobileURL  string         `json:"doubanMobileUrl"`
-	DoubanCookie     string         `json:"doubanCookie,omitempty"`
-	PreferSource     MetadataSource `json:"preferSource"`
-	EnableImageProxy bool           `json:"enableImageProxy"`
-	HttpProxy        string         `json:"httpProxy,omitempty"`
+	TmdbEnabled         bool           `json:"tmdbEnabled"`
+	TmdbAPIKey          string         `json:"tmdbApiKey"`
+	TmdbBaseURL         string         `json:"tmdbBaseUrl"`
+	TmdbImageBaseURL    string         `json:"tmdbImageBaseUrl"`
+	TmdbLanguage        string         `json:"tmdbLanguage"`
+	TmdbStatus          string         `json:"tmdbStatus,omitempty"`
+	TmdbLatencyMs       int            `json:"tmdbLatencyMs,omitempty"`
+	TmdbLastMessage     string         `json:"tmdbLastMessage,omitempty"`
+	TmdbLastCheckedAt   string         `json:"tmdbLastCheckedAt,omitempty"`
+	DoubanEnabled       bool           `json:"doubanEnabled"`
+	DoubanBaseURL       string         `json:"doubanBaseUrl"`
+	DoubanMobileURL     string         `json:"doubanMobileUrl"`
+	DoubanCookie        string         `json:"doubanCookie,omitempty"`
+	DoubanStatus        string         `json:"doubanStatus,omitempty"`
+	DoubanLatencyMs     int            `json:"doubanLatencyMs,omitempty"`
+	DoubanLastMessage   string         `json:"doubanLastMessage,omitempty"`
+	DoubanLastCheckedAt string         `json:"doubanLastCheckedAt,omitempty"`
+	PreferSource        MetadataSource `json:"preferSource"`
+	EnableImageProxy    bool           `json:"enableImageProxy"`
+	HttpProxy           string         `json:"httpProxy,omitempty"`
 }
 
 type Episode struct {
@@ -264,12 +272,15 @@ type DownloadClient struct {
 }
 
 type RootFolder struct {
-	ID           string  `json:"id"`
-	Path         string  `json:"path"`
-	FreeSpaceGB  float64 `json:"freeSpaceGB"`
-	TotalSpaceGB float64 `json:"totalSpaceGB"`
-	Accessible   bool    `json:"accessible"`
-	IsSimulated  bool    `json:"isSimulated"`
+	ID            string  `json:"id"`
+	Path          string  `json:"path"`
+	FreeSpaceGB   float64 `json:"freeSpaceGB"`
+	TotalSpaceGB  float64 `json:"totalSpaceGB"`
+	Accessible    bool    `json:"accessible"`
+	Writable      bool    `json:"writable"`
+	IsSimulated   bool    `json:"isSimulated"`
+	LastCheckedAt string  `json:"lastCheckedAt,omitempty"`
+	LastMessage   string  `json:"lastMessage,omitempty"`
 }
 
 const (
@@ -293,10 +304,11 @@ type MediaNamingConfig struct {
 }
 
 type AutomationConfig struct {
-	AutoDownloadSimulation bool `json:"autoDownloadSimulation"`
-	AutoImportCompleted    bool `json:"autoImportCompleted"`
-	RssSyncIntervalMinutes int  `json:"rssSyncIntervalMinutes"`
-	MinSeeders             int  `json:"minSeeders"`
+	AutoDownloadSimulation     bool `json:"autoDownloadSimulation"`
+	AutoImportCompleted        bool `json:"autoImportCompleted"`
+	RssSyncIntervalMinutes     int  `json:"rssSyncIntervalMinutes"`
+	HealthCheckIntervalMinutes int  `json:"healthCheckIntervalMinutes"`
+	MinSeeders                 int  `json:"minSeeders"`
 }
 
 type QueueItem struct {
@@ -317,6 +329,8 @@ type QueueItem struct {
 	InfoHash         string      `json:"infoHash,omitempty"`
 	MagnetURL        string      `json:"magnetUrl,omitempty"`
 	DownloadURL      string      `json:"downloadUrl,omitempty"`
+	ClientTaskName   string      `json:"clientTaskName,omitempty"`
+	TaskFiles        []string    `json:"taskFiles,omitempty"`
 	ContentPath      string      `json:"contentPath,omitempty"`
 	SavePath         string      `json:"savePath,omitempty"`
 	ClientState      string      `json:"clientState,omitempty"`
@@ -369,26 +383,29 @@ type BlocklistItem struct {
 }
 
 type ReleaseCandidate struct {
-	ID           string      `json:"id"`
-	Title        string      `json:"title"`
-	Indexer      string      `json:"indexer"`
-	Protocol     string      `json:"protocol"`
-	Quality      QualityTier `json:"quality"`
-	SizeGB       float64     `json:"sizeGB"`
-	Seeders      int         `json:"seeders"`
-	Leechers     int         `json:"leechers"`
-	SeedersKnown bool        `json:"seedersKnown"`
-	AgeHours     int         `json:"ageHours"`
-	PublishedAt  string      `json:"publishedAt,omitempty"`
-	Language     string      `json:"language"`
-	ReleaseGroup string      `json:"releaseGroup"`
-	DownloadURL  string      `json:"downloadUrl,omitempty"`
-	MagnetURL    string      `json:"magnetUrl,omitempty"`
-	InfoHash     string      `json:"infoHash,omitempty"`
-	PageURL      string      `json:"pageUrl,omitempty"`
-	Score        int         `json:"score"`
-	IsUpgrade    bool        `json:"isUpgrade"`
-	Rejections   []string    `json:"rejections"`
+	ID            string      `json:"id"`
+	GUID          string      `json:"guid,omitempty"`
+	Title         string      `json:"title"`
+	Indexer       string      `json:"indexer"`
+	Protocol      string      `json:"protocol"`
+	Quality       QualityTier `json:"quality"`
+	SizeGB        float64     `json:"sizeGB"`
+	Seeders       int         `json:"seeders"`
+	Leechers      int         `json:"leechers"`
+	SeedersKnown  bool        `json:"seedersKnown"`
+	Freeleech     bool        `json:"freeleech,omitempty"`
+	AgeHours      int         `json:"ageHours"`
+	PublishedAt   string      `json:"publishedAt,omitempty"`
+	PublishedUnix int64       `json:"publishedUnix,omitempty"`
+	Language      string      `json:"language"`
+	ReleaseGroup  string      `json:"releaseGroup"`
+	DownloadURL   string      `json:"downloadUrl,omitempty"`
+	MagnetURL     string      `json:"magnetUrl,omitempty"`
+	InfoHash      string      `json:"infoHash,omitempty"`
+	PageURL       string      `json:"pageUrl,omitempty"`
+	Score         int         `json:"score"`
+	IsUpgrade     bool        `json:"isUpgrade"`
+	Rejections    []string    `json:"rejections"`
 }
 
 type IndexerQueryDiag struct {
@@ -445,11 +462,40 @@ type NotificationItem struct {
 }
 
 type HealthCheckItem struct {
-	ID       string `json:"id"`
-	Source   string `json:"source"`
-	Severity string `json:"severity"` // "warning" | "error" | "ok"
-	Message  string `json:"message"`
-	Action   string `json:"action,omitempty"`
+	ID         string `json:"id"`
+	Source     string `json:"source"`
+	Target     string `json:"target,omitempty"`
+	Severity   string `json:"severity"` // "warning" | "error" | "ok"
+	Message    string `json:"message"`
+	Action     string `json:"action,omitempty"`
+	LatencyMs  int    `json:"latencyMs,omitempty"`
+	CheckedAt  string `json:"checkedAt,omitempty"`
+	LiveProbed bool   `json:"liveProbed,omitempty"`
+}
+
+type HealthCheckComponentProbe struct {
+	Category  string `json:"category"` // "indexer" | "download_client" | "root_folder" | "metadata" | "ai" | "database"
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	OK        bool   `json:"ok"`
+	Status    string `json:"status"` // "online" | "offline" | "skipped" | "warning"
+	LatencyMs int    `json:"latencyMs,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+	CheckedAt string `json:"checkedAt"`
+}
+
+type HealthCheckReport struct {
+	CheckedAt    string                      `json:"checkedAt"`
+	DurationMs   int                         `json:"durationMs"`
+	TotalProbed  int                         `json:"totalProbed"`
+	OnlineCount  int                         `json:"onlineCount"`
+	OfflineCount int                         `json:"offlineCount"`
+	IssueCount   int                         `json:"issueCount"`
+	ErrorCount   int                         `json:"errorCount"`
+	WarningCount int                         `json:"warningCount"`
+	Summary      string                      `json:"summary"`
+	Probes       []HealthCheckComponentProbe `json:"probes"`
+	Checks       []HealthCheckItem           `json:"checks"`
 }
 
 type ScheduledTaskInfo struct {
@@ -491,12 +537,44 @@ const (
 )
 
 type NotificationPrefs struct {
-	OnGrab          bool            `json:"onGrab"`
-	OnImport        bool            `json:"onImport"`
-	OnUpgrade       bool            `json:"onUpgrade"`
-	OnHealthIssue   bool            `json:"onHealthIssue"`
-	DigestFrequency DigestFrequency `json:"digestFrequency"`
-	WebhookURL      string          `json:"webhookUrl,omitempty"`
+	OnGrab             bool            `json:"onGrab"`
+	OnImport           bool            `json:"onImport"`
+	OnUpgrade          bool            `json:"onUpgrade"`
+	OnHealthIssue      bool            `json:"onHealthIssue"`
+	DigestFrequency    DigestFrequency `json:"digestFrequency"`
+	WebhookURL         string          `json:"webhookUrl,omitempty"`
+	PendingDigestCount int             `json:"pendingDigestCount,omitempty"`
+	LastDigestSentAt   string          `json:"lastDigestSentAt,omitempty"`
+	LastWebhookSentAt  string          `json:"lastWebhookSentAt,omitempty"`
+	LastWebhookStatus  string          `json:"lastWebhookStatus,omitempty"` // "ok" | "error" | ""
+	LastWebhookDetail  string          `json:"lastWebhookDetail,omitempty"`
+}
+
+type DigestBufferedEvent struct {
+	ID        string `json:"id"`
+	Category  string `json:"category"` // "grab" | "import" | "upgrade" | "health" | "system"
+	Title     string `json:"title"`
+	Message   string `json:"message"`
+	SeriesID  string `json:"seriesId,omitempty"`
+	Timestamp string `json:"timestamp"`
+}
+
+type WebhookTestOutcome struct {
+	Attempted  bool   `json:"attempted"`
+	OK         bool   `json:"ok"`
+	Provider   string `json:"provider,omitempty"`
+	StatusCode int    `json:"statusCode,omitempty"`
+	LatencyMs  int    `json:"latencyMs,omitempty"`
+	Detail     string `json:"detail"`
+}
+
+type DigestFlushOutcome struct {
+	FlushedAccounts     int                `json:"flushedAccounts"`
+	BufferedEventsCount int                `json:"bufferedEventsCount"`
+	Frequency           DigestFrequency    `json:"frequency"`
+	SummaryTitle        string             `json:"summaryTitle"`
+	SummaryMessage      string             `json:"summaryMessage"`
+	Webhook             WebhookTestOutcome `json:"webhook"`
 }
 
 type UserSessionDevice struct {
@@ -535,10 +613,93 @@ type UserProfile struct {
 }
 
 type UserAccount struct {
-	Profile           UserProfile `json:"profile"`
-	PasswordHash      string      `json:"passwordHash"`
-	TotpSecret        string      `json:"totpSecret,omitempty"`
-	PendingTotpSecret string      `json:"pendingTotpSecret,omitempty"`
+	Profile            UserProfile           `json:"profile"`
+	PasswordHash       string                `json:"passwordHash"`
+	TotpSecret         string                `json:"totpSecret,omitempty"`
+	PendingTotpSecret  string                `json:"pendingTotpSecret,omitempty"`
+	PendingDigest      []DigestBufferedEvent `json:"pendingDigest,omitempty"`
+	LastDigestWindowID string                `json:"lastDigestWindowId,omitempty"`
+}
+
+type RssIndexerCursor struct {
+	IndexerID          string `json:"indexerId"`
+	IndexerName        string `json:"indexerName"`
+	ETag               string `json:"etag,omitempty"`
+	LastModified       string `json:"lastModified,omitempty"`
+	LastTopFingerprint string `json:"lastTopFingerprint,omitempty"`
+	LastPublishedUnix  int64  `json:"lastPublishedUnix,omitempty"`
+	LastSyncedAt       string `json:"lastSyncedAt,omitempty"`
+	LastSyncedUnix     int64  `json:"lastSyncedUnix,omitempty"`
+	LastTotalItems     int    `json:"lastTotalItems"`
+	LastNewItems       int    `json:"lastNewItems"`
+	LastMatchedItems   int    `json:"lastMatchedItems"`
+	LastGrabbedItems   int    `json:"lastGrabbedItems"`
+	NotModified304     bool   `json:"notModified304,omitempty"`
+	LatencyMs          int    `json:"latencyMs,omitempty"`
+	LastError          string `json:"lastError,omitempty"`
+}
+
+type RssSeenItem struct {
+	Fingerprint   string `json:"fingerprint"`
+	IndexerID     string `json:"indexerId"`
+	Title         string `json:"title,omitempty"`
+	PublishedUnix int64  `json:"publishedUnix,omitempty"`
+	SeenAtUnix    int64  `json:"seenAtUnix"`
+}
+
+type RssGrabbedItemSummary struct {
+	SeriesID       string      `json:"seriesId"`
+	SeriesTitle    string      `json:"seriesTitle"`
+	EpisodeID      string      `json:"episodeId"`
+	EpisodeCode    string      `json:"episodeCode"`
+	ReleaseTitle   string      `json:"releaseTitle"`
+	Indexer        string      `json:"indexer"`
+	Quality        QualityTier `json:"quality"`
+	DownloadClient string      `json:"downloadClient"`
+	IsUpgrade      bool        `json:"isUpgrade"`
+}
+
+type RssIndexerSyncSummary struct {
+	IndexerID      string `json:"indexerId"`
+	IndexerName    string `json:"indexerName"`
+	OK             bool   `json:"ok"`
+	NotModified304 bool   `json:"notModified304,omitempty"`
+	TotalItems     int    `json:"totalItems"`
+	NewItems       int    `json:"newItems"`
+	SkippedSeen    int    `json:"skippedSeen"`
+	MatchedItems   int    `json:"matchedItems"`
+	GrabbedItems   int    `json:"grabbedItems"`
+	LatencyMs      int    `json:"latencyMs"`
+	Message        string `json:"message,omitempty"`
+}
+
+type RssSyncReport struct {
+	RunAt                   string                  `json:"runAt"`
+	Trigger                 string                  `json:"trigger"` // "manual" | "scheduled" | "full_resync"
+	DurationMs              int                     `json:"durationMs"`
+	EnabledRssIndexers      int                     `json:"enabledRssIndexers"`
+	SucceededIndexers       int                     `json:"succeededIndexers"`
+	FailedIndexers          int                     `json:"failedIndexers"`
+	NotModifiedIndexers     int                     `json:"notModifiedIndexers"`
+	TotalFeedItems          int                     `json:"totalFeedItems"`
+	IncrementalNewItems     int                     `json:"incrementalNewItems"`
+	SkippedSeenItems        int                     `json:"skippedSeenItems"`
+	DeferredRetryItems      int                     `json:"deferredRetryItems,omitempty"`
+	MatchedEpisodes         int                     `json:"matchedEpisodes"`
+	GrabbedMissingCount     int                     `json:"grabbedMissingCount"`
+	GrabbedUpgradeCount     int                     `json:"grabbedUpgradeCount"`
+	SkippedDownloaderReason string                  `json:"skippedDownloaderReason,omitempty"`
+	GrabbedItems            []RssGrabbedItemSummary `json:"grabbedItems,omitempty"`
+	IndexerSummaries        []RssIndexerSyncSummary `json:"indexerSummaries,omitempty"`
+}
+
+type RssSyncState struct {
+	LastSyncUnix              int64                       `json:"lastSyncUnix,omitempty"`
+	LibraryMonitorChangedUnix int64                       `json:"libraryMonitorChangedUnix,omitempty"`
+	SeenItemsCount            int                         `json:"seenItemsCount"`
+	Cursors                   map[string]RssIndexerCursor `json:"cursors,omitempty"`
+	SeenItems                 []RssSeenItem               `json:"seenItems,omitempty"`
+	LastReport                *RssSyncReport              `json:"lastReport,omitempty"`
 }
 
 type WorkspaceSnapshot struct {
@@ -551,6 +712,7 @@ type WorkspaceSnapshot struct {
 	Automation      AutomationConfig    `json:"automation"`
 	Metadata        MetadataConfig      `json:"metadata"`
 	AI              AIConfig            `json:"ai"`
+	RssSync         RssSyncState        `json:"rssSync"`
 	Queue           []QueueItem         `json:"queue"`
 	History         []HistoryRecord     `json:"history"`
 	Blocklist       []BlocklistItem     `json:"blocklist"`

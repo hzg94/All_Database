@@ -473,21 +473,45 @@ func minInt(a, b int) int {
 	return b
 }
 
-// ProbeRootFolder inspects real filesystem capacity via syscall.Statfs if the path exists locally,
-// or retains simulated NAS capacity metrics when pointing to virtual /media/* NAS mounts.
+// ProbeRootFolder inspects real filesystem accessibility, write permission, and capacity via syscall.Statfs,
+// distinguishing genuine broken/unmounted local directories from intentionally virtual NAS paths.
 func ProbeRootFolder(rf model.RootFolder, series []model.Series) model.RootFolder {
 	cleanPath := filepath.Clean(rf.Path)
-	if info, err := os.Stat(cleanPath); err == nil && info.IsDir() {
+	nowLabel := FormatLocalTimestamp(time.Now())
+
+	if info, err := os.Stat(cleanPath); err == nil {
+		if !info.IsDir() {
+			rf.Accessible = false
+			rf.Writable = false
+			rf.IsSimulated = false
+			rf.LastCheckedAt = nowLabel
+			rf.LastMessage = "目标路径存在但不是文件夹"
+			return rf
+		}
 		var stat syscall.Statfs_t
-		if err := syscall.Statfs(cleanPath, &stat); err == nil && stat.Blocks > 0 {
+		if statErr := syscall.Statfs(cleanPath, &stat); statErr == nil && stat.Blocks > 0 {
 			totalGB := float64(stat.Blocks*uint64(stat.Bsize)) / (1024 * 1024 * 1024)
 			freeGB := float64(stat.Bavail*uint64(stat.Bsize)) / (1024 * 1024 * 1024)
 			rf.TotalSpaceGB = math.Round(totalGB*10) / 10
 			rf.FreeSpaceGB = math.Round(freeGB*10) / 10
-			rf.Accessible = true
-			rf.IsSimulated = false
-			return rf
 		}
+		rf.Accessible = true
+		rf.IsSimulated = false
+		rf.Writable = isPathWritable(cleanPath)
+		rf.LastCheckedAt = nowLabel
+		if rf.Writable {
+			rf.LastMessage = fmt.Sprintf("本地磁盘挂载正常，可读写 (可用 %.1f / %.1f GB)", rf.FreeSpaceGB, rf.TotalSpaceGB)
+		} else {
+			rf.LastMessage = "目录存在但当前进程无写入权限（只读）"
+		}
+		return rf
+	} else if !rf.IsSimulated {
+		// A real local directory that was previously mounted on disk is now missing, disconnected, or inaccessible
+		rf.Accessible = false
+		rf.Writable = false
+		rf.LastCheckedAt = nowLabel
+		rf.LastMessage = fmt.Sprintf("目录不存在或已断开挂载 (%v)", err)
+		return rf
 	}
 
 	// Virtual/NAS path mode (e.g. /media/tv, /media/anime, /media/uhd-series)
@@ -496,7 +520,10 @@ func ProbeRootFolder(rf model.RootFolder, series []model.Series) model.RootFolde
 		rf.FreeSpaceGB = 3200
 	}
 	rf.Accessible = true
+	rf.Writable = true
 	rf.IsSimulated = true
+	rf.LastCheckedAt = nowLabel
+	rf.LastMessage = "虚拟 NAS 路径模式"
 	return rf
 }
 
@@ -545,192 +572,11 @@ func TestEndpointConnectivity(rawURL string, host string, port int) (ok bool, la
 	return false, ms, fmt.Sprintf("无法连接到 %s: %v", addr, err)
 }
 
-func ComputeHealthChecks(ws model.WorkspaceSnapshot) []model.HealthCheckItem {
-	checks := []model.HealthCheckItem{}
 
-	enabledIndexers := 0
-	for _, idx := range ws.Indexers {
-		if idx.EnableRss || idx.EnableAutomaticSearch || idx.EnableInteractiveSearch {
-			enabledIndexers++
-		}
-		switch idx.Status {
-		case "offline":
-			checks = append(checks, model.HealthCheckItem{
-				ID:       "hc-idx-" + idx.ID,
-				Source:   "索引器",
-				Severity: "warning",
-				Message:  fmt.Sprintf("索引器「%s」真实握手失败（离线），请检查网络连通性或配置 HTTP/SOCKS5 代理", idx.Name),
-				Action:   "settings:indexers",
-			})
-		case "unverified", "warning":
-			checks = append(checks, model.HealthCheckItem{
-				ID:       "hc-idx-" + idx.ID,
-				Source:   "索引器",
-				Severity: "warning",
-				Message:  fmt.Sprintf("索引器「%s」尚未执行真实连通性验证或存在响应告警", idx.Name),
-				Action:   "settings:indexers",
-			})
-		}
-	}
-	if enabledIndexers == 0 {
-		checks = append(checks, model.HealthCheckItem{
-			ID:       "hc-no-indexer",
-			Source:   "索引器",
-			Severity: "error",
-			Message:  "当前没有启用任何可用索引器，RSS 订阅与自动检索将无法工作",
-			Action:   "settings:indexers",
-		})
-	}
-
-	enabledClients := 0
-	onlineClients := 0
-	offlineClients := 0
-	for _, c := range ws.DownloadClients {
-		if !c.Enabled {
-			continue
-		}
-		enabledClients++
-		switch c.Status {
-		case "online":
-			onlineClients++
-		case "offline":
-			offlineClients++
-		}
-	}
-	if len(ws.DownloadClients) == 0 {
-		checks = append(checks, model.HealthCheckItem{
-			ID:       "hc-no-client",
-			Source:   "下载客户端",
-			Severity: "error",
-			Message:  "尚未配置任何下载器，无法创建下载任务；请前往「下载客户端」添加并启用可用节点",
-			Action:   "settings:clients",
-		})
-	} else if enabledClients == 0 {
-		checks = append(checks, model.HealthCheckItem{
-			ID:       "hc-no-client",
-			Source:   "下载客户端",
-			Severity: "error",
-			Message:  "所有下载客户端均已停用，无法创建下载任务；请至少启用一个下载器",
-			Action:   "settings:clients",
-		})
-	} else if onlineClients == 0 {
-		if offlineClients == enabledClients {
-			checks = append(checks, model.HealthCheckItem{
-				ID:       "hc-client-offline",
-				Source:   "下载客户端",
-				Severity: "error",
-				Message:  "所有已启用的下载客户端均连接失败（离线），无法创建下载任务",
-				Action:   "settings:clients",
-			})
-		} else {
-			checks = append(checks, model.HealthCheckItem{
-				ID:       "hc-client-unverified",
-				Source:   "下载客户端",
-				Severity: "warning",
-				Message:  "已启用的下载客户端尚未验证连通性；创建下载任务前将自动探测，建议先测试连接",
-				Action:   "settings:clients",
-			})
-		}
-	}
-
-	if len(ws.RootFolders) == 0 {
-		checks = append(checks, model.HealthCheckItem{
-			ID:       "hc-no-root-folder",
-			Source:   "存储路径",
-			Severity: "warning",
-			Message:  "尚未配置媒体库存储路径，请前往「媒体命名与存储」通过文件管理器添加路径",
-			Action:   "settings:naming",
-		})
-	}
-
-	for _, rf := range ws.RootFolders {
-		if rf.TotalSpaceGB > 0 {
-			freeRatio := rf.FreeSpaceGB / rf.TotalSpaceGB
-			if rf.FreeSpaceGB < 100 || freeRatio < 0.08 {
-				checks = append(checks, model.HealthCheckItem{
-					ID:       "hc-disk-" + rf.ID,
-					Source:   "存储空间",
-					Severity: "warning",
-					Message:  fmt.Sprintf("根目录 %s 剩余空间偏低 (仅剩 %.1f GB)", rf.Path, rf.FreeSpaceGB),
-					Action:   "settings:naming",
-				})
-			}
-		}
-	}
-
-	for _, q := range ws.Queue {
-		if q.Status == "failed" {
-			msg := fmt.Sprintf("《%s》%s 下载任务异常，等待重试或拉黑重抓", q.SeriesTitle, FormatEpisodeCode(q.SeasonNumber, q.EpisodeNumber))
-			if q.ErrorMessage != "" {
-				msg = fmt.Sprintf("《%s》%s：%s", q.SeriesTitle, FormatEpisodeCode(q.SeasonNumber, q.EpisodeNumber), q.ErrorMessage)
-			}
-			checks = append(checks, model.HealthCheckItem{
-				ID:       "hc-q-" + q.ID,
-				Source:   "下载队列",
-				Severity: "warning",
-				Message:  msg,
-				Action:   "activity:queue",
-			})
-		} else if q.Status == "completed" && q.ErrorMessage != "" {
-			checks = append(checks, model.HealthCheckItem{
-				ID:       "hc-q-imp-" + q.ID,
-				Source:   "下载入库",
-				Severity: "warning",
-				Message:  fmt.Sprintf("《%s》%s 已下载完成但自动归档受阻：%s", q.SeriesTitle, FormatEpisodeCode(q.SeasonNumber, q.EpisodeNumber), q.ErrorMessage),
-				Action:   "settings:clients",
-			})
-		}
-	}
-
-	if len(checks) == 0 {
-		checks = append(checks, model.HealthCheckItem{
-			ID:       "hc-all-ok",
-			Source:   "系统巡检",
-			Severity: "ok",
-			Message:  "所有索引器、下载客户端与媒体库存储根目录均运行正常",
-		})
-	}
-	return checks
-}
 
 // BuildCalendarICS exports an RFC 5545 iCalendar feed for monitored series air dates.
 func BuildCalendarICS(seriesList []model.Series, includeUnmonitored bool) string {
-	var b strings.Builder
-	b.WriteString("BEGIN:VCALENDAR\r\n")
-	b.WriteString("VERSION:2.0\r\n")
-	b.WriteString("PRODID:-//Jumai//TV Automation Calendar//CN\r\n")
-	b.WriteString("CALSCALE:GREGORIAN\r\n")
-	b.WriteString("X-WR-CALNAME:剧脉 · 剧集播出排期\r\n")
-	stamp := time.Now().UTC().Format("20060102T150405Z")
-
-	for _, s := range seriesList {
-		if !includeUnmonitored && !s.Monitored {
-			continue
-		}
-		for _, season := range s.Seasons {
-			for _, ep := range season.Episodes {
-				if !includeUnmonitored && !ep.Monitored {
-					continue
-				}
-				dateCompact := strings.ReplaceAll(ep.AirDate, "-", "")
-				if len(dateCompact) != 8 {
-					continue
-				}
-				code := FormatEpisodeCode(ep.SeasonNumber, ep.EpisodeNumber)
-				summary := fmt.Sprintf("%s - %s - %s", s.Title, code, ep.Title)
-				desc := fmt.Sprintf("电视网: %s | 状态: %s", s.Network, ep.Status)
-				b.WriteString("BEGIN:VEVENT\r\n")
-				b.WriteString(fmt.Sprintf("UID:%s@jumai.local\r\n", ep.ID))
-				b.WriteString(fmt.Sprintf("DTSTAMP:%s\r\n", stamp))
-				b.WriteString(fmt.Sprintf("DTSTART;VALUE=DATE:%s\r\n", dateCompact))
-				b.WriteString(fmt.Sprintf("SUMMARY:%s\r\n", escapeICS(summary)))
-				b.WriteString(fmt.Sprintf("DESCRIPTION:%s\r\n", escapeICS(desc)))
-				b.WriteString("END:VEVENT\r\n")
-			}
-		}
-	}
-	b.WriteString("END:VCALENDAR\r\n")
-	return b.String()
+	return BuildCalendarICSWithPrefs(seriesList, includeUnmonitored, "Asia/Shanghai", LocaleZhCN)
 }
 
 func escapeICS(s string) string {

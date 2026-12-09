@@ -27,11 +27,14 @@ func installAPIMockTransport(t *testing.T) *apiMockTransport {
 		handlers: make(map[string]http.Handler),
 	}
 	prevDL := engine.CustomDownloadTransport
+	prevWH := engine.CustomWebhookTransport
 	prevIdx := indexer.CustomTransport
 	engine.CustomDownloadTransport = tr
+	engine.CustomWebhookTransport = tr
 	indexer.CustomTransport = tr
 	t.Cleanup(func() {
 		engine.CustomDownloadTransport = prevDL
+		engine.CustomWebhookTransport = prevWH
 		indexer.CustomTransport = prevIdx
 	})
 	return tr

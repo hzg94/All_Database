@@ -60,6 +60,7 @@ func (f *FileStore) Load() (model.FullDatabaseState, error) {
 	}
 	st.Workspace.Metadata = NormalizeMetadataConfig(st.Workspace.Metadata)
 	st.Workspace.AI = NormalizeAIConfig(st.Workspace.AI)
+	st.Workspace.RssSync.SeenItemsCount = len(st.Workspace.RssSync.SeenItems)
 	return st, nil
 }
 

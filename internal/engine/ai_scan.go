@@ -58,6 +58,23 @@ func (s *Service) UpdateAIConfig(cfg model.AIConfig) (model.AIConfig, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := store.NormalizeAIConfig(s.state.Workspace.AI)
+	if normalized.Enabled &&
+		prev.Provider == normalized.Provider &&
+		prev.BaseURL == normalized.BaseURL &&
+		prev.Model == normalized.Model &&
+		strings.TrimSpace(s.state.Workspace.AI.APIKey) == normalized.APIKey &&
+		prev.HttpProxy == normalized.HttpProxy {
+		normalized.Status = s.state.Workspace.AI.Status
+		normalized.LatencyMs = s.state.Workspace.AI.LatencyMs
+		normalized.LastMessage = s.state.Workspace.AI.LastMessage
+		normalized.LastCheckedAt = s.state.Workspace.AI.LastCheckedAt
+	} else {
+		normalized.Status = ""
+		normalized.LatencyMs = 0
+		normalized.LastMessage = ""
+		normalized.LastCheckedAt = ""
+	}
 	s.state.Workspace.AI = normalized
 	if err := s.persistLocked(); err != nil {
 		return model.AIConfig{}, err
@@ -80,7 +97,33 @@ func (s *Service) TestAIProvider(ctx context.Context, draft *model.AIConfig) (bo
 		merged.Enabled = true
 		cfg = merged
 	}
-	return s.ai.TestConnection(ctx, cfg)
+	ok, ms, detail := s.ai.TestConnection(ctx, cfg)
+
+	nowLabel := FormatLocalTimestamp(time.Now())
+	s.mu.Lock()
+	cur := store.NormalizeAIConfig(s.state.Workspace.AI)
+	changed := false
+	if cur.Provider == cfg.Provider &&
+		cur.BaseURL == cfg.BaseURL &&
+		cur.Model == cfg.Model &&
+		strings.TrimSpace(s.state.Workspace.AI.APIKey) == strings.TrimSpace(cfg.APIKey) &&
+		cur.HttpProxy == cfg.HttpProxy {
+		if ok {
+			s.state.Workspace.AI.Status = "online"
+		} else {
+			s.state.Workspace.AI.Status = "offline"
+		}
+		s.state.Workspace.AI.LatencyMs = ms
+		s.state.Workspace.AI.LastMessage = detail
+		s.state.Workspace.AI.LastCheckedAt = nowLabel
+		_ = s.persistLocked()
+		changed = true
+	}
+	s.mu.Unlock()
+	if changed {
+		s.broadcastState("workspace_updated", nil)
+	}
+	return ok, ms, detail
 }
 
 type scannedLocalMedia struct {
@@ -1886,6 +1929,9 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 	}
 
 	s.state.Workspace.Series = append([]model.Series{created}, s.state.Workspace.Series...)
+	if created.Monitored {
+		s.bumpRssLibraryMonitorVersionLocked()
+	}
 	if err := s.persistLocked(); err != nil {
 		return model.Series{}, err
 	}

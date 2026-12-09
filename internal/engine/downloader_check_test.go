@@ -770,3 +770,194 @@ func TestRealDownloadLifecycleAndPhysicalImport(t *testing.T) {
 		t.Fatalf("expected Aria2 forceRemove RPC for gid-real-0002, got %q", aria2RemovedGID)
 	}
 }
+
+func TestHardlinkImportNeverLinksUnrelatedSeriesInMediaRootOrSharedDir(t *testing.T) {
+	router := newMockDownloadRouter(t)
+
+	// Unified /media root matching Docker Compose (- ./media:/media) where existing Emby/Jellyfin shows
+	// already reside alongside a /media/downloads folder.
+	mediaRoot := filepath.Join(t.TempDir(), "media")
+	downloadsDir := filepath.Join(mediaRoot, "downloads")
+	otherShowDir := filepath.Join(mediaRoot, "G", "怪奇物语(2016)", "Season 01")
+	if err := os.MkdirAll(downloadsDir, 0o755); err != nil {
+		t.Fatalf("mkdir downloadsDir: %v", err)
+	}
+	if err := os.MkdirAll(otherShowDir, 0o755); err != nil {
+		t.Fatalf("mkdir otherShowDir: %v", err)
+	}
+
+	// Plant a larger existing S01E09.mkv + 3 scraped sidecar files (.nfo, .zh.srt, .ass) of another show in /media
+	otherLibraryVideo := filepath.Join(otherShowDir, "怪奇物语(2016) - S01E09 - 1080P.mkv")
+	_ = os.WriteFile(otherLibraryVideo, []byte(strings.Repeat("unrelated-other-show-mkv-", 200)), 0o644)
+	_ = os.WriteFile(filepath.Join(otherShowDir, "怪奇物语(2016) - S01E09 - 1080P.nfo"), []byte("<episodedetails/>"), 0o644)
+	_ = os.WriteFile(filepath.Join(otherShowDir, "怪奇物语(2016) - S01E09 - 1080P.zh.srt"), []byte("1\n00:00:01,000 --> 00:00:02,000\nsub1"), 0o644)
+	_ = os.WriteFile(filepath.Join(otherShowDir, "怪奇物语(2016) - S01E09 - 1080P.ass"), []byte("[Script Info]"), 0o644)
+
+	// Also plant an unrelated S01E09.mkv + 3 sidecars in the shared /media/downloads directory
+	otherDownloadVideo := filepath.Join(downloadsDir, "Another.Drama.S01E09.1080p.WEB-DL.mkv")
+	_ = os.WriteFile(otherDownloadVideo, []byte(strings.Repeat("unrelated-download-drama-", 200)), 0o644)
+	_ = os.WriteFile(filepath.Join(downloadsDir, "Another.Drama.S01E09.1080p.WEB-DL.nfo"), []byte("nfo"), 0o644)
+	_ = os.WriteFile(filepath.Join(downloadsDir, "Another.Drama.S01E09.1080p.WEB-DL.chs.srt"), []byte("srt"), 0o644)
+	_ = os.WriteFile(filepath.Join(downloadsDir, "Another.Drama.S01E09.1080p.WEB-DL.cht.ass"), []byte("ass"), 0o644)
+
+	mockQB := newStatefulMockQB()
+	router.register("127.0.0.1", 18092, mockQB)
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc, err := NewService(st, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if _, err := svc.AddRootFolder(mediaRoot, 0, 0); err != nil {
+		t.Fatalf("AddRootFolder: %v", err)
+	}
+
+	// Simulate common Docker Compose misconfiguration: qBittorrent saves to /downloads,
+	// while user mapped RemotePath=/downloads -> LocalPath=/media (off by /downloads).
+	_, err = svc.SaveDownloadClient(model.DownloadClient{
+		Name:                     "Docker-qB",
+		Implementation:           "qBittorrent",
+		Host:                     "127.0.0.1",
+		Port:                     18092,
+		SavePath:                 "/downloads",
+		RemotePath:               "/downloads",
+		LocalPath:                mediaRoot,
+		RemoveCompletedDownloads: false,
+		Enabled:                  true,
+	})
+	if err != nil {
+		t.Fatalf("SaveDownloadClient: %v", err)
+	}
+
+	kurumi, _, _, err := svc.AddSeriesEx(AddSeriesInput{
+		CatalogItem: model.CatalogSeriesItem{
+			Title:             "FX战士久留美",
+			OriginalTitle:     "FX戦士くるみちゃん",
+			Year:              2026,
+			SeriesType:        model.SeriesAnime,
+			SeasonsCount:      1,
+			EpisodesPerSeason: 12,
+		},
+		QualityProfileID: "qp-anime-1080",
+		RootFolder:       mediaRoot,
+		MonitorStrategy:  model.MonitorAll,
+	})
+	if err != nil {
+		t.Fatalf("AddSeriesEx: %v", err)
+	}
+	ep9ID := kurumi.Seasons[0].Episodes[8].ID
+	hashEp9 := "9999888877776666555544443333222211110009"
+	relTitle := "【悠哈璃羽字幕社】[FX战士久留美 / FX Senshi Kurumi-chan][09][1080p HEVC][CHT_JP][繁日内嵌]"
+
+	q9, err := svc.GrabRelease(kurumi.ID, ep9ID, model.ReleaseCandidate{
+		ID:        "rel-kurumi-09",
+		Title:     relTitle,
+		Indexer:   "动漫花园 DMHY",
+		Protocol:  "Torrent",
+		Quality:   model.QualityWEBDL1080p,
+		InfoHash:  hashEp9,
+		MagnetURL: "magnet:?xt=urn:btih:" + hashEp9 + "&dn=" + relTitle,
+	})
+	if err != nil {
+		t.Fatalf("GrabRelease: %v", err)
+	}
+
+	// 1. Even if target file already pre-allocated on disk while download is at 25%, manual import MUST reject
+	realKurumiMP4 := filepath.Join(downloadsDir, "[UHA-WINGS][FX Senshi Kurumi-chan][09][x265 1080p][CHT_JP].mp4")
+	_ = os.WriteFile(realKurumiMP4, []byte("kurumi-ep09-real-hardsub-mp4-stream"), 0o644)
+	mockQB.setTorrentProgress(hashEp9, 0.25, 8*1024*1024, 90, "downloading", "/downloads", "/downloads/[UHA-WINGS][FX Senshi Kurumi-chan][09][x265 1080p][CHT_JP].mp4")
+	if impErr := svc.CompleteQueueImport(q9.ID); !errors.Is(impErr, ErrValidation) || !strings.Contains(impErr.Error(), "尚未下载完成") {
+		t.Fatalf("expected premature manual import rejection even with pre-allocated file on disk, got %v", impErr)
+	}
+
+	// 2. When qBittorrent reports an unmounted container path that does NOT exist locally, it MUST NOT fall back to linking
+	// the unrelated S01E09.mkv from /media/G/怪奇物语(2016) or /media/downloads/Another.Drama!
+	mockQB.setTorrentProgress(hashEp9, 1.0, 0, 0, "uploading", "/unmounted-box", "/unmounted-box/[UHA-WINGS][FX Senshi Kurumi-chan][09][x265 1080p][CHT_JP].mp4")
+	_, importedWrong, syncErr := svc.SyncDownloadQueue()
+	if syncErr != nil || importedWrong != 0 {
+		t.Fatalf("expected 0 auto-imports when reported ContentPath is inaccessible, got imported=%d err=%v", importedWrong, syncErr)
+	}
+	qAfterFail := svc.GetBootstrapPayload().Workspace.Queue
+	if len(qAfterFail) != 1 || qAfterFail[0].ErrorMessage == "" {
+		t.Fatalf("expected queue item retained with path diagnostic ErrorMessage, got %+v", qAfterFail)
+	}
+
+	// 3. When qBittorrent reports ContentPath under /downloads (and real file is at /media/downloads/<exact-file>),
+	// SyncDownloadQueue must link the EXACT Kurumi .mp4 (with 0 unrelated sidecars) — NOT the other show's .mkv!
+	mockQB.setTorrentProgress(hashEp9, 1.0, 0, 0, "uploading", "/downloads", "/downloads/[UHA-WINGS][FX Senshi Kurumi-chan][09][x265 1080p][CHT_JP].mp4")
+	_, importedOK, syncErr := svc.SyncDownloadQueue()
+	if syncErr != nil || importedOK != 1 {
+		t.Fatalf("expected exact Kurumi .mp4 auto-imported, got imported=%d err=%v", importedOK, syncErr)
+	}
+
+	boot := svc.GetBootstrapPayload()
+	gotEp9 := boot.Workspace.Series[0].Seasons[0].Episodes[8]
+	wantDst := filepath.Join(mediaRoot, "F", "FX战士久留美(2026)", "Season 01", "FX战士久留美(2026) - S01E09 - 1080P.mp4")
+	if gotEp9.FilePath != wantDst {
+		t.Fatalf("expected imported FilePath=%s, got %s", wantDst, gotEp9.FilePath)
+	}
+	srcStat, err := os.Stat(realKurumiMP4)
+	if err != nil {
+		t.Fatalf("stat realKurumiMP4: %v", err)
+	}
+	dstStat, err := os.Stat(gotEp9.FilePath)
+	if err != nil {
+		t.Fatalf("stat dst FilePath: %v", err)
+	}
+	otherStat, _ := os.Stat(otherLibraryVideo)
+	if !os.SameFile(srcStat, dstStat) {
+		t.Fatalf("expected hardlink inode to match realKurumiMP4, but SameFile=false")
+	}
+	if otherStat != nil && os.SameFile(otherStat, dstStat) {
+		t.Fatalf("CRITICAL: hardlink points to unrelated library series file!")
+	}
+	if len(boot.Workspace.History) == 0 || strings.Contains(boot.Workspace.History[0].Details, "外挂字幕/NFO") {
+		t.Fatalf("expected 0 unrelated sidecar/NFO imports in history, got %q", boot.Workspace.History[0].Details)
+	}
+
+	// 4. Verify sub-categorized existing ManualInPlace series folder anchoring (e.g. /media/动漫/F/FX战士久留美(2026)/Season 01)
+	subCatSeasonDir := filepath.Join(mediaRoot, "动漫", "F", "FX战士久留美(2026)", "Season 01")
+	if err := os.MkdirAll(subCatSeasonDir, 0o755); err != nil {
+		t.Fatalf("mkdir subCatSeasonDir: %v", err)
+	}
+	ep1InPlace := filepath.Join(subCatSeasonDir, "FX战士久留美(2026) - S01E01 - 1080P.mp4")
+	_ = os.WriteFile(ep1InPlace, []byte("kurumi-ep01-existing"), 0o644)
+	ep1ID := kurumi.Seasons[0].Episodes[0].ID
+	if _, err := svc.ManualBindFiles(model.ManualBindRequest{
+		Mode:  model.ManualBindInPlace,
+		Items: []model.ManualBindItemInput{{FilePath: ep1InPlace, SeriesID: kurumi.ID, EpisodeID: ep1ID}},
+	}); err != nil {
+		t.Fatalf("ManualBindFiles(ep1 inplace): %v", err)
+	}
+
+	ep10ID := kurumi.Seasons[0].Episodes[9].ID
+	hashEp10 := "aaaa888877776666555544443333222211110010"
+	realKurumiEp10 := filepath.Join(downloadsDir, "[UHA-WINGS][FX Senshi Kurumi-chan][10][x265 1080p][CHT_JP].mp4")
+	_ = os.WriteFile(realKurumiEp10, []byte("kurumi-ep10-real-mp4"), 0o644)
+	if _, err := svc.GrabRelease(kurumi.ID, ep10ID, model.ReleaseCandidate{
+		ID:        "rel-kurumi-10",
+		Title:     "【悠哈璃羽字幕社】[FX战士久留美 / FX Senshi Kurumi-chan][10][1080p HEVC][CHT_JP][繁日内嵌]",
+		Indexer:   "动漫花园 DMHY",
+		Protocol:  "Torrent",
+		Quality:   model.QualityWEBDL1080p,
+		InfoHash:  hashEp10,
+		MagnetURL: "magnet:?xt=urn:btih:" + hashEp10,
+	}); err != nil {
+		t.Fatalf("GrabRelease(ep10): %v", err)
+	}
+	mockQB.setTorrentProgress(hashEp10, 1.0, 0, 0, "uploading", "/downloads", "/downloads/[UHA-WINGS][FX Senshi Kurumi-chan][10][x265 1080p][CHT_JP].mp4")
+	if _, imp10, err := svc.SyncDownloadQueue(); err != nil || imp10 != 1 {
+		t.Fatalf("expected ep10 imported alongside existing sub-category folder: imp=%d err=%v", imp10, err)
+	}
+	gotEp10 := svc.GetBootstrapPayload().Workspace.Series[0].Seasons[0].Episodes[9]
+	wantEp10Dst := filepath.Join(subCatSeasonDir, "FX战士久留美(2026) - S01E10 - 1080P.mp4")
+	if gotEp10.FilePath != wantEp10Dst {
+		t.Fatalf("expected ep10 archived into existing series season folder %s, got %s", wantEp10Dst, gotEp10.FilePath)
+	}
+}
+

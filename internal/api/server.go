@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"jumai/internal/engine"
 	"jumai/internal/model"
@@ -391,6 +392,58 @@ func (s *Server) registerRoutes() {
 		})
 	}))
 
+	s.mux.HandleFunc("PATCH /api/v3/members/{id}", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
+		u, _ := currentUser(r)
+		var input engine.UpdateMemberInput
+		if err := decodeJSON(r, &input); err != nil {
+			writeError(w, err)
+			return
+		}
+		targetID := r.PathValue("id")
+		member, err := s.svc.UpdateMember(u.ID, targetID, input)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		resp := map[string]any{
+			"ok":      true,
+			"member":  member,
+			"members": s.svc.ListMembers(),
+		}
+		if u.ID == targetID {
+			if st := s.svc.GetAuthStatus(extractToken(r)); st.User != nil {
+				resp["currentUser"] = st.User
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/members/{id}/password", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
+		u, th := currentUser(r)
+		var input engine.ResetMemberPasswordInput
+		if err := decodeJSON(r, &input); err != nil {
+			writeError(w, err)
+			return
+		}
+		targetID := r.PathValue("id")
+		member, err := s.svc.ResetMemberPassword(u.ID, th, targetID, input)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		resp := map[string]any{
+			"ok":      true,
+			"member":  member,
+			"members": s.svc.ListMembers(),
+		}
+		if u.ID == targetID {
+			if st := s.svc.GetAuthStatus(extractToken(r)); st.User != nil {
+				resp["currentUser"] = st.User
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
 	s.mux.HandleFunc("DELETE /api/v3/members/{id}", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
 		u, _ := currentUser(r)
 		if err := s.svc.DeleteMember(u.ID, r.PathValue("id")); err != nil {
@@ -474,15 +527,18 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		affected, err := s.svc.MassEditSeries(input)
+		affected, stats, err := s.svc.MassEditSeriesEx(input)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        true,
-			"affected":  affected,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"ok":              true,
+			"affected":        affected,
+			"deletedFiles":    stats.DeletedFiles,
+			"deletedSidecars": stats.DeletedSidecars,
+			"deletedDirs":     stats.DeletedDirs,
+			"bootstrap":       s.svc.GetBootstrapPayload(),
 		})
 	}))
 
@@ -505,13 +561,22 @@ func (s *Server) registerRoutes() {
 	}))
 
 	s.mux.HandleFunc("DELETE /api/v3/series/{id}", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
-		if err := s.svc.DeleteSeries(r.PathValue("id")); err != nil {
+		deleteFiles := true
+		if raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("deleteFiles"))); raw == "false" || raw == "0" {
+			deleteFiles = false
+		}
+		stats, err := s.svc.DeleteSeriesWithOptions(r.PathValue("id"), deleteFiles)
+		if err != nil {
 			writeError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        true,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"ok":              true,
+			"deleteFiles":     deleteFiles,
+			"deletedFiles":    stats.DeletedFiles,
+			"deletedSidecars": stats.DeletedSidecars,
+			"deletedDirs":     stats.DeletedDirs,
+			"bootstrap":       s.svc.GetBootstrapPayload(),
 		})
 	}))
 
@@ -555,11 +620,18 @@ func (s *Server) registerRoutes() {
 	}))
 
 	s.mux.HandleFunc("DELETE /api/v3/series/{id}/episodes/{episodeId}/file", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
-		if _, err := s.svc.DeleteEpisodeFile(r.PathValue("id"), r.PathValue("episodeId")); err != nil {
+		_, stats, err := s.svc.DeleteEpisodeFileEx(r.PathValue("id"), r.PathValue("episodeId"))
+		if err != nil {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"deletedFiles":    stats.DeletedFiles,
+			"deletedSidecars": stats.DeletedSidecars,
+			"deletedDirs":     stats.DeletedDirs,
+			"bootstrap":       s.svc.GetBootstrapPayload(),
+		})
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/series/{id}/episodes/{episodeId}/bind", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
@@ -1544,9 +1616,60 @@ func (s *Server) registerRoutes() {
 		})
 	}))
 
-	// Tasks, Notifications, Backup & iCal Feed
+	// Tasks, Real-Time Health Check, Notifications, Backup & iCal Feed
+	s.mux.HandleFunc("POST /api/v3/system/health/check", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		report, err := s.svc.RunHealthCheckLive(r.Context())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"result":    report.Summary,
+			"report":    report,
+			"bootstrap": s.svc.GetBootstrapPayload(),
+		})
+	}))
+
 	s.mux.HandleFunc("POST /api/v3/system/tasks/{id}/run", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
-		result, err := s.svc.RunScheduledTask(r.PathValue("id"))
+		taskID := r.PathValue("id")
+		if taskID == "task-health-check" {
+			report, err := s.svc.RunHealthCheckLive(r.Context())
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":        true,
+				"result":    report.Summary,
+				"report":    report,
+				"bootstrap": s.svc.GetBootstrapPayload(),
+			})
+			return
+		}
+		if taskID == "task-rss-sync" {
+			full := r.URL.Query().Get("full") == "true" || r.URL.Query().Get("full") == "1"
+			trigger := "manual"
+			if full {
+				trigger = "full_resync"
+			}
+			report, result, err := s.svc.RunRssSync(r.Context(), engine.RssSyncOptions{
+				Trigger:         trigger,
+				ForceFullResync: full,
+			})
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":        true,
+				"result":    result,
+				"rssReport": report,
+				"bootstrap": s.svc.GetBootstrapPayload(),
+			})
+			return
+		}
+		result, err := s.svc.RunScheduledTask(taskID)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -1554,6 +1677,51 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"result":    result,
+			"bootstrap": s.svc.GetBootstrapPayload(),
+		})
+	}))
+
+	s.mux.HandleFunc("PATCH /api/v3/system/tasks/{id}", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		taskID := r.PathValue("id")
+		var req struct {
+			IntervalMinutes int `json:"intervalMinutes"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		task, err := s.svc.UpdateScheduledTaskInterval(taskID, req.IntervalMinutes)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"task":      task,
+			"bootstrap": s.svc.GetBootstrapPayload(),
+		})
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/system/rss-sync/reset", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			RunNow *bool `json:"runNow"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(&req)
+		}
+		runNow := true
+		if req.RunNow != nil {
+			runNow = *req.RunNow
+		}
+		report, result, err := s.svc.ResetRssSyncState(r.Context(), runNow)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"result":    result,
+			"rssReport": report,
 			"bootstrap": s.svc.GetBootstrapPayload(),
 		})
 	}))
@@ -1569,8 +1737,64 @@ func (s *Server) registerRoutes() {
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/notifications/test", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = s.svc.SendTestNotification()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		u, th := currentUser(r)
+		uid := ""
+		if u != nil {
+			uid = u.ID
+		}
+		item, wh, updatedUser, err := s.svc.SendTestNotificationForUser(uid, th)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		resp := map[string]any{
+			"ok":        true,
+			"item":      item,
+			"webhook":   wh,
+			"bootstrap": s.svc.GetBootstrapPayload(),
+		}
+		if updatedUser != nil {
+			resp["user"] = updatedUser
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/notifications/webhook/test", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
+		u, th := currentUser(r)
+		var req struct {
+			WebhookURL string `json:"webhookUrl"`
+		}
+		if r.Body != nil && r.ContentLength != 0 {
+			_ = json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(&req)
+		}
+		wh, updatedUser, err := s.svc.TestUserWebhook(u.ID, th, req.WebhookURL)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		resp := map[string]any{
+			"ok":      wh.OK,
+			"webhook": wh,
+		}
+		if updatedUser != nil {
+			resp["user"] = updatedUser
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/notifications/digest/flush", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
+		u, th := currentUser(r)
+		outcome, updatedUser, err := s.svc.FlushAccountDigestNow(u.ID, th, time.Now())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        !outcome.Webhook.Attempted || outcome.Webhook.OK,
+			"digest":    outcome,
+			"user":      updatedUser,
+			"bootstrap": s.svc.GetBootstrapPayload(),
+		})
 	}))
 
 	s.mux.HandleFunc("GET /api/v3/system/backup", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
@@ -1592,8 +1816,18 @@ func (s *Server) registerRoutes() {
 	}))
 
 	s.mux.HandleFunc("GET /api/v3/feed/calendar.ics", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
-		unmon := r.URL.Query().Get("unmonitored") == "true"
-		ics := s.svc.GenerateICSFeed(unmon)
+		u, _ := currentUser(r)
+		q := r.URL.Query()
+		unmon := q.Get("unmonitored") == "true"
+		tz := strings.TrimSpace(q.Get("tz"))
+		if tz == "" && u != nil {
+			tz = u.Timezone
+		}
+		lang := strings.TrimSpace(q.Get("lang"))
+		if lang == "" && u != nil {
+			lang = u.Language
+		}
+		ics := s.svc.GenerateICSFeedForUser(unmon, tz, lang)
 		w.Header().Set("Content-Type", "text/calendar; charset=utf-8")
 		w.Header().Set("Content-Disposition", "inline; filename=\"jumai-calendar.ics\"")
 		w.WriteHeader(http.StatusOK)
