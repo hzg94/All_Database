@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { motion } from 'motion/react';
+import { useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
   Ban,
@@ -18,6 +18,7 @@ import {
   ALL_QUALITIES,
   type AutomationConfig,
   type BlocklistItem,
+  type DownloadClient,
   type HistoryEventType,
   type HistoryRecord,
   type QualityTier,
@@ -32,12 +33,17 @@ interface ActivityViewProps {
   queue: QueueItem[];
   history: HistoryRecord[];
   blocklist: BlocklistItem[];
+  downloadClients?: DownloadClient[];
   automation: AutomationConfig;
   canEdit: boolean;
   isAdmin: boolean;
   onTogglePause: (queueItemId: string) => void;
-  onCompleteImport: (queueItemId: string) => void;
-  onRemoveQueue: (queueItemId: string, addToBlocklist: boolean) => void;
+  onCompleteImport: (queueItemId: string, removeSource?: boolean) => void;
+  onRemoveQueue: (
+    queueItemId: string,
+    addToBlocklist: boolean,
+    deleteFiles?: boolean
+  ) => void;
   onSyncQueue: () => Promise<void>;
   onToggleAutoImport: (enabled: boolean) => void;
   onClearHistory: () => void;
@@ -69,6 +75,7 @@ export function ActivityView({
   queue,
   history,
   blocklist,
+  downloadClients = [],
   automation,
   canEdit,
   isAdmin,
@@ -98,6 +105,61 @@ export function ActivityView({
   const [blkSource, setBlkSource] = useState('');
   const [blkReason, setBlkReason] = useState('');
   const [blkQuality, setBlkQuality] = useState<QualityTier>('WEBDL-1080p');
+
+  const [confirmImportId, setConfirmImportId] = useState<string | null>(null);
+  const [removeSourceOnImport, setRemoveSourceOnImport] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState<{
+    id: string;
+    addToBlocklist: boolean;
+  } | null>(null);
+  const [deleteSourceOnRemove, setDeleteSourceOnRemove] = useState(false);
+
+  const activeConfirmImport = useMemo(
+    () =>
+      confirmImportId
+        ? (queue.find((q) => q.id === confirmImportId) ?? null)
+        : null,
+    [queue, confirmImportId]
+  );
+
+  const activeConfirmRemove = useMemo(() => {
+    if (!confirmRemove) return null;
+    const item = queue.find((q) => q.id === confirmRemove.id);
+    return item ? { item, addToBlocklist: confirmRemove.addToBlocklist } : null;
+  }, [queue, confirmRemove]);
+
+  useEffect(() => {
+    if (!activeConfirmImport && !activeConfirmRemove) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setConfirmImportId(null);
+        setConfirmRemove(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeConfirmImport, activeConfirmRemove]);
+
+  const resolveClientRemoveSourceDefault = (item: QueueItem): boolean => {
+    const dc = downloadClients.find(
+      (c) =>
+        (item.downloadClientId && c.id === item.downloadClientId) ||
+        c.name === item.downloadClient
+    );
+    return dc?.removeSourceFiles ?? dc?.removeCompletedDownloads ?? false;
+  };
+
+  const openImportConfirm = (item: QueueItem) => {
+    setConfirmRemove(null);
+    setConfirmImportId(item.id);
+    setRemoveSourceOnImport(resolveClientRemoveSourceDefault(item));
+  };
+
+  const openRemoveConfirm = (item: QueueItem, addToBlocklist: boolean) => {
+    setConfirmImportId(null);
+    setConfirmRemove({ id: item.id, addToBlocklist });
+    setDeleteSourceOnRemove(addToBlocklist || item.status !== 'completed');
+  };
 
   const eventLabels: Record<HistoryEventType, { text: string; color: string }> =
     {
@@ -307,7 +369,209 @@ export function ActivityView({
           transition={{ type: 'spring', stiffness: 360, damping: 34, mass: 0.85 }}
         >
           {activeTab === 'queue' && (
-            <div className="glass-panel overflow-x-auto rounded-2xl">
+            <div className="space-y-4">
+              <AnimatePresence>
+                {activeConfirmImport && (
+                  <motion.div
+                    key={`import-confirm-${activeConfirmImport.id}`}
+                    role="alertdialog"
+                    aria-label={tr('确认手动入库', 'Confirm manual import')}
+                    initial={{ opacity: 0, y: -10, scale: 0.985 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -8, scale: 0.985 }}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl border border-emerald-200 bg-emerald-50/90 dark:border-emerald-500/30 dark:bg-emerald-500/12 backdrop-blur-md px-5 py-4"
+                  >
+                    <div className="space-y-2 min-w-0">
+                      <div>
+                        <p className="text-sm font-semibold text-emerald-950 dark:text-emerald-100">
+                          {tr(
+                            `确认手动入库《${activeConfirmImport.seriesTitle}》${formatEpisodeCode(
+                              activeConfirmImport.seasonNumber,
+                              activeConfirmImport.episodeNumber
+                            )}？`,
+                            `Import "${activeConfirmImport.seriesTitle}" ${formatEpisodeCode(
+                              activeConfirmImport.seasonNumber,
+                              activeConfirmImport.episodeNumber
+                            )} now?`
+                          )}
+                        </p>
+                        <p className="mt-0.5 font-mono text-xs text-emerald-800/90 dark:text-emerald-200/85 truncate">
+                          {activeConfirmImport.releaseTitle}
+                        </p>
+                        {(activeConfirmImport.contentPath ||
+                          activeConfirmImport.savePath) && (
+                          <p className="mt-0.5 flex items-center gap-1 font-mono text-[11px] text-emerald-700/85 dark:text-emerald-300/80 truncate">
+                            <FolderOpen className="h-3 w-3 shrink-0" />
+                            <span className="truncate">
+                              {activeConfirmImport.contentPath ||
+                                activeConfirmImport.savePath}
+                            </span>
+                          </p>
+                        )}
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-emerald-950 dark:text-emerald-100 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={removeSourceOnImport}
+                          onChange={(e) =>
+                            setRemoveSourceOnImport(e.target.checked)
+                          }
+                          className="h-4 w-4 rounded border-emerald-400 accent-emerald-600"
+                        />
+                        <span>
+                          {tr(
+                            '入库后移除下载原文件',
+                            'Remove downloaded original files after import'
+                          )}
+                        </span>
+                      </label>
+                      <p className="text-xs text-emerald-800/90 dark:text-emerald-200/85">
+                        {removeSourceOnImport
+                          ? tr(
+                              '将直接移动视频与字幕文件至媒体库，并同步移除下载器任务及下载目录内残留原文件以释放空间（PT 做种请勿勾选）。',
+                              'Moves video & subtitle files into the library and deletes original downloaded files and client task.'
+                            )
+                          : tr(
+                              '优先通过硬链接（跨磁盘时复制）归档至媒体库，保留下载目录原文件继续做种或备份。',
+                              'Hardlinks (or copies across volumes) into the library while keeping original downloaded files.'
+                            )}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmImportId(null)}
+                        className="glass-control rounded-xl px-3 py-1.5 text-xs text-slate-700 hover:bg-white dark:hover:bg-white/[0.08]"
+                      >
+                        {tr('取消', 'Cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetId = activeConfirmImport.id;
+                          const removeSrc = removeSourceOnImport;
+                          setConfirmImportId(null);
+                          onCompleteImport(targetId, removeSrc);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        {removeSourceOnImport
+                          ? tr('入库并移除原文件', 'Import & Remove Source')
+                          : tr('确认立即入库', 'Confirm Import')}
+                      </button>
+                    </div>
+                  </motion.div>
+                )}
+
+                {activeConfirmRemove && (
+                  <motion.div
+                    key={`remove-confirm-${activeConfirmRemove.item.id}`}
+                    role="alertdialog"
+                    aria-label={tr('确认移除队列任务', 'Confirm queue removal')}
+                    initial={{ opacity: 0, y: -10, scale: 0.985 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -8, scale: 0.985 }}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl border border-red-200 bg-red-50/90 dark:border-red-500/30 dark:bg-red-500/12 backdrop-blur-md px-5 py-4"
+                  >
+                    <div className="space-y-2 min-w-0">
+                      <div>
+                        <p className="text-sm font-semibold text-red-900 dark:text-red-200">
+                          {activeConfirmRemove.addToBlocklist
+                            ? tr(
+                                `确定移除《${activeConfirmRemove.item.seriesTitle}》下载任务并加入黑名单？`,
+                                `Remove "${activeConfirmRemove.item.seriesTitle}" task and add to blocklist?`
+                              )
+                            : tr(
+                                `确定从下载队列移除《${activeConfirmRemove.item.seriesTitle}》任务？`,
+                                `Remove "${activeConfirmRemove.item.seriesTitle}" task from download queue?`
+                              )}
+                        </p>
+                        <p className="mt-0.5 font-mono text-xs text-red-800/90 dark:text-red-200/85 truncate">
+                          {formatEpisodeCode(
+                            activeConfirmRemove.item.seasonNumber,
+                            activeConfirmRemove.item.episodeNumber
+                          )}{' '}
+                          · {activeConfirmRemove.item.releaseTitle}
+                        </p>
+                        {(activeConfirmRemove.item.contentPath ||
+                          activeConfirmRemove.item.savePath) && (
+                          <p className="mt-0.5 flex items-center gap-1 font-mono text-[11px] text-red-700/85 dark:text-red-300/80 truncate">
+                            <FolderOpen className="h-3 w-3 shrink-0" />
+                            <span className="truncate">
+                              {activeConfirmRemove.item.contentPath ||
+                                activeConfirmRemove.item.savePath}
+                            </span>
+                          </p>
+                        )}
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-red-900 dark:text-red-200 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={deleteSourceOnRemove}
+                          onChange={(e) =>
+                            setDeleteSourceOnRemove(e.target.checked)
+                          }
+                          className="h-4 w-4 rounded border-red-300 accent-red-600"
+                        />
+                        <span>
+                          {tr(
+                            '同时移除下载原文件',
+                            'Also remove downloaded original files on disk'
+                          )}
+                        </span>
+                      </label>
+                      <p className="text-xs text-red-700 dark:text-red-300/90">
+                        {deleteSourceOnRemove
+                          ? tr(
+                              '将从下载客户端删除该任务，并永久删除下载目录中的原文件及残留文件夹（已入库媒体库文件不受影响）。',
+                              'Removes the task from the download client and deletes downloaded original files on disk (library files remain untouched).'
+                            )
+                          : tr(
+                              '仅取消并移除下载队列记录与客户端任务，保留磁盘上已下载的原文件。',
+                              'Removes the task from queue and client while keeping downloaded original files on disk.'
+                            )}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemove(null)}
+                        className="glass-control rounded-xl px-3 py-1.5 text-xs text-slate-700 hover:bg-white dark:hover:bg-white/[0.08]"
+                      >
+                        {tr('取消', 'Cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = activeConfirmRemove;
+                          const delFiles = deleteSourceOnRemove;
+                          setConfirmRemove(null);
+                          onRemoveQueue(
+                            target.item.id,
+                            target.addToBlocklist,
+                            delFiles
+                          );
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700 transition-colors"
+                      >
+                        {activeConfirmRemove.addToBlocklist ? (
+                          <Ban className="h-3.5 w-3.5" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
+                        {activeConfirmRemove.addToBlocklist
+                          ? tr('移除并拉黑', 'Remove & Block')
+                          : tr('确认移除任务', 'Confirm Remove')}
+                      </button>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              <div className="glass-panel overflow-x-auto rounded-2xl">
               {queue.length === 0 ? (
                 <div className="px-6 py-16 text-center">
                   <p className="text-sm font-medium text-slate-900">
@@ -528,10 +792,10 @@ export function ActivityView({
                                 <button
                                   type="button"
                                   title={tr(
-                                    '校验下载完成文件并硬链接/移动重命名至媒体库',
-                                    'Verify completed file and hardlink/move into library'
+                                    '校验下载完成文件并硬链接/移动重命名至媒体库（可选移除原文件）',
+                                    'Verify completed file and import into library (optionally remove source files)'
                                   )}
-                                  onClick={() => onCompleteImport(item.id)}
+                                  onClick={() => openImportConfirm(item)}
                                   className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                                     isCompleted
                                       ? 'border-emerald-600/35 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 font-semibold'
@@ -543,10 +807,10 @@ export function ActivityView({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => onRemoveQueue(item.id, true)}
+                                  onClick={() => openRemoveConfirm(item, true)}
                                   title={tr(
-                                    '从下载器移除任务并加入黑名单',
-                                    'Remove task and add release to blocklist'
+                                    '从下载器移除任务并加入黑名单（可选移除原文件）',
+                                    'Remove task and block release (optionally delete source files)'
                                   )}
                                   className="rounded-lg p-1.5 text-slate-500 hover:bg-red-50 dark:hover:bg-red-500/15 hover:text-red-600 dark:hover:text-red-400 transition-colors"
                                 >
@@ -554,10 +818,10 @@ export function ActivityView({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => onRemoveQueue(item.id, false)}
+                                  onClick={() => openRemoveConfirm(item, false)}
                                   title={tr(
-                                    '从下载器取消并移除任务',
-                                    'Cancel and remove task'
+                                    '从下载器取消并移除任务（可选移除原文件）',
+                                    'Cancel and remove task (optionally delete source files)'
                                   )}
                                   className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-900/[0.06] hover:text-slate-900 transition-colors"
                                 >
@@ -572,6 +836,7 @@ export function ActivityView({
                   </tbody>
                 </table>
               )}
+              </div>
             </div>
           )}
 

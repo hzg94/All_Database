@@ -251,9 +251,11 @@ export interface DownloadClient {
   recentPriority?: 'default' | 'first';
   sequentialOrder?: boolean;
   firstAndLastPiece?: boolean;
+  dontSaveTorrent?: boolean;
   seedRatioLimit?: number;
   seedTimeLimitMinutes?: number;
   removeCompletedDownloads?: boolean;
+  removeSourceFiles?: boolean;
   removeFailedDownloads?: boolean;
   enabled: boolean;
   priority: number;

@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '@/api/client';
+import { useI18n } from '@/i18n/context';
 import { formatEpisodeCode } from '@/lib/helpers';
 import type {
   Episode,
@@ -42,6 +43,7 @@ export function InteractiveSearchModal({
   onClose,
   onGrabRelease,
 }: InteractiveSearchModalProps) {
+  const { locale, tr, localizeText } = useI18n();
   const [candidates, setCandidates] = useState<ReleaseCandidate[]>([]);
   const [diagnostics, setDiagnostics] = useState<IndexerQueryDiag[]>([]);
   const [queryInput, setQueryInput] = useState('');
@@ -85,6 +87,10 @@ export function InteractiveSearchModal({
   }, [candidates, hideRejected, sortKey]);
 
   const code = formatEpisodeCode(episode.seasonNumber, episode.episodeNumber);
+  const displaySeriesTitle =
+    locale === 'en-US' && series.originalTitle
+      ? series.originalTitle
+      : series.title;
 
   return (
     <motion.div
@@ -99,7 +105,7 @@ export function InteractiveSearchModal({
     >
       <motion.button
         type="button"
-        aria-label="关闭交互式检索窗口"
+        aria-label={tr('关闭交互式检索窗口', 'Close interactive search modal')}
         onClick={onClose}
         className="glass-backdrop fixed inset-0"
       />
@@ -117,12 +123,19 @@ export function InteractiveSearchModal({
               id="interactive-search-title"
               className="text-lg font-semibold text-slate-900"
             >
-              交互式真实索引检索 · {series.title}{' '}
+              {tr('交互式真实索引检索', 'Interactive Live Indexer Search')} ·{' '}
+              {displaySeriesTitle}{' '}
               <span className="font-mono text-sky-600">{code}</span>
             </h2>
             <p className="mt-1 text-xs text-slate-600">
-              分集：{episode.title} · 画质方案：{qualityProfile?.name ?? '默认'}
-              {episode.quality ? ` · 当前已有：${episode.quality}` : ''}
+              {tr('分集：', 'Episode: ')}
+              {localizeText(episode.title)} · {tr('画质方案：', 'Profile: ')}
+              {qualityProfile
+                ? localizeText(qualityProfile.name)
+                : tr('默认', 'Default')}
+              {episode.quality
+                ? ` · ${tr('当前已有：', 'Current: ')}${episode.quality}`
+                : ''}
             </p>
           </div>
 
@@ -134,15 +147,15 @@ export function InteractiveSearchModal({
                 onChange={(e) => setHideRejected(e.target.checked)}
                 className="h-3.5 w-3.5 rounded border-slate-300 accent-sky-600"
               />
-              仅显示通过规则的资源
+              {tr('仅显示通过规则的资源', 'Valid releases only')}
             </label>
 
             <div className="glass-control inline-flex items-center rounded-xl p-1 text-xs">
               {(
                 [
-                  ['score', '综合评分'],
-                  ['seeders', '做种数'],
-                  ['size', '体积'],
+                  ['score', tr('综合评分', 'Score')],
+                  ['seeders', tr('做种数', 'Seeders')],
+                  ['size', tr('体积', 'Size')],
                 ] as const
               ).map(([k, label]) => (
                 <button
@@ -163,7 +176,7 @@ export function InteractiveSearchModal({
             <button
               type="button"
               onClick={onClose}
-              aria-label="关闭窗口"
+              aria-label={tr('关闭窗口', 'Close')}
               className="rounded-xl p-2 text-slate-500 hover:bg-slate-900/[0.06] hover:text-slate-900 transition-colors"
             >
               <X className="h-4 w-4" />
@@ -186,7 +199,10 @@ export function InteractiveSearchModal({
                 type="text"
                 value={queryInput}
                 onChange={(e) => setQueryInput(e.target.value)}
-                placeholder="输入检索关键词（可自定义译名/罗马音，如 Frieren 01 / 芙莉莲）..."
+                placeholder={tr(
+                  '输入检索关键词（可自定义译名/罗马音，如 Frieren 01 / 芙莉莲）...',
+                  'Enter custom search keywords (e.g. Frieren 01 / S01E01)...'
+                )}
                 className="glass-control w-full rounded-xl py-1.5 pl-9 pr-3 font-mono text-xs text-slate-900"
               />
             </div>
@@ -201,7 +217,7 @@ export function InteractiveSearchModal({
               ) : (
                 <Search className="h-3.5 w-3.5" />
               )}
-              实时查询
+              {tr('实时查询', 'Live Query')}
             </button>
 
             <button
@@ -214,7 +230,7 @@ export function InteractiveSearchModal({
               className="glass-control inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] whitespace-nowrap"
             >
               <Radio className="h-3.5 w-3.5 text-sky-600" />
-              最新 RSS 源流
+              {tr('最新 RSS 源流', 'Latest RSS Feed')}
             </button>
           </form>
 
@@ -232,7 +248,11 @@ export function InteractiveSearchModal({
                 >
                   <span className="font-sans font-medium">{d.indexerName}</span>
                   <span>·</span>
-                  <span>{d.ok ? `${d.count}条` : '连接失败'}</span>
+                  <span>
+                    {d.ok
+                      ? tr(`${d.count}条`, `${d.count} items`)
+                      : tr('连接失败', 'Failed')}
+                  </span>
                   {d.latencyMs > 0 && (
                     <span className="opacity-75">({d.latencyMs}ms)</span>
                   )}
@@ -247,7 +267,7 @@ export function InteractiveSearchModal({
               className="flex items-start gap-2 rounded-xl border border-rose-500/25 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300"
             >
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-              <span>{grabError}</span>
+              <span>{localizeText(grabError)}</span>
             </div>
           )}
         </div>
@@ -256,15 +276,24 @@ export function InteractiveSearchModal({
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-20 text-sm text-slate-600">
               <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
-              正在并发请求所有已启用索引器的真实 HTTP 接口...
+              {tr(
+                '正在并发请求所有已启用索引器的真实 HTTP 接口...',
+                'Concurrently querying live HTTP endpoints across all enabled indexers...'
+              )}
             </div>
           ) : visibleCandidates.length === 0 ? (
             <div className="py-16 px-6 text-center space-y-2">
               <p className="text-sm font-medium text-slate-700">
-                未在在线索引源中检索到匹配「{queryInput || series.title}」的真实种子
+                {tr(
+                  `未在在线索引源中检索到匹配「${queryInput || displaySeriesTitle}」的真实种子`,
+                  `No live releases found matching "${queryInput || displaySeriesTitle}"`
+                )}
               </p>
               <p className="text-xs text-slate-500">
-                可上方修改中/英文关键词重新查询（例如输入真实连载番剧名或点击「最新 RSS 源流」查看各站实时种子）。
+                {tr(
+                  '可上方修改中/英文关键词重新查询（例如输入真实连载番剧名或点击「最新 RSS 源流」查看各站实时种子）。',
+                  'Try modifying the search keywords above or click "Latest RSS Feed" to browse recent live releases.'
+                )}
               </p>
             </div>
           ) : (
@@ -272,25 +301,25 @@ export function InteractiveSearchModal({
               <thead className="sticky top-0 bg-white/90 dark:bg-[#0d1527]/90 backdrop-blur-md border-b border-slate-900/10 text-xs text-slate-600">
                 <tr>
                   <th className="py-3 pl-6 pr-3 font-medium whitespace-nowrap">
-                    资源标题
+                    {tr('资源标题', 'Release Title')}
                   </th>
                   <th className="px-3 py-3 font-medium whitespace-nowrap">
-                    索引器
+                    {tr('索引器', 'Indexer')}
                   </th>
                   <th className="px-3 py-3 font-medium whitespace-nowrap">
-                    画质与语言
+                    {tr('画质与语言', 'Quality & Language')}
                   </th>
                   <th className="px-3 py-3 font-medium text-right whitespace-nowrap">
-                    体积
+                    {tr('体积', 'Size')}
                   </th>
                   <th className="px-3 py-3 font-medium text-right whitespace-nowrap">
-                    做种 / 下载
+                    {tr('做种 / 下载', 'Seeders / Leechers')}
                   </th>
                   <th className="px-3 py-3 font-medium whitespace-nowrap">
-                    规则校验
+                    {tr('规则校验', 'Rule Check')}
                   </th>
                   <th className="py-3 pl-3 pr-6 font-medium text-right whitespace-nowrap">
-                    操作
+                    {tr('操作', 'Action')}
                   </th>
                 </tr>
               </thead>
@@ -310,26 +339,32 @@ export function InteractiveSearchModal({
                           >
                             {rel.title}
                           </p>
+                          {rel.freeleech && (
+                            <span className="inline-flex items-center rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 shrink-0">
+                              Free
+                            </span>
+                          )}
                           {rel.isUpgrade && !rejected && (
                             <span className="inline-flex items-center gap-0.5 rounded-md bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 shrink-0">
                               <ArrowUpCircle className="h-3 w-3" />
-                              洗版
+                              {tr('洗版', 'Upgrade')}
                             </span>
                           )}
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono tabular-nums">
                           <span>
                             {rel.protocol} · {rel.releaseGroup} ·{' '}
-                            {rel.publishedAt || `${rel.ageHours} 小时前`}
+                            {rel.publishedAt ||
+                              tr(`${rel.ageHours} 小时前`, `${rel.ageHours}h ago`)}
                           </span>
                           {rel.magnetUrl && (
                             <a
                               href={rel.magnetUrl}
-                              title="Magnet 磁力链接"
+                              title={tr('Magnet 磁力链接', 'Magnet URI')}
                               className="inline-flex items-center gap-0.5 text-[11px] text-sky-600 hover:underline"
                             >
                               <Magnet className="h-3 w-3" />
-                              磁力
+                              {tr('磁力', 'Magnet')}
                             </a>
                           )}
                           {rel.downloadUrl && (
@@ -337,11 +372,11 @@ export function InteractiveSearchModal({
                               href={rel.downloadUrl}
                               target="_blank"
                               rel="noreferrer"
-                              title="下载 .torrent 种子"
+                              title={tr('下载种子 / NZB', 'Download .torrent / .nzb')}
                               className="inline-flex items-center gap-0.5 text-[11px] text-emerald-600 hover:underline"
                             >
                               <FileDown className="h-3 w-3" />
-                              种子
+                              {tr('种子', 'File')}
                             </a>
                           )}
                           {rel.pageUrl && (
@@ -349,11 +384,11 @@ export function InteractiveSearchModal({
                               href={rel.pageUrl}
                               target="_blank"
                               rel="noreferrer"
-                              title="源站发布页"
+                              title={tr('源站发布页', 'Release details page')}
                               className="inline-flex items-center gap-0.5 text-[11px] text-slate-500 hover:text-slate-800 hover:underline"
                             >
                               <ExternalLink className="h-3 w-3" />
-                              原帖
+                              {tr('原帖', 'Page')}
                             </a>
                           )}
                         </div>
@@ -365,7 +400,10 @@ export function InteractiveSearchModal({
                         <span className="font-mono text-slate-900 font-medium">
                           {rel.quality}
                         </span>
-                        <span className="text-slate-500"> · {rel.language}</span>
+                        <span className="text-slate-500">
+                          {' '}
+                          · {localizeText(rel.language)}
+                        </span>
                       </td>
                       <td className="px-3 py-3.5 text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
                         {rel.sizeGB > 0 ? `${rel.sizeGB.toFixed(2)} GB` : '—'}
@@ -389,18 +427,21 @@ export function InteractiveSearchModal({
                           </>
                         ) : (
                           <span className="rounded-md bg-slate-900/[0.05] px-1.5 py-0.5 text-[10px] text-slate-600">
-                            RSS 源
+                            {tr('RSS 源', 'RSS Feed')}
                           </span>
                         )}
                       </td>
                       <td className="px-3 py-3.5 text-xs max-w-[220px]">
                         {rejected ? (
-                          <div className="flex items-start gap-1.5 text-amber-700">
+                          <div
+                            title={rel.rejections.join('\n')}
+                            className="flex items-start gap-1.5 text-amber-700"
+                          >
                             <AlertTriangle
                               className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-600"
                               aria-hidden="true"
                             />
-                            <span>{rel.rejections[0]}</span>
+                            <span>{localizeText(rel.rejections[0])}</span>
                           </div>
                         ) : (
                           <div className="flex items-center gap-1.5 text-emerald-700">
@@ -408,7 +449,12 @@ export function InteractiveSearchModal({
                               className="h-3.5 w-3.5 shrink-0 text-emerald-600"
                               aria-hidden="true"
                             />
-                            <span>符合画质规则 ({rel.score} 分)</span>
+                            <span>
+                              {tr(
+                                `符合画质规则 (${rel.score} 分)`,
+                                `Matches profile (${rel.score} pts)`
+                              )}
+                            </span>
                           </div>
                         )}
                       </td>
@@ -426,7 +472,7 @@ export function InteractiveSearchModal({
                               setGrabError(
                                 err instanceof Error
                                   ? err.message
-                                  : '创建下载任务失败'
+                                  : tr('创建下载任务失败', 'Failed to submit download')
                               );
                             } finally {
                               setGrabbingId(null);
@@ -439,7 +485,9 @@ export function InteractiveSearchModal({
                           }`}
                         >
                           <Download className="h-3.5 w-3.5" />
-                          {rejected ? '强制抓取' : '抓取下载'}
+                          {rejected
+                            ? tr('强制抓取', 'Force Grab')
+                            : tr('抓取下载', 'Grab')}
                         </button>
                       </td>
                     </tr>

@@ -278,6 +278,9 @@ export function DownloadClientModal({
   const [firstAndLastPiece, setFirstAndLastPiece] = useState(
     initialClient?.firstAndLastPiece ?? true
   );
+  const [dontSaveTorrent, setDontSaveTorrent] = useState(
+    initialClient?.dontSaveTorrent ?? false
+  );
   const [seedRatioLimit, setSeedRatioLimit] = useState<number>(
     initialClient?.seedRatioLimit ?? 2.0
   );
@@ -286,6 +289,11 @@ export function DownloadClientModal({
   );
   const [removeCompletedDownloads, setRemoveCompletedDownloads] = useState(
     initialClient?.removeCompletedDownloads ?? false
+  );
+  const [removeSourceFiles, setRemoveSourceFiles] = useState(
+    initialClient?.removeSourceFiles ??
+      initialClient?.removeCompletedDownloads ??
+      false
   );
   const [removeFailedDownloads, setRemoveFailedDownloads] = useState(
     initialClient?.removeFailedDownloads ?? true
@@ -355,8 +363,10 @@ export function DownloadClientModal({
       }
       if (nextPreset.protocol === 'Usenet') {
         setRemoveCompletedDownloads(true);
+        setRemoveSourceFiles(true);
       } else {
         setRemoveCompletedDownloads(false);
+        setRemoveSourceFiles(false);
       }
     }
   };
@@ -426,6 +436,7 @@ export function DownloadClientModal({
       activePreset.protocol === 'Torrent' ? sequentialOrder : false,
     firstAndLastPiece:
       activePreset.protocol === 'Torrent' ? firstAndLastPiece : false,
+    dontSaveTorrent: implementation === 'Aria2' ? dontSaveTorrent : false,
     seedRatioLimit:
       activePreset.protocol === 'Torrent'
         ? Math.max(0, Number(seedRatioLimit) || 0)
@@ -435,6 +446,7 @@ export function DownloadClientModal({
         ? Math.max(0, Math.round(Number(seedTimeLimitMinutes) || 0))
         : 0,
     removeCompletedDownloads,
+    removeSourceFiles,
     removeFailedDownloads,
     enabled,
     priority: Math.max(1, Math.min(50, Number(priority) || 1)),
@@ -1499,6 +1511,47 @@ export function DownloadClientModal({
                             </div>
                           </div>
 
+                          <AnimatePresence initial={false}>
+                            {implementation === 'Aria2' && (
+                              <motion.div
+                                key="aria2-dont-save-torrent"
+                                initial={{ opacity: 0, height: 0, y: -6 }}
+                                animate={{ opacity: 1, height: 'auto', y: 0 }}
+                                exit={{ opacity: 0, height: 0, y: -6 }}
+                                transition={{
+                                  type: 'spring',
+                                  stiffness: 420,
+                                  damping: 32,
+                                }}
+                                className="overflow-hidden"
+                              >
+                                <div
+                                  onClick={() => setDontSaveTorrent((v) => !v)}
+                                  className="flex items-start justify-between gap-2.5 rounded-xl border border-slate-900/10 bg-white/60 dark:bg-white/[0.04] p-3 text-xs cursor-pointer transition-colors hover:border-sky-500/30"
+                                >
+                                  <div>
+                                    <p className="font-medium text-slate-900">
+                                      不保存 BT 种子文件
+                                    </p>
+                                    <p className="mt-0.5 text-[11px] text-slate-500">
+                                      推送磁力链接或 .torrent 任务时向 Aria2 传递 bt-save-metadata=false、rpc-save-upload-metadata=false 与 follow-torrent=mem，不在下载目录保存 .torrent 文件（开启后 Aria2 的 --save-session 将无法持久化通过 RPC 上传的种子任务）
+                                    </p>
+                                  </div>
+                                  <div
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="pt-0.5"
+                                  >
+                                    <AnimatedSwitch
+                                      checked={dontSaveTorrent}
+                                      onChange={setDontSaveTorrent}
+                                      ariaLabel="不保存 BT 种子文件"
+                                    />
+                                  </div>
+                                </div>
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
+
                           {/* PT Seeding Limits */}
                           <div className="rounded-xl border border-slate-900/10 bg-slate-900/[0.02] p-4 space-y-3">
                             <div>
@@ -1636,6 +1689,57 @@ export function DownloadClientModal({
                                   <span>
                                     已开启自动删种：请确认上方分享率或做种时长已满足对应
                                     PT 站点的 H&amp;R 考核要求。
+                                  </span>
+                                </div>
+                              </motion.div>
+                            )}
+                        </AnimatePresence>
+
+                        <div
+                          onClick={() => setRemoveSourceFiles((v) => !v)}
+                          className="flex items-start justify-between gap-3 rounded-xl border border-slate-900/10 bg-white/70 dark:bg-white/[0.04] p-3.5 text-xs cursor-pointer transition-colors hover:border-sky-500/30"
+                        >
+                          <div className="space-y-0.5">
+                            <p className="font-medium text-slate-900">
+                              入库后移除下载原文件
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {activePreset.protocol === 'Torrent'
+                                ? '开启后将在归档入库时直接移动视频与字幕并清理下载目录原文件与任务以释放空间；PT 长期保种建议关闭。'
+                                : '开启后将在解压归档入库时直接移动并清理下载目录原文件，避免占用双倍磁盘空间。'}
+                            </p>
+                          </div>
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="pt-0.5"
+                          >
+                            <AnimatedSwitch
+                              checked={removeSourceFiles}
+                              onChange={setRemoveSourceFiles}
+                              ariaLabel="入库后移除下载原文件"
+                            />
+                          </div>
+                        </div>
+
+                        <AnimatePresence initial={false}>
+                          {activePreset.protocol === 'Torrent' &&
+                            removeSourceFiles && (
+                              <motion.div
+                                key="torrent-remove-source-warning"
+                                initial={{ opacity: 0, height: 0, y: -6 }}
+                                animate={{ opacity: 1, height: 'auto', y: 0 }}
+                                exit={{ opacity: 0, height: 0, y: -6 }}
+                                transition={{
+                                  type: 'spring',
+                                  stiffness: 420,
+                                  damping: 32,
+                                }}
+                                className="overflow-hidden"
+                              >
+                                <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-500/12 px-3 py-2 text-[11px] text-amber-800">
+                                  <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600" />
+                                  <span>
+                                    已开启移除下载原文件：入库时将直接移动源文件并同步清理对应种子任务，完成后不再继续做种。
                                   </span>
                                 </div>
                               </motion.div>

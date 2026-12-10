@@ -8,6 +8,7 @@ import {
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, Monitor, Moon, RotateCcw, Sun } from 'lucide-react';
+import { useSlidingIndicator } from '@/hooks/useSlidingIndicator';
 import { ACCENT_THEMES, useTheme } from '@/hooks/useTheme';
 import { useI18n } from '@/i18n/context';
 import type { AccentTheme, ThemeMode } from '@/types';
@@ -40,6 +41,7 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [bindModeTabs, modeRect, modeAnimate] = useSlidingIndicator(mode);
 
   const modeItems: Array<{
     id: ThemeMode;
@@ -229,23 +231,43 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
                     {tr('外观模式', 'Color Mode')}
                   </p>
                   <div
+                    ref={bindModeTabs}
                     role="radiogroup"
                     aria-label={tr('外观模式', 'Color Mode')}
-                    className="glass-control grid grid-cols-3 gap-1 rounded-xl p-1"
+                    className="glass-control relative grid grid-cols-3 gap-1 rounded-xl p-1"
                   >
+                    {modeRect.ready && (
+                      <motion.div
+                        aria-hidden="true"
+                        initial={false}
+                        animate={{ x: modeRect.left, width: modeRect.width }}
+                        transition={
+                          modeAnimate
+                            ? {
+                                type: 'spring',
+                                stiffness: 420,
+                                damping: 32,
+                                mass: 0.78,
+                              }
+                            : { duration: 0 }
+                        }
+                        className="glass-active-pill pointer-events-none absolute top-1 bottom-1 left-0 rounded-lg"
+                      />
+                    )}
                     {modeItems.map((item) => {
                       const Icon = item.icon;
                       const active = mode === item.id;
                       return (
                         <button
                           key={item.id}
+                          data-indicator-key={item.id}
                           type="button"
                           role="radio"
                           aria-checked={active}
                           onClick={() => setMode(item.id)}
-                          className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs transition-all ${
+                          className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs transition-colors ${
                             active
-                              ? 'glass-active-pill text-sky-700 font-semibold'
+                              ? 'text-sky-700 font-semibold'
                               : 'text-slate-600 hover:text-slate-900'
                           }`}
                         >

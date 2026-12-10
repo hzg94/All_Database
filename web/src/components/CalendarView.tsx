@@ -411,7 +411,7 @@ export function CalendarView({
                         <div
                           key={ep.id}
                           title={slotTooltip}
-                          className="rounded-xl border border-slate-900/10 bg-white/80 hover:bg-white dark:bg-white/[0.04] dark:hover:bg-white/[0.08] hover:border-sky-500/30 shadow-[0_1px_2px_rgba(15,23,42,0.04)] p-2.5 space-y-1.5 transition-colors"
+                          className="glass-subcard rounded-xl p-2.5 space-y-1.5"
                         >
                           <div className="flex items-center justify-between gap-1.5">
                             <button

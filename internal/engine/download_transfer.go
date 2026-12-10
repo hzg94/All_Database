@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -502,14 +503,69 @@ func downloadClientOriginAndAddr(dc model.DownloadClient) (origin string, addr s
 	return origin, addr
 }
 
+// DownloadSubmitOptions carries optional per-indexer seeding overrides and series/indexer tags when submitting a task.
+type DownloadSubmitOptions struct {
+	Indexer    *model.Indexer
+	SeriesTags []string
+	SeasonPack bool
+}
+
+var (
+	reSeasonPackMarker  = regexp.MustCompile(`(?i)(?:\bseason\s*\d+\b|\bs\d{1,2}(?:\s*[-~]\s*s?\d{1,2})?\b|\bcomplete\b|全\s*\d+\s*[集話话]|全集|合集|\b\d{1,3}\s*[-~]\s*\d{1,3}\s*(?:end|fin|集|話|话)?\b)`)
+	reSingleEpisodeCode = regexp.MustCompile(`(?i)\bs\d{1,2}e\d{1,3}\b`)
+	reMultiEpisodeRange = regexp.MustCompile(`(?i)\bs\d{1,2}e\d{1,3}\s*[-~]\s*e?\d{1,3}\b`)
+)
+
+func isSeasonPackReleaseTitle(title string) bool {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return false
+	}
+	if reMultiEpisodeRange.MatchString(t) {
+		return true
+	}
+	if reSingleEpisodeCode.MatchString(t) {
+		return false
+	}
+	return reSeasonPackMarker.MatchString(t)
+}
+
+func applyDownloadSubmitOptions(dc model.DownloadClient, rel model.ReleaseCandidate, opts []DownloadSubmitOptions) model.DownloadClient {
+	if len(opts) == 0 {
+		return dc
+	}
+	opt := opts[0]
+	mergedTags := append([]string(nil), dc.Tags...)
+	if opt.Indexer != nil {
+		mergedTags = append(mergedTags, opt.Indexer.Tags...)
+		if opt.Indexer.SeedRatio > 0 {
+			dc.SeedRatioLimit = opt.Indexer.SeedRatio
+		}
+		seasonPack := opt.SeasonPack || isSeasonPackReleaseTitle(rel.Title)
+		if seasonPack && opt.Indexer.SeasonPackSeedTimeMinutes > 0 {
+			dc.SeedTimeLimitMinutes = opt.Indexer.SeasonPackSeedTimeMinutes
+		} else if opt.Indexer.SeedTimeMinutes > 0 {
+			dc.SeedTimeLimitMinutes = opt.Indexer.SeedTimeMinutes
+		}
+	}
+	if len(opt.SeriesTags) > 0 {
+		mergedTags = append(mergedTags, opt.SeriesTags...)
+	}
+	if len(mergedTags) > 0 {
+		dc.Tags = cleanStringList(mergedTags)
+	}
+	return dc
+}
+
 // SubmitDownloadTask sends a real torrent/magnet/NZB download job to the configured client over its native RPC API.
 func SubmitDownloadTask(
 	ctx context.Context,
 	rawDC model.DownloadClient,
 	rel model.ReleaseCandidate,
 	seriesType model.SeriesType,
+	opts ...DownloadSubmitOptions,
 ) (SubmittedDownloadTask, error) {
-	dc := NormalizeDownloadClient(rawDC)
+	dc := applyDownloadSubmitOptions(NormalizeDownloadClient(rawDC), rel, opts)
 	payload, err := resolveReleasePayload(ctx, rel)
 	if err != nil {
 		return SubmittedDownloadTask{}, err
@@ -971,6 +1027,18 @@ func submitQBittorrent(
 			}
 		}
 	}
+	if dc.RecentPriority == "first" && out.ExternalID != "" {
+		pForm := url.Values{}
+		pForm.Set("hashes", out.ExternalID)
+		if pReq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v2/torrents/topPrio", strings.NewReader(pForm.Encode())); rErr == nil {
+			pReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			pReq.Header.Set("Origin", origin)
+			pReq.Header.Set("Referer", baseURL+"/")
+			if pResp, dErr := client.Do(pReq); dErr == nil {
+				_ = pResp.Body.Close()
+			}
+		}
+	}
 
 	return out, nil
 }
@@ -1348,6 +1416,9 @@ func submitTransmission(
 	if len(dc.Tags) > 0 {
 		args["labels"] = dc.Tags
 	}
+	if dc.RecentPriority == "first" {
+		args["bandwidthPriority"] = 1
+	}
 
 	raw, err := transmissionRPC(ctx, client, dc, origin, addr, "torrent-add", args)
 	if err != nil {
@@ -1387,6 +1458,21 @@ func submitTransmission(
 		hash = strings.ToLower(strings.TrimSpace(parsed.Arguments.TorrentDuplicate.HashString))
 		if parsed.Arguments.TorrentDuplicate.Name != "" {
 			name = parsed.Arguments.TorrentDuplicate.Name
+		}
+	}
+
+	if hash != "" {
+		if dc.SeedRatioLimit > 0 {
+			_, _ = transmissionRPC(ctx, client, dc, origin, addr, "torrent-set", map[string]any{
+				"ids":            []string{hash},
+				"seedRatioLimit": dc.SeedRatioLimit,
+				"seedRatioMode":  1,
+			})
+		}
+		if dc.RecentPriority == "first" {
+			_, _ = transmissionRPC(ctx, client, dc, origin, addr, "queue-move-top", map[string]any{
+				"ids": []string{hash},
+			})
 		}
 	}
 
@@ -1591,6 +1677,10 @@ func submitAria2(
 	if dc.SeedTimeLimitMinutes > 0 {
 		opts["seed-time"] = strconv.Itoa(dc.SeedTimeLimitMinutes)
 	}
+	if dc.DontSaveTorrent {
+		opts["bt-save-metadata"] = "false"
+		opts["rpc-save-upload-metadata"] = "false"
+	}
 
 	var (
 		res json.RawMessage
@@ -1604,6 +1694,9 @@ func submitAria2(
 		if uri == "" {
 			uri = payload.DownloadURL
 		}
+		if dc.DontSaveTorrent && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(uri)), "magnet:") {
+			opts["follow-torrent"] = "mem"
+		}
 		res, err = aria2RPC(ctx, client, dc, origin, addr, "aria2.addUri", []any{[]string{uri}, opts})
 	}
 	if err != nil {
@@ -1614,9 +1707,13 @@ func submitAria2(
 	if err := json.Unmarshal(res, &gid); err != nil || strings.TrimSpace(gid) == "" {
 		return SubmittedDownloadTask{}, fmt.Errorf("%w: Aria2 未返回有效的任务 GID", ErrValidation)
 	}
+	cleanGID := strings.TrimSpace(gid)
+	if dc.RecentPriority == "first" && cleanGID != "" {
+		_, _ = aria2RPC(ctx, client, dc, origin, addr, "aria2.changePosition", []any{cleanGID, 0, "POS_SET"})
+	}
 
 	return SubmittedDownloadTask{
-		ExternalID: strings.TrimSpace(gid),
+		ExternalID: cleanGID,
 		InfoHash:   payload.InfoHash,
 		Name:       rel.Title,
 		SavePath:   dc.SavePath,
@@ -1875,6 +1972,10 @@ func submitDeluge(
 	if dc.SavePath != "" {
 		opts["download_location"] = dc.SavePath
 	}
+	if dc.SeedRatioLimit > 0 {
+		opts["stop_at_ratio"] = true
+		opts["stop_ratio"] = dc.SeedRatioLimit
+	}
 
 	var (
 		res json.RawMessage
@@ -1896,6 +1997,9 @@ func submitDeluge(
 	hash = NormalizeInfoHash(hash)
 	if hash == "" {
 		hash = payload.InfoHash
+	}
+	if dc.RecentPriority == "first" && hash != "" {
+		_, _ = delugeCall(ctx, client, dc, origin, addr, "core.queue_top", []any{[]string{hash}})
 	}
 	return SubmittedDownloadTask{
 		ExternalID: hash,
@@ -2237,6 +2341,8 @@ func submitSABnzbd(
 	}
 	if dc.InitialState == "paused" {
 		q.Set("priority", "-2")
+	} else if dc.RecentPriority == "first" {
+		q.Set("priority", "1")
 	}
 
 	var req *http.Request
@@ -2531,11 +2637,15 @@ func submitNZBGet(
 		content = base64.StdEncoding.EncodeToString(payload.NZBBytes)
 	}
 	addPaused := dc.InitialState == "paused"
+	prio := 0
+	if dc.RecentPriority == "first" {
+		prio = 50
+	}
 	res, err := nzbgetRPC(ctx, client, dc, origin, addr, "append", []any{
 		rel.Title + ".nzb",
 		content,
 		category,
-		0,
+		prio,
 		false,
 		addPaused,
 		"",

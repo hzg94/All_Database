@@ -102,9 +102,12 @@ func EvaluateRssReleaseCandidate(
 		}
 	}
 
-	// 2. Blocklist check (global or series-scoped)
+	// 2. Blocklist check (global or series-scoped, matching title or BTIH InfoHash)
 	lowerTitle := strings.ToLower(strings.TrimSpace(rel.Title))
 	relHash := NormalizeInfoHash(rel.InfoHash)
+	if relHash == "" && rel.MagnetURL != "" {
+		relHash = NormalizeInfoHash(indexer.ExtractInfoHashFromMagnet(rel.MagnetURL))
+	}
 	for _, b := range blocklist {
 		if b.SeriesID != "" && seriesID != "" && b.SeriesID != seriesID {
 			continue
@@ -189,6 +192,54 @@ func EvaluateRssReleaseCandidate(
 	return out
 }
 
+// ScoreReleaseLanguageBonus awards a +35 bonus when a release's language metadata or title tags match
+// the preferred language configured on the series' QualityProfile.
+func ScoreReleaseLanguageBonus(rel model.ReleaseCandidate, profile *model.QualityProfile) int {
+	if profile == nil {
+		return 0
+	}
+	pref := strings.ToLower(strings.TrimSpace(profile.Language))
+	if pref == "" {
+		return 0
+	}
+	hay := strings.ToLower(rel.Language + " " + rel.Title)
+
+	hasAny := func(target string, tokens ...string) bool {
+		for _, tok := range tokens {
+			if strings.Contains(target, tok) {
+				return true
+			}
+		}
+		return false
+	}
+
+	wantsChinese := hasAny(pref, "中", "简", "繁", "双语", "国语", "粤", "chinese", "chs", "cht", "zh")
+	hasChinese := hasAny(hay, "中", "简", "繁", "双语", "国语", "粤", "chs", "cht", "chinese", "chi", "zh-cn", "zh-tw", "mandarin", "cantonese")
+	if wantsChinese && hasChinese {
+		return 35
+	}
+
+	wantsJapanese := hasAny(pref, "日", "japanese", "jpn", "jp")
+	hasJapanese := hasAny(hay, "日", "jpn", "japanese", "[jp]", ".jp.", "ja-jp")
+	if wantsJapanese && hasJapanese {
+		return 35
+	}
+
+	wantsEnglish := hasAny(pref, "英", "english", "eng") && !wantsChinese
+	hasEnglish := hasAny(hay, "英", "english", "eng", "en-us")
+	if wantsEnglish && hasEnglish {
+		return 35
+	}
+
+	wantsMulti := hasAny(pref, "多音轨", "原音", "原盘", "multi", "dual")
+	hasMulti := hasAny(hay, "多音轨", "双语", "multi", "dual-audio", "dual.audio", "2audio", "3audio")
+	if wantsMulti && (hasMulti || hasChinese) {
+		return 35
+	}
+
+	return 0
+}
+
 func scoreRssReleaseCandidate(
 	rel model.ReleaseCandidate,
 	idx model.Indexer,
@@ -204,11 +255,7 @@ func scoreRssReleaseCandidate(
 		if rel.Quality == profile.Cutoff {
 			score += 250
 		}
-		prefLang := strings.ToLower(profile.Language)
-		if (strings.Contains(prefLang, "中") || strings.Contains(prefLang, "简") || strings.Contains(prefLang, "繁")) &&
-			(strings.Contains(rel.Language, "中") || strings.Contains(rel.Language, "简") || strings.Contains(rel.Language, "繁") || strings.Contains(rel.Language, "双语")) {
-			score += 35
-		}
+		score += ScoreReleaseLanguageBonus(rel, profile)
 	}
 	if rel.Freeleech {
 		score += 40
@@ -894,7 +941,7 @@ func (s *Service) RunRssSync(ctx context.Context, opts RssSyncOptions) (model.Rs
 			allowProbe := !probedProto[proto]
 			probedProto[proto] = true
 
-			dc, dcErr := s.ensureOnlineDownloadClient(cand.rel.Protocol, target.series.SeriesType, cand.rel.Indexer, allowProbe)
+			dc, dcErr := s.ensureOnlineDownloadClient(cand.rel.Protocol, target.series.SeriesType, cand.rel.Indexer, allowProbe, target.series.Tags...)
 			if dcErr != nil {
 				epTransferErr = dcErr
 				if firstDownloaderSkipReason == "" {
@@ -903,8 +950,12 @@ func (s *Service) RunRssSync(ctx context.Context, opts RssSyncOptions) (model.Rs
 				continue
 			}
 
+			idxCopy := cand.idx
 			subCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			submitted, subErr := SubmitDownloadTask(subCtx, dc, cand.rel, target.series.SeriesType)
+			submitted, subErr := SubmitDownloadTask(subCtx, dc, cand.rel, target.series.SeriesType, DownloadSubmitOptions{
+				Indexer:    &idxCopy,
+				SeriesTags: target.series.Tags,
+			})
 			cancel()
 			if subErr != nil {
 				epTransferErr = subErr

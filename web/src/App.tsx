@@ -8,6 +8,7 @@ import {
   getMissingEpisodes,
 } from '@/lib/helpers';
 import { useEventStream } from '@/hooks/useEventStream';
+import { useLiquidGlassHighlight } from '@/hooks/useLiquidGlassHighlight';
 import { ThemeProvider, useTheme } from '@/hooks/useTheme';
 import type {
   AccentTheme,
@@ -90,6 +91,7 @@ export function App() {
 }
 
 function AppShell() {
+  useLiquidGlassHighlight();
   const { locale, tr, localizeText } = useI18n();
 
   const sectionTitles: Record<NavSection, string> = {
@@ -498,9 +500,10 @@ function AppShell() {
             aria-hidden="true"
             className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
           >
-            <div className="liquid-orb-a absolute -top-44 -left-32 h-[640px] w-[640px] rounded-full blur-[130px]" />
-            <div className="liquid-orb-b absolute top-1/4 -right-40 h-[620px] w-[620px] rounded-full blur-[140px]" />
-            <div className="liquid-orb-c absolute -bottom-48 left-1/3 h-[540px] w-[540px] rounded-full blur-[130px]" />
+            <div className="liquid-orb-a absolute -top-28 -left-20 h-[720px] w-[720px] blur-[110px]" />
+            <div className="liquid-orb-b absolute top-[14%] -right-24 h-[680px] w-[680px] blur-[120px]" />
+            <div className="liquid-orb-c absolute -bottom-32 left-[22%] h-[640px] w-[640px] blur-[115px]" />
+            <div className="liquid-caustic-ribbon absolute top-[18%] left-[26%] h-[520px] w-[760px] rounded-full blur-[130px] opacity-75 dark:opacity-55" />
             <div className="ambient-top-sheen absolute inset-0" />
           </div>
 
@@ -917,6 +920,7 @@ function AppShell() {
                         queue={ws.queue}
                         history={ws.history}
                         blocklist={ws.blocklist}
+                        downloadClients={ws.downloadClients}
                         automation={ws.automation}
                         canEdit={canEdit}
                         isAdmin={isAdmin}
@@ -926,30 +930,49 @@ function AppShell() {
                             setData(res.bootstrap);
                           }, '切换下载任务状态失败')
                         }
-                        onCompleteImport={(id) =>
+                        onCompleteImport={(id, removeSource) =>
                           void runWithNotify(async () => {
                             const target = (ws.queue ?? []).find((q) => q.id === id);
-                            const res = await api.completeQueueImport(id);
+                            const res = await api.completeQueueImport(
+                              id,
+                              removeSource
+                            );
                             setData(res.bootstrap);
                             if (target) {
                               const code = formatEpisodeCode(
                                 target.seasonNumber,
                                 target.episodeNumber
                               );
+                              const suffix =
+                                removeSource === true
+                                  ? '并已移除下载原文件'
+                                  : removeSource === false
+                                    ? '（已保留下载原文件）'
+                                    : '';
                               notify(
-                                `《${target.seriesTitle}》${code} 已完成磁盘文件归档入库`
+                                `《${target.seriesTitle}》${code} 已完成磁盘文件归档入库${suffix}`
                               );
                             }
                           }, '文件入库失败，请检查下载状态或远程路径映射')
                         }
-                        onRemoveQueue={(id, addToBlocklist) =>
+                        onRemoveQueue={(id, addToBlocklist, deleteFiles) =>
                           void runWithNotify(async () => {
-                            const res = await api.removeQueue(id, addToBlocklist);
+                            const res = await api.removeQueue(
+                              id,
+                              addToBlocklist,
+                              deleteFiles
+                            );
                             setData(res.bootstrap);
+                            const fileNote =
+                              deleteFiles === true
+                                ? '并移除下载原文件'
+                                : deleteFiles === false
+                                  ? '（已保留磁盘原文件）'
+                                  : '';
                             notify(
                               addToBlocklist
-                                ? '已从下载器移除任务并加入黑名单'
-                                : '已从下载器取消并移除任务'
+                                ? `已从下载器移除任务并加入黑名单${fileNote}`
+                                : `已从下载器取消并移除任务${fileNote}`
                             );
                           }, '移除下载任务失败')
                         }

@@ -139,6 +139,14 @@ func NormalizeDownloadClient(dc model.DownloadClient) model.DownloadClient {
 	if dc.SeedTimeLimitMinutes < 0 {
 		dc.SeedTimeLimitMinutes = 0
 	}
+	if dc.RemoveSourceFiles != nil {
+		v := *dc.RemoveSourceFiles
+		dc.RemoveSourceFiles = &v
+	}
+	if dc.Implementation != "Aria2" {
+		dc.DontSaveTorrent = false
+	}
+
 	if dc.Priority < 1 {
 		dc.Priority = 1
 	}

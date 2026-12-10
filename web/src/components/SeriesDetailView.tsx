@@ -92,6 +92,7 @@ interface SeriesDetailViewProps {
       monitored: boolean;
       overview: string;
       posterUrl?: string;
+      tags?: string[];
     }
   ) => void;
   onDeleteSeries: (
@@ -149,6 +150,9 @@ export function SeriesDetailView({
   const [editStatus, setEditStatus] = useState<SeriesStatus>(series.status);
   const [editOverview, setEditOverview] = useState(series.overview);
   const [editPosterUrl, setEditPosterUrl] = useState(series.posterUrl ?? '');
+  const [editTagsInput, setEditTagsInput] = useState(
+    (series.tags ?? []).join(', ')
+  );
   const [editMonitored, setEditMonitored] = useState(series.monitored);
 
   const enableImageProxy = metadataConfig?.enableImageProxy ?? true;
@@ -201,6 +205,10 @@ export function SeriesDetailView({
 
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
+    const parsedTags = editTagsInput
+      .split(/[,，]/)
+      .map((t) => t.trim())
+      .filter(Boolean);
     onUpdateSettings(series.id, {
       qualityProfileId: editProfileId,
       rootFolder: editRootFolder,
@@ -209,6 +217,7 @@ export function SeriesDetailView({
       monitored: editMonitored,
       overview: editOverview,
       posterUrl: editPosterUrl,
+      tags: Array.from(new Set(parsedTags)),
     });
     setEditing(false);
   };
@@ -347,6 +356,7 @@ export function SeriesDetailView({
                 setEditStatus(series.status);
                 setEditOverview(series.overview);
                 setEditPosterUrl(series.posterUrl ?? '');
+                setEditTagsInput((series.tags ?? []).join(', '));
                 setEditMonitored(series.monitored);
                 setEditing((prev) => !prev);
               }}
@@ -480,7 +490,7 @@ export function SeriesDetailView({
                   : 'h-full w-full object-cover object-center opacity-15 dark:opacity-22 blur-2xl scale-125'
               }
             />
-            <div className="absolute inset-0 bg-gradient-to-r from-white/95 via-white/85 to-white/45 dark:from-slate-950/92 dark:via-slate-950/80 dark:to-slate-950/45" />
+            <div className="absolute inset-0 bg-gradient-to-r from-white/76 via-white/54 to-white/16 dark:from-slate-950/78 dark:via-slate-950/54 dark:to-slate-950/18" />
           </div>
         )}
         <div className="relative z-10 flex flex-col md:flex-row gap-6 p-6">
@@ -502,7 +512,7 @@ export function SeriesDetailView({
               <button
                 type="button"
                 onClick={() => onOpenPosterPicker(series)}
-                className="opacity-0 group-hover:opacity-100 focus:opacity-100 absolute inset-x-2 bottom-2 inline-flex items-center justify-center gap-1 rounded-lg border border-white/25 bg-slate-950/75 px-2.5 py-1.5 text-[11px] font-medium text-white backdrop-blur-md transition-opacity"
+                className="glass-poster-btn opacity-0 group-hover:opacity-100 focus:opacity-100 absolute inset-x-2 bottom-2 inline-flex items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-white transition-opacity"
               >
                 <ImagePlus className="h-3.5 w-3.5" />
                 {tr('更换海报', 'Change Poster')}
@@ -663,6 +673,19 @@ export function SeriesDetailView({
                       </span>
                     </span>
                   )}
+                </div>
+              )}
+
+              {series.tags && series.tags.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  {series.tags.map((tag) => (
+                    <span
+                      key={tag}
+                      className="inline-flex items-center rounded-lg border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                    >
+                      #{tag}
+                    </span>
+                  ))}
                 </div>
               )}
 
@@ -852,7 +875,7 @@ export function SeriesDetailView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <label className="block text-xs">
                   <span className="text-slate-600">
                     {tr('剧情简介', 'Overview')}
@@ -862,6 +885,25 @@ export function SeriesDetailView({
                     value={editOverview}
                     onChange={(e) => setEditOverview(e.target.value)}
                     className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 text-xs text-slate-900"
+                  />
+                </label>
+
+                <label className="block text-xs">
+                  <span className="text-slate-600">
+                    {tr(
+                      '分流标签（逗号分隔，自动匹配对应下载客户端）',
+                      'Routing Tags (comma-separated, matches download client)'
+                    )}
+                  </span>
+                  <input
+                    type="text"
+                    value={editTagsInput}
+                    onChange={(e) => setEditTagsInput(e.target.value)}
+                    placeholder={tr(
+                      '例如：PT保种, 4K收藏, 新番追更',
+                      'e.g. pt-seed, 4k-uhd, anime'
+                    )}
+                    className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"
                   />
                 </label>
 

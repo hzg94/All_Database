@@ -117,6 +117,9 @@ function normalizeSeries(s: Series): Series {
   return {
     ...s,
     genres: Array.isArray(s.genres) ? s.genres : [],
+    tags: Array.isArray(s.tags) ? s.tags : [],
+    cast: Array.isArray(s.cast) ? s.cast : [],
+    directors: Array.isArray(s.directors) ? s.directors : [],
     seasons: Array.isArray(s.seasons)
       ? s.seasons.map((sea) => ({
           ...sea,
@@ -152,10 +155,17 @@ function normalizeWorkspaceSnapshot(ws: WorkspaceSnapshot): WorkspaceSnapshot {
           animeCategories: Array.isArray(idx.animeCategories)
             ? idx.animeCategories
             : [],
+          requiredFlags: Array.isArray(idx.requiredFlags)
+            ? idx.requiredFlags
+            : [],
+          tags: Array.isArray(idx.tags) ? idx.tags : [],
         }))
       : [],
     downloadClients: Array.isArray(ws.downloadClients)
-      ? ws.downloadClients
+      ? ws.downloadClients.map((dc) => ({
+          ...dc,
+          tags: Array.isArray(dc.tags) ? dc.tags : [],
+        }))
       : [],
     rootFolders: Array.isArray(ws.rootFolders) ? ws.rootFolders : [],
     queue: Array.isArray(ws.queue) ? ws.queue : [],
@@ -165,6 +175,8 @@ function normalizeWorkspaceSnapshot(ws: WorkspaceSnapshot): WorkspaceSnapshot {
       ? ws.catalog.map((c) => ({
           ...c,
           genres: Array.isArray(c.genres) ? c.genres : [],
+          cast: Array.isArray(c.cast) ? c.cast : [],
+          directors: Array.isArray(c.directors) ? c.directors : [],
         }))
       : [],
     notifications: Array.isArray(ws.notifications) ? ws.notifications : [],
@@ -711,15 +723,19 @@ export const api = {
       bootstrap: BootstrapPayload;
     }>('/api/v3/queue/sync', { method: 'POST' }),
 
-  completeQueueImport: (id: string) =>
+  completeQueueImport: (id: string, removeSource?: boolean) =>
     request<{ ok: boolean; bootstrap: BootstrapPayload }>(
-      `/api/v3/queue/${encodeURIComponent(id)}/import`,
+      `/api/v3/queue/${encodeURIComponent(id)}/import${
+        removeSource !== undefined ? `?removeSource=${removeSource}` : ''
+      }`,
       { method: 'POST' }
     ),
 
-  removeQueue: (id: string, blocklist: boolean) =>
+  removeQueue: (id: string, blocklist: boolean, deleteFiles?: boolean) =>
     request<{ ok: boolean; bootstrap: BootstrapPayload }>(
-      `/api/v3/queue/${encodeURIComponent(id)}?blocklist=${blocklist}`,
+      `/api/v3/queue/${encodeURIComponent(id)}?blocklist=${blocklist}${
+        deleteFiles !== undefined ? `&deleteFiles=${deleteFiles}` : ''
+      }`,
       { method: 'DELETE' }
     ),
 

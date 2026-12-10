@@ -1735,7 +1735,16 @@ func (s *Service) ApplyAIScan(ctx context.Context, req model.AIScanApplyRequest)
 	}
 
 	if result.BoundFilesCount > 0 || result.CreatedSeriesCount > 0 {
+		touchedIDs := make(map[string]bool, len(result.Groups))
+		for _, gOut := range result.Groups {
+			if gOut.SeriesID != "" {
+				touchedIDs[gOut.SeriesID] = true
+			}
+		}
 		s.mu.Lock()
+		if len(touchedIDs) > 0 {
+			s.ensureEmptySeriesFoldersLocked(touchedIDs)
+		}
 		summary := fmt.Sprintf(
 			"AI 自动扫描路径完成：新增 %d 部影视、关联 %d 部已有影视，共入库绑定 %d 个视频文件",
 			result.CreatedSeriesCount,

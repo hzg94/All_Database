@@ -169,22 +169,22 @@ function PosterWallTile({
   let badgeClass = '';
   if (!item.monitored) {
     badgeLabel = tr('未监控', 'Paused');
-    badgeClass = 'border-white/15 bg-slate-950/65 text-white/75';
+    badgeClass = 'glass-poster-pill text-white/80';
   } else if (stats.downloadingEpisodes > 0) {
     badgeLabel = tr(
       `下载中 ${stats.downloadingEpisodes}`,
       `DL ${stats.downloadingEpisodes}`
     );
-    badgeClass = 'border-sky-400/35 bg-sky-950/75 text-sky-300';
+    badgeClass = 'glass-poster-pill !border-sky-300/45 text-sky-200';
   } else if (stats.missingEpisodes > 0) {
     badgeLabel = tr(`缺 ${stats.missingEpisodes}`, `Miss ${stats.missingEpisodes}`);
-    badgeClass = 'border-amber-400/35 bg-slate-950/70 text-amber-300';
+    badgeClass = 'glass-poster-pill !border-amber-300/45 text-amber-200';
   } else if (isComplete) {
     badgeLabel =
       item.mediaType === 'movie'
         ? tr('已入库', 'Ready')
         : tr('全集', 'Complete');
-    badgeClass = 'border-emerald-400/35 bg-slate-950/70 text-emerald-300';
+    badgeClass = 'glass-poster-pill !border-emerald-300/45 text-emerald-200';
   }
 
   const compactStatusText = !item.monitored
@@ -292,10 +292,10 @@ function PosterWallTile({
                   ? tr(`取消选择 ${displayTitle}`, `Unselect ${displayTitle}`)
                   : tr(`选择 ${displayTitle}`, `Select ${displayTitle}`)
               }
-              className={`absolute left-2 top-2 flex h-7 w-7 items-center justify-center rounded-lg border backdrop-blur-md shadow-sm transition-colors ${
+              className={`absolute left-2 top-2 flex h-7 w-7 items-center justify-center rounded-lg transition-all ${
                 isChecked
-                  ? 'border-sky-400 bg-sky-500 text-white'
-                  : 'border-white/25 bg-slate-950/65 text-white/85 hover:bg-slate-950/85'
+                  ? 'glass-cta text-white'
+                  : 'glass-poster-btn text-white/90'
               }`}
             >
               {isChecked ? (
@@ -315,7 +315,7 @@ function PosterWallTile({
                       )
                     : `TMDB ${displayRating.toFixed(1)}`
                 }
-                className="pointer-events-none absolute left-2 top-2 inline-flex items-center gap-1 rounded-lg border border-white/15 bg-slate-950/65 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-300 backdrop-blur-md shadow-sm"
+                className="glass-poster-pill pointer-events-none absolute left-2 top-2 inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-300"
               >
                 <Star className="h-2.5 w-2.5 fill-amber-400 text-amber-400" />
                 <span className="tabular-nums">{displayRating.toFixed(1)}</span>
@@ -327,7 +327,7 @@ function PosterWallTile({
             <>
               {badgeLabel && (
                 <div
-                  className={`pointer-events-none absolute right-2 top-2 rounded-lg border px-1.5 py-0.5 font-mono text-[10px] font-semibold backdrop-blur-md shadow-sm transition-opacity duration-200 ${badgeClass} ${
+                  className={`pointer-events-none absolute right-2 top-2 rounded-lg px-1.5 py-0.5 font-mono text-[10px] font-semibold transition-opacity duration-200 ${badgeClass} ${
                     canEdit
                       ? 'group-hover:opacity-0 group-focus-within:opacity-0'
                       : ''
@@ -351,7 +351,7 @@ function PosterWallTile({
                         `检索缺失 (${stats.missingEpisodes} 集)`,
                         `Search missing (${stats.missingEpisodes})`
                       )}
-                      className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/20 bg-slate-950/75 text-amber-300 hover:bg-slate-950 hover:text-amber-200 backdrop-blur-md shadow-md transition-colors"
+                      className="glass-poster-btn flex h-7 w-7 items-center justify-center rounded-lg text-amber-300 hover:text-amber-200"
                     >
                       <Search className="h-3.5 w-3.5" />
                     </button>
@@ -362,7 +362,7 @@ function PosterWallTile({
                       onClick={onOpenPosterPicker}
                       aria-label={tr(`更换 ${displayTitle} 海报`, `Change poster`)}
                       title={tr('更换海报', 'Change poster')}
-                      className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/20 bg-slate-950/75 text-white/90 hover:bg-slate-950 hover:text-sky-300 backdrop-blur-md shadow-md transition-colors"
+                      className="glass-poster-btn flex h-7 w-7 items-center justify-center rounded-lg text-white/90 hover:text-sky-300"
                     >
                       <ImagePlus className="h-3.5 w-3.5" />
                     </button>
@@ -380,10 +380,10 @@ function PosterWallTile({
                         ? tr('监控中（点击暂停）', 'Monitored (click to pause)')
                         : tr('未监控（点击开启）', 'Unmonitored (click to enable)')
                     }
-                    className={`flex h-7 w-7 items-center justify-center rounded-lg border border-white/20 bg-slate-950/75 backdrop-blur-md shadow-md transition-colors ${
+                    className={`glass-poster-btn flex h-7 w-7 items-center justify-center rounded-lg ${
                       item.monitored
-                        ? 'text-sky-400 hover:bg-slate-950'
-                        : 'text-white/70 hover:bg-slate-950 hover:text-white'
+                        ? 'text-sky-300 hover:text-sky-200'
+                        : 'text-white/75 hover:text-white'
                     }`}
                   >
                     {item.monitored ? (
@@ -415,7 +415,7 @@ function PosterWallTile({
             </div>
           ) : (
             <div className="pointer-events-none absolute inset-x-2.5 bottom-2 flex items-center justify-between gap-2">
-              <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] font-medium text-white/90 backdrop-blur-md opacity-0 group-hover:opacity-100 transition-opacity duration-200 truncate">
+              <span className="glass-poster-pill rounded-md px-1.5 py-0.5 text-[10px] font-medium text-white/95 opacity-0 group-hover:opacity-100 transition-opacity duration-200 truncate">
                 {shortType}
                 {item.genres?.[0] ? ` · ${localizeText(item.genres[0])}` : ''}
               </span>
@@ -524,6 +524,8 @@ export function SeriesLibraryView({
 
   const [bindStatusTabs, statusRect, statusAnimate] =
     useSlidingIndicator(statusFilter);
+  const [bindSizeTabs, sizeRect, sizeAnimate] =
+    useSlidingIndicator(posterSize);
   const [bindViewTabs, viewRect, viewAnimate] = useSlidingIndicator(viewMode);
 
   const handleStatusTabChange = (next: SeriesFilterOptions['statusFilter']) => {
@@ -790,22 +792,42 @@ export function SeriesLibraryView({
 
             {viewMode !== 'table' && (
               <div
+                ref={bindSizeTabs}
                 role="group"
                 aria-label={tr('海报尺寸', 'Poster size')}
-                className="glass-control flex items-center gap-0.5 rounded-xl p-1"
+                className="glass-control relative flex items-center gap-0.5 rounded-xl p-1"
               >
+                {sizeRect.ready && (
+                  <motion.div
+                    aria-hidden="true"
+                    initial={false}
+                    animate={{ x: sizeRect.left, width: sizeRect.width }}
+                    transition={
+                      sizeAnimate
+                        ? {
+                            type: 'spring',
+                            stiffness: 420,
+                            damping: 32,
+                            mass: 0.78,
+                          }
+                        : { duration: 0 }
+                    }
+                    className="glass-active-pill pointer-events-none absolute top-1 bottom-1 left-0 rounded-lg"
+                  />
+                )}
                 {POSTER_SIZES.map((sz) => {
                   const active = posterSize === sz;
                   return (
                     <button
                       key={sz}
+                      data-indicator-key={sz}
                       type="button"
                       onClick={() => handlePosterSizeChange(sz)}
                       aria-pressed={active}
                       title={`${posterSizeLabels[sz]}`}
-                      className={`rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
+                      className={`relative z-10 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
                         active
-                          ? 'glass-active-pill text-sky-700 font-semibold'
+                          ? 'text-sky-700 font-semibold'
                           : 'text-slate-500 hover:text-slate-900'
                       }`}
                     >

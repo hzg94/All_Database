@@ -1393,6 +1393,15 @@ export function SettingsView({
                                 {client.removeCompletedDownloads
                                   ? '达标后删种'
                                   : 'PT长期保种'}
+                                {' · '}
+                                {(client.removeSourceFiles ??
+                                client.removeCompletedDownloads)
+                                  ? '入库移除原文件'
+                                  : '保留原文件'}
+                                {client.implementation === 'Aria2' &&
+                                client.dontSaveTorrent
+                                  ? ' · 不保存种子文件'
+                                  : ''}
                               </p>
                             ) : (
                               <p className="text-[11px] text-slate-500">
@@ -1400,6 +1409,11 @@ export function SettingsView({
                                 {client.removeCompletedDownloads
                                   ? '入库后自动清理历史'
                                   : '保留下载历史'}
+                                {' · '}
+                                {(client.removeSourceFiles ??
+                                client.removeCompletedDownloads)
+                                  ? '移除原文件'
+                                  : '保留原文件'}
                               </p>
                             )}
                           </div>
@@ -1539,7 +1553,7 @@ export function SettingsView({
                   )}
                 </div>
 
-                {/* 4 Auto-Rename Strategy Toggles */}
+                {/* Auto-Rename & Folder Strategy Toggles */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-2xl border border-slate-900/10 bg-slate-900/[0.02] p-3.5">
                   <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
                     <input
@@ -1555,9 +1569,14 @@ export function SettingsView({
                       className="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white dark:bg-white/10 accent-sky-600"
                     />
                     <div>
-                      <p className="font-semibold text-slate-900">入库自动重命名分集</p>
+                      <p className="font-semibold text-slate-900">
+                        {tr('入库自动重命名分集', 'Auto-rename episodes on import')}
+                      </p>
                       <p className="text-[11px] text-slate-500">
-                        下载完成入库时按模板格式化文件名并保留原容器后缀
+                        {tr(
+                          '下载完成入库时按模板格式化文件名并保留原容器后缀',
+                          'Format imported video filenames using naming templates while preserving container extensions'
+                        )}
                       </p>
                     </div>
                   </label>
@@ -1576,9 +1595,14 @@ export function SettingsView({
                       className="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white dark:bg-white/10 accent-sky-600"
                     />
                     <div>
-                      <p className="font-semibold text-slate-900">规则与元数据变更时自动同步</p>
+                      <p className="font-semibold text-slate-900">
+                        {tr('规则与元数据变更时自动同步', 'Sync filenames on template or metadata update')}
+                      </p>
                       <p className="text-[11px] text-slate-500">
-                        修改命名模板、剧名/类型或同步 TMDB·豆瓣后自动重命名已入库文件
+                        {tr(
+                          '修改命名模板、剧名/类型或同步 TMDB·豆瓣后自动重命名已入库文件',
+                          'Automatically rename existing files when templates, titles, or TMDB/Douban metadata change'
+                        )}
                       </p>
                     </div>
                   </label>
@@ -1597,9 +1621,14 @@ export function SettingsView({
                       className="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white dark:bg-white/10 accent-sky-600"
                     />
                     <div>
-                      <p className="font-semibold text-slate-900">目录巡检自动发现并重命名归档</p>
+                      <p className="font-semibold text-slate-900">
+                        {tr('目录巡检自动发现并重命名归档', 'Auto-discover & organize on folder scan')}
+                      </p>
                       <p className="text-[11px] text-slate-500">
-                        后台定时扫描剧集目录中的未入库视频，自动识别 SxxExx 并规整入库
+                        {tr(
+                          '后台定时扫描剧集目录中的未入库视频，自动识别 SxxExx 并规整入库',
+                          'Periodically detect unmapped SxxExx videos in series folders and organize them into library'
+                        )}
                       </p>
                     </div>
                   </label>
@@ -1618,9 +1647,43 @@ export function SettingsView({
                       className="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white dark:bg-white/10 accent-sky-600"
                     />
                     <div>
-                      <p className="font-semibold text-slate-900">联动重命名外挂字幕与 NFO</p>
+                      <p className="font-semibold text-slate-900">
+                        {tr('联动重命名外挂字幕与 NFO', 'Rename sidecar subtitles & NFO files')}
+                      </p>
                       <p className="text-[11px] text-slate-500">
-                        同步迁移同目录 .ass / .srt / .vtt / .sup / .nfo 并保留 .zh-CN 语言标签
+                        {tr(
+                          '同步迁移同目录 .ass / .srt / .vtt / .sup / .nfo 并保留 .zh-CN 语言标签',
+                          'Move matching .ass / .srt / .vtt / .sup / .nfo files alongside videos and preserve language tags'
+                        )}
+                      </p>
+                    </div>
+                  </label>
+
+                  <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer sm:col-span-2">
+                    <input
+                      type="checkbox"
+                      disabled={!isAdmin}
+                      checked={namingDraft.createEmptySeriesFolders ?? false}
+                      onChange={(e) =>
+                        setNamingDraft({
+                          ...namingDraft,
+                          createEmptySeriesFolders: e.target.checked,
+                        })
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white dark:bg-white/10 accent-sky-600"
+                    />
+                    <div>
+                      <p className="font-semibold text-slate-900">
+                        {tr(
+                          '自动预建空剧集主目录与已监控季目录',
+                          'Pre-create empty series & monitored season folders on disk'
+                        )}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        {tr(
+                          '添加剧集、切换监控状态或挂载新根目录时，在本地存储路径下物理创建剧集与已监控分季空目录（自动锚定已有目录避免重复建夹）',
+                          'Physically create series and monitored season directories in writable local root folders upon adding series or toggling monitor status'
+                        )}
                       </p>
                     </div>
                   </label>
@@ -2452,21 +2515,26 @@ export function SettingsView({
                         Go 后台调度器每 2.5 秒通过原生 RPC 轮询在线下载器并经 SSE 推送真实进度
                       </p>
                     </div>
-                    <label className="flex items-center justify-between gap-3 text-xs text-slate-700 cursor-pointer">
-                      <span>下载进度达 100% 后自动硬链接 / 移动重命名入库</span>
-                      <input
-                        type="checkbox"
-                        disabled={!canEdit}
-                        checked={autoDraft.autoImportCompleted}
-                        onChange={(e) =>
-                          setAutoDraft({
-                            ...autoDraft,
-                            autoImportCompleted: e.target.checked,
-                          })
-                        }
-                        className="h-4 w-4 rounded border-slate-300 accent-sky-600"
-                      />
-                    </label>
+                    <div className="space-y-1">
+                      <label className="flex items-center justify-between gap-3 text-xs text-slate-700 cursor-pointer">
+                        <span>下载进度达 100% 后自动硬链接 / 移动重命名入库</span>
+                        <input
+                          type="checkbox"
+                          disabled={!canEdit}
+                          checked={autoDraft.autoImportCompleted}
+                          onChange={(e) =>
+                            setAutoDraft({
+                              ...autoDraft,
+                              autoImportCompleted: e.target.checked,
+                            })
+                          }
+                          className="h-4 w-4 rounded border-slate-300 accent-sky-600"
+                        />
+                      </label>
+                      <p className="text-[11px] text-slate-500">
+                        自动入库时是否保留或移除下载原文件，默认遵循各下载客户端配置的「入库后移除下载原文件」策略。
+                      </p>
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                       <label className="block text-xs">
                         <span className="text-slate-600">

@@ -658,12 +658,12 @@ export function AddSeriesModal({
                               applySmartDefaultsForItem(item);
                               setErrorMsg('');
                             }}
-                            className={`w-full rounded-xl border p-3 text-left transition-all flex gap-3.5 ${
+                            className={`w-full rounded-xl p-3 text-left transition-all flex gap-3.5 ${
                               alreadyAdded
-                                ? 'border-slate-900/5 bg-slate-900/[0.02] opacity-55 cursor-not-allowed'
+                                ? 'border border-slate-900/5 bg-slate-900/[0.02] opacity-55 cursor-not-allowed'
                                 : isSelected
                                   ? 'glass-nav-active'
-                                  : 'border-slate-900/10 bg-white/60 hover:bg-white dark:bg-white/[0.03] dark:hover:bg-white/[0.07] hover:border-slate-900/20'
+                                  : 'glass-subcard'
                             }`}
                           >
                             <div className="w-14 aspect-[2/3] shrink-0 overflow-hidden rounded-lg border border-slate-900/10 shadow-sm">
@@ -818,12 +818,12 @@ export function AddSeriesModal({
                               applySmartDefaultsForItem(item);
                               setErrorMsg('');
                             }}
-                            className={`w-full rounded-xl border p-3.5 text-left transition-all ${
+                            className={`w-full rounded-xl p-3.5 text-left transition-all ${
                               alreadyAdded
-                                ? 'border-slate-900/5 bg-slate-900/[0.02] opacity-55 cursor-not-allowed'
+                                ? 'border border-slate-900/5 bg-slate-900/[0.02] opacity-55 cursor-not-allowed'
                                 : isSelected
                                   ? 'glass-nav-active'
-                                  : 'border-slate-900/10 bg-white/60 hover:bg-white dark:bg-white/[0.03] dark:hover:bg-white/[0.07] hover:border-slate-900/20'
+                                  : 'glass-subcard'
                             }`}
                           >
                             <div className="flex items-start justify-between gap-3">

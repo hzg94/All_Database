@@ -216,43 +216,63 @@ func EvaluateLiveReleaseRejections(
 	blocklist []model.BlocklistItem,
 	currentQuality model.QualityTier,
 ) []string {
-	rejections := []string{}
-	lowerTitle := strings.ToLower(rel.Title)
-	for _, b := range blocklist {
-		if strings.ToLower(b.SourceTitle) == lowerTitle {
-			rejections = append(rejections, "该资源位于黑名单中")
-			break
-		}
+	idx := model.Indexer{
+		Name:           rel.Indexer,
+		Protocol:       rel.Protocol,
+		MinimumSeeders: minSeeders,
 	}
+	return EvaluateLiveReleaseWithIndexer(rel, idx, minSeeders, profile, blocklist, "", currentQuality, time.Now().Unix())
+}
 
-	if minSeeders <= 0 {
-		minSeeders = 1
+// EvaluateLiveReleaseWithIndexer evaluates a live search release against all indexer-level rules
+// (actionable download payload, series/InfoHash blocklist, MinimumSeeders, FreeleechOnly, RequiredFlags, UsenetDelayMinutes)
+// and QualityProfile rules, keeping interactive & automatic search 100% consistent with RSS sync.
+func EvaluateLiveReleaseWithIndexer(
+	rel model.ReleaseCandidate,
+	idx model.Indexer,
+	globalMinSeeders int,
+	profile *model.QualityProfile,
+	blocklist []model.BlocklistItem,
+	seriesID string,
+	currentQuality model.QualityTier,
+	nowUnix int64,
+) []string {
+	outcome := EvaluateRssReleaseCandidate(
+		rel,
+		idx,
+		globalMinSeeders,
+		profile,
+		blocklist,
+		seriesID,
+		currentQuality,
+		nowUnix,
+	)
+	if len(outcome.Rejections) == 0 {
+		return []string{}
 	}
-	if rel.Protocol == "Torrent" && rel.SeedersKnown && rel.Seeders < minSeeders {
-		rejections = append(rejections, fmt.Sprintf("做种数过低 (%d < %d)", rel.Seeders, minSeeders))
-	}
+	return outcome.Rejections
+}
 
-	if profile != nil {
-		allowed := false
-		for _, q := range profile.AllowedQualities {
-			if q == rel.Quality {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			rejections = append(rejections, fmt.Sprintf("画质 %s 未包含在配置「%s」中", rel.Quality, profile.Name))
-		}
-		if currentQuality != "" {
-			if !profile.UpgradeAllowed {
-				rejections = append(rejections, fmt.Sprintf("配置「%s」已关闭洗版升级", profile.Name))
-			} else if model.QualityRank[rel.Quality] <= model.QualityRank[currentQuality] {
-				rejections = append(rejections, fmt.Sprintf("未高于当前已有画质 (%s)", currentQuality))
-			}
-		}
+func clampIndexerTimeout(timeoutSeconds int) time.Duration {
+	sec := timeoutSeconds
+	if sec <= 0 {
+		sec = 12
+	} else if sec < 5 {
+		sec = 5
+	} else if sec > 60 {
+		sec = 60
 	}
+	return time.Duration(sec) * time.Second
+}
 
-	return rejections
+func clampIndexerQueryLimit(queryLimit, defaultLimit int) int {
+	if queryLimit > 0 {
+		if queryLimit > 100 {
+			return 100
+		}
+		return queryLimit
+	}
+	return defaultLimit
 }
 
 // SearchLiveReleases queries all active indexers concurrently over real HTTP and scores the returned candidates.
@@ -294,9 +314,6 @@ func SearchLiveReleases(
 		return []model.ReleaseCandidate{}, []model.IndexerQueryDiag{}, displayQuery
 	}
 
-	queryCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-
 	type idxOutcome struct {
 		idx  model.Indexer
 		res  indexer.SearchResult
@@ -316,11 +333,15 @@ func SearchLiveReleases(
 				q = indexer.BuildEpisodeQuery(series, episode, indexer.PrefersCJKQuery(targetIdx))
 			}
 
-			limit := 35
+			defaultLimit := 35
 			if forAuto {
-				limit = 25
+				defaultLimit = 25
 			}
-			res, err := indexer.Search(queryCtx, targetIdx, indexer.SearchRequest{
+			limit := clampIndexerQueryLimit(targetIdx.QueryLimit, defaultLimit)
+			idxCtx, cancel := context.WithTimeout(ctx, clampIndexerTimeout(targetIdx.TimeoutSeconds))
+			defer cancel()
+
+			res, err := indexer.Search(idxCtx, targetIdx, indexer.SearchRequest{
 				Query:      q,
 				Year:       series.Year,
 				MediaType:  series.MediaType,
@@ -359,6 +380,7 @@ func SearchLiveReleases(
 		currentQuality = episode.Quality
 	}
 
+	nowUnix := time.Now().Unix()
 	diags := make([]model.IndexerQueryDiag, 0, len(outcomes))
 	dedup := make(map[string]int)
 	merged := make([]model.ReleaseCandidate, 0, 64)
@@ -368,10 +390,6 @@ func SearchLiveReleases(
 		if !out.diag.OK {
 			continue
 		}
-		effectiveMin := minSeeders
-		if out.idx.MinimumSeeders > effectiveMin {
-			effectiveMin = out.idx.MinimumSeeders
-		}
 
 		for _, rel := range out.res.Releases {
 			exactEpMatch := indexer.MatchesEpisode(rel.Title, series, episode)
@@ -379,12 +397,15 @@ func SearchLiveReleases(
 				continue
 			}
 
-			rel.Rejections = EvaluateLiveReleaseRejections(
+			rel.Rejections = EvaluateLiveReleaseWithIndexer(
 				rel,
-				effectiveMin,
+				out.idx,
+				minSeeders,
 				profile,
 				blocklist,
+				series.ID,
 				currentQuality,
+				nowUnix,
 			)
 			if currentQuality != "" && model.QualityRank[rel.Quality] > model.QualityRank[currentQuality] {
 				rel.IsUpgrade = true
@@ -396,8 +417,14 @@ func SearchLiveReleases(
 				seedBonus = 25 // Neutral bonus for pure RSS sources without tracker peer scrape
 			}
 			score := qRank*100 + seedBonus - out.idx.Priority
-			if profile != nil && rel.Quality == profile.Cutoff {
-				score += 250
+			if profile != nil {
+				if rel.Quality == profile.Cutoff {
+					score += 250
+				}
+				score += ScoreReleaseLanguageBonus(rel, profile)
+			}
+			if rel.Freeleech {
+				score += 40
 			}
 			if exactEpMatch {
 				score += 180
@@ -407,7 +434,10 @@ func SearchLiveReleases(
 			}
 			rel.Score = score
 
-			key := strings.ToLower(strings.TrimSpace(rel.InfoHash))
+			key := NormalizeInfoHash(rel.InfoHash)
+			if key == "" && rel.MagnetURL != "" {
+				key = NormalizeInfoHash(indexer.ExtractInfoHashFromMagnet(rel.MagnetURL))
+			}
 			if key == "" {
 				key = strings.ToLower(strings.TrimSpace(rel.Title))
 			}
@@ -497,12 +527,12 @@ func (s *Service) PreviewIndexer(id, query string) ([]model.ReleaseCandidate, mo
 		return nil, model.IndexerQueryDiag{}, ErrNotFound
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), clampIndexerTimeout(target.TimeoutSeconds))
 	defer cancel()
 
 	res, err := indexer.Search(ctx, *target, indexer.SearchRequest{
 		Query: strings.TrimSpace(query),
-		Limit: 30,
+		Limit: clampIndexerQueryLimit(target.QueryLimit, 30),
 	})
 	diag := model.IndexerQueryDiag{
 		IndexerID:      target.ID,
@@ -557,7 +587,7 @@ func (s *Service) TestIndexerConfig(draft model.Indexer) (bool, int, string, str
 	}
 
 	norm := NormalizeIndexer(draft)
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), clampIndexerTimeout(norm.TimeoutSeconds))
 	defer cancel()
 	ok, ms, detail, resolvedURL, caps := indexer.TestConnection(ctx, norm)
 	return ok, ms, detail, resolvedURL, caps, nil

@@ -1266,3 +1266,291 @@ func (s *Service) deleteSeriesPhysicalFilesLocked(deletedSeries []model.Series, 
 	return total, nil
 }
 
+func resolveAnchoredInPlaceSeriesDir(ser model.Series, cleanRoot string) string {
+	for _, sea := range ser.Seasons {
+		for _, ep := range sea.Episodes {
+			if ep.Status != model.EpisodeDownloaded || !ep.ManualInPlace || strings.TrimSpace(ep.FilePath) == "" {
+				continue
+			}
+			epDir := filepath.Dir(filepath.Clean(strings.TrimSpace(ep.FilePath)))
+			if epDir == cleanRoot || !strings.HasPrefix(epDir, cleanRoot+string(os.PathSeparator)) {
+				continue
+			}
+			if _, isSeasonDir := inferSeasonFromDir(epDir); isSeasonDir {
+				parentDir := filepath.Dir(epDir)
+				if parentDir != cleanRoot && strings.HasPrefix(parentDir, cleanRoot+string(os.PathSeparator)) {
+					if st, err := os.Stat(parentDir); err == nil && st.IsDir() && filenameMatchesSeriesTitle(filepath.Base(parentDir), ser) {
+						return parentDir
+					}
+				}
+			} else if st, err := os.Stat(epDir); err == nil && st.IsDir() && filenameMatchesSeriesTitle(filepath.Base(epDir), ser) {
+				return epDir
+			}
+		}
+	}
+	return ""
+}
+
+// ensureEmptySeriesFoldersLocked creates missing physical series and monitored season directories on writable local RootFolders
+// whenever MediaNamingConfig.CreateEmptySeriesFolders is enabled.
+func (s *Service) ensureEmptySeriesFoldersLocked(seriesIDSet map[string]bool) int {
+	naming, _ := NormalizeNamingConfig(s.state.Workspace.Naming, false)
+	if !naming.CreateEmptySeriesFolders {
+		return 0
+	}
+
+	rootByPath := make(map[string]model.RootFolder, len(s.state.Workspace.RootFolders))
+	for _, rf := range s.state.Workspace.RootFolders {
+		if clean := filepath.Clean(strings.TrimSpace(rf.Path)); clean != "" && strings.HasPrefix(clean, "/") {
+			rootByPath[clean] = rf
+		}
+	}
+
+	dbPath := s.store.Path()
+	created := 0
+
+	for _, ser := range s.state.Workspace.Series {
+		if len(seriesIDSet) > 0 && !seriesIDSet[ser.ID] {
+			continue
+		}
+		rawRoot := strings.TrimSpace(ser.RootFolder)
+		if rawRoot == "" || !strings.HasPrefix(rawRoot, "/") {
+			continue
+		}
+		cleanRoot := filepath.Clean(rawRoot)
+		if cleanRoot == "/" || cleanRoot == "." || isProtectedSystemPath(cleanRoot, dbPath) {
+			continue
+		}
+		if rf, mounted := rootByPath[cleanRoot]; mounted {
+			if rf.IsSimulated || !rf.Accessible || !rf.Writable {
+				continue
+			}
+		}
+		rootInfo, err := os.Stat(cleanRoot)
+		if err != nil || !rootInfo.IsDir() || !isPathWritable(cleanRoot) {
+			continue
+		}
+
+		seriesDir := resolveAnchoredInPlaceSeriesDir(ser, cleanRoot)
+		if seriesDir == "" {
+			relSeries := strings.TrimSpace(FormatSeriesFolder(naming.SeriesFolderFormat, ser, naming.ReplaceIllegalCharacters))
+			if relSeries == "" || relSeries == "." || relSeries == ".." {
+				continue
+			}
+			seriesDir = filepath.Clean(filepath.Join(cleanRoot, relSeries))
+		}
+		if seriesDir == cleanRoot || !strings.HasPrefix(seriesDir, cleanRoot+string(os.PathSeparator)) || isProtectedSystemPath(seriesDir, dbPath) {
+			continue
+		}
+
+		if _, sErr := os.Stat(seriesDir); errors.Is(sErr, os.ErrNotExist) {
+			if mkErr := os.MkdirAll(seriesDir, 0o755); mkErr != nil {
+				continue
+			}
+			created++
+		}
+
+		if strings.EqualFold(strings.TrimSpace(ser.MediaType), "movie") {
+			continue
+		}
+
+		for _, sea := range ser.Seasons {
+			if !sea.Monitored {
+				continue
+			}
+			seasonRel := strings.TrimSpace(FormatSeasonFolder(naming.SeasonFolderFormat, sea.SeasonNumber, naming.ReplaceIllegalCharacters))
+			if seasonRel == "" || seasonRel == "." || seasonRel == ".." {
+				continue
+			}
+			seasonDir := filepath.Clean(filepath.Join(seriesDir, seasonRel))
+			if seasonDir == seriesDir || !strings.HasPrefix(seasonDir, seriesDir+string(os.PathSeparator)) {
+				continue
+			}
+			if _, seaErr := os.Stat(seasonDir); errors.Is(seaErr, os.ErrNotExist) {
+				if mkErr := os.MkdirAll(seasonDir, 0o755); mkErr == nil {
+					created++
+				}
+			}
+		}
+	}
+
+	return created
+}
+
+// reconcileSeriesDiskFilesLocked calibrates downloaded episode records against real local disk files:
+// - Skips virtual/simulated RootFolders and temporarily unmounted/offline RootFolders so transient NAS disconnects never wipe library state.
+// - Resets episodes whose bound video file was deleted on disk back to missing/upcoming and clears stale metadata.
+// - Checks disk before backfilling empty FilePath on downloaded episodes, avoiding fabricated non-existent local file paths.
+// - Refreshes SizeGB when on-disk file size changed.
+func (s *Service) reconcileSeriesDiskFilesLocked(seriesIDSet map[string]bool, todayISO, canonicalTZ string) (missingReset int, sizeUpdated int) {
+	naming, _ := NormalizeNamingConfig(s.state.Workspace.Naming, false)
+
+	rootByPath := make(map[string]model.RootFolder, len(s.state.Workspace.RootFolders))
+	for _, rf := range s.state.Workspace.RootFolders {
+		if clean := filepath.Clean(strings.TrimSpace(rf.Path)); clean != "" && strings.HasPrefix(clean, "/") {
+			rootByPath[clean] = rf
+		}
+	}
+
+	resolveUnboundStatus := func(ser model.Series, ep model.Episode) model.EpisodeStatus {
+		if ep.AirDate != "" {
+			aired := ep.AirDate <= todayISO
+			if slot, ok := ConvertEpisodeAirSlot(ser, ep, canonicalTZ); ok {
+				aired = slot.LocalDateISO <= todayISO
+			}
+			if !aired {
+				return model.EpisodeUpcoming
+			}
+		}
+		return model.EpisodeMissing
+	}
+
+	classifyRoot := func(cleanRoot string) (simulated bool, offline bool) {
+		if cleanRoot == "" || cleanRoot == "." {
+			return false, true
+		}
+		if rf, ok := rootByPath[cleanRoot]; ok {
+			if rf.IsSimulated {
+				return true, false
+			}
+			if !rf.Accessible {
+				return false, true
+			}
+		}
+		st, err := os.Stat(cleanRoot)
+		if err != nil || !st.IsDir() {
+			return false, true
+		}
+		return false, false
+	}
+
+	isFileOnSkippedMount := func(cleanFP, seriesCleanRoot string) bool {
+		for rPath, rf := range rootByPath {
+			if cleanFP == rPath || strings.HasPrefix(cleanFP, rPath+string(os.PathSeparator)) {
+				if rf.IsSimulated || !rf.Accessible {
+					return true
+				}
+				st, err := os.Stat(rPath)
+				return err != nil || !st.IsDir()
+			}
+		}
+		if seriesCleanRoot != "" && (cleanFP == seriesCleanRoot || strings.HasPrefix(cleanFP, seriesCleanRoot+string(os.PathSeparator))) {
+			return false
+		}
+		for _, volPrefix := range []string{"/Volumes/", "/mnt/", "/media/"} {
+			if strings.HasPrefix(cleanFP, volPrefix) {
+				rem := strings.TrimPrefix(cleanFP, volPrefix)
+				if slash := strings.IndexByte(rem, '/'); slash > 0 {
+					mountRoot := volPrefix + rem[:slash]
+					if st, err := os.Stat(mountRoot); err != nil || !st.IsDir() {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	rssBump := false
+	for i := range s.state.Workspace.Series {
+		if len(seriesIDSet) > 0 && !seriesIDSet[s.state.Workspace.Series[i].ID] {
+			continue
+		}
+		ser := &s.state.Workspace.Series[i]
+		rawRoot := strings.TrimSpace(ser.RootFolder)
+		cleanRoot := ""
+		if rawRoot != "" && strings.HasPrefix(rawRoot, "/") {
+			cleanRoot = filepath.Clean(rawRoot)
+		}
+		simulated, offline := classifyRoot(cleanRoot)
+
+		for j := range ser.Seasons {
+			for k := range ser.Seasons[j].Episodes {
+				ep := &ser.Seasons[j].Episodes[k]
+				if ep.Status != model.EpisodeDownloaded {
+					continue
+				}
+				rawFP := strings.TrimSpace(ep.FilePath)
+				if rawFP == "" {
+					grp := ep.ReleaseGroup
+					if grp == "" {
+						grp = "WEB"
+					}
+					_, _, fullPath := BuildEpisodeFilePath(*ser, *ep, ep.Quality, grp, "", naming)
+					if simulated {
+						ep.FilePath = fullPath
+						sizeUpdated++
+					} else if !offline {
+						if st, err := os.Stat(fullPath); err == nil && !st.IsDir() {
+							ep.FilePath = fullPath
+							if diskGB := computeFileSizeGB(st.Size()); diskGB > 0 {
+								ep.SizeGB = diskGB
+							}
+							sizeUpdated++
+						} else if errors.Is(err, os.ErrNotExist) || (err == nil && st.IsDir()) {
+							ep.Status = resolveUnboundStatus(*ser, *ep)
+							ep.FilePath = ""
+							ep.Quality = ""
+							ep.SizeGB = 0
+							ep.ReleaseGroup = ""
+							ep.ManualInPlace = false
+							missingReset++
+							if ser.Monitored && ser.Seasons[j].Monitored && ep.Monitored {
+								rssBump = true
+							}
+						}
+					}
+					continue
+				}
+
+				if simulated || offline || !strings.HasPrefix(rawFP, "/") {
+					continue
+				}
+				cleanFP := filepath.Clean(rawFP)
+				if isFileOnSkippedMount(cleanFP, cleanRoot) {
+					continue
+				}
+				st, err := os.Stat(cleanFP)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						ep.Status = resolveUnboundStatus(*ser, *ep)
+						ep.FilePath = ""
+						ep.Quality = ""
+						ep.SizeGB = 0
+						ep.ReleaseGroup = ""
+						ep.ManualInPlace = false
+						missingReset++
+						if ser.Monitored && ser.Seasons[j].Monitored && ep.Monitored {
+							rssBump = true
+						}
+					}
+					continue
+				}
+				if st.IsDir() {
+					ep.Status = resolveUnboundStatus(*ser, *ep)
+					ep.FilePath = ""
+					ep.Quality = ""
+					ep.SizeGB = 0
+					ep.ReleaseGroup = ""
+					ep.ManualInPlace = false
+					missingReset++
+					if ser.Monitored && ser.Seasons[j].Monitored && ep.Monitored {
+						rssBump = true
+					}
+					continue
+				}
+				if diskGB := computeFileSizeGB(st.Size()); diskGB > 0 && math.Abs(ep.SizeGB-diskGB) >= 0.01 {
+					ep.SizeGB = diskGB
+					sizeUpdated++
+				}
+			}
+		}
+	}
+
+	if rssBump {
+		s.bumpRssLibraryMonitorVersionLocked()
+	}
+	return missingReset, sizeUpdated
+}
+
+

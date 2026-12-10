@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -960,4 +961,185 @@ func TestHardlinkImportNeverLinksUnrelatedSeriesInMediaRootOrSharedDir(t *testin
 		t.Fatalf("expected ep10 archived into existing series season folder %s, got %s", wantEp10Dst, gotEp10.FilePath)
 	}
 }
+
+func TestAria2DontSaveTorrentOption(t *testing.T) {
+	// 1. NormalizeDownloadClient preserves DontSaveTorrent for Aria2 only
+	normAria := NormalizeDownloadClient(model.DownloadClient{
+		Implementation:  "Aria2",
+		Host:            "127.0.0.1",
+		Port:            6800,
+		DontSaveTorrent: true,
+	})
+	if !normAria.DontSaveTorrent {
+		t.Fatalf("expected NormalizeDownloadClient to preserve DontSaveTorrent=true for Aria2")
+	}
+	normQB := NormalizeDownloadClient(model.DownloadClient{
+		Implementation:  "qBittorrent",
+		Host:            "127.0.0.1",
+		Port:            8080,
+		DontSaveTorrent: true,
+	})
+	if normQB.DontSaveTorrent {
+		t.Fatalf("expected NormalizeDownloadClient to clear DontSaveTorrent for non-Aria2 clients")
+	}
+
+	router := newMockDownloadRouter(t)
+	torrentBytes, torrentHash := buildSyntheticTorrentBytes("Aria2.DontSave.S01E01.1080p", 1024*1024*500)
+	router.register("idx-aria2.local", 9696, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/dl/ep1.torrent" {
+			w.Header().Set("Content-Type", "application/x-bittorrent")
+			_, _ = w.Write(torrentBytes)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+
+	type ariaCall struct {
+		method string
+		opts   map[string]any
+	}
+	var (
+		callsMu sync.Mutex
+		calls   []ariaCall
+	)
+	router.register("127.0.0.1", 16801, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+			Params []any  `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var opts map[string]any
+		switch req.Method {
+		case "aria2.addUri":
+			if len(req.Params) >= 3 {
+				if m, ok := req.Params[2].(map[string]any); ok {
+					opts = m
+				}
+			}
+		case "aria2.addTorrent":
+			if len(req.Params) >= 4 {
+				if m, ok := req.Params[3].(map[string]any); ok {
+					opts = m
+				}
+			}
+		}
+		callsMu.Lock()
+		calls = append(calls, ariaCall{method: req.Method, opts: opts})
+		callsMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"jumai-rpc","result":"gid-test-1"}`))
+	}))
+
+	takeLastCall := func() ariaCall {
+		t.Helper()
+		callsMu.Lock()
+		defer callsMu.Unlock()
+		if len(calls) == 0 {
+			t.Fatalf("expected at least one aria2 RPC call")
+		}
+		last := calls[len(calls)-1]
+		calls = calls[:0]
+		return last
+	}
+
+	baseDC := model.DownloadClient{
+		ID:             "dc-aria2-test",
+		Name:           "Aria2-Test",
+		Implementation: "Aria2",
+		Host:           "127.0.0.1",
+		Port:           16801,
+		APIKey:         "secret-token",
+		SavePath:       "/downloads",
+		Enabled:        true,
+	}
+
+	magnetRel := model.ReleaseCandidate{
+		ID:        "rel-magnet",
+		Title:     "Aria2.Magnet.S01E01.1080p",
+		Protocol:  "Torrent",
+		InfoHash:  torrentHash,
+		MagnetURL: "magnet:?xt=urn:btih:" + torrentHash,
+	}
+	torrentRel := model.ReleaseCandidate{
+		ID:          "rel-torrent",
+		Title:       "Aria2.Torrent.S01E01.1080p",
+		Protocol:    "Torrent",
+		DownloadURL: "http://idx-aria2.local:9696/dl/ep1.torrent",
+	}
+	uriFallbackRel := model.ReleaseCandidate{
+		ID:          "rel-uri-torrent",
+		Title:       "Aria2.URI.S01E01.1080p",
+		Protocol:    "Torrent",
+		DownloadURL: "ftp://idx-aria2.local/dl/ep1.torrent",
+	}
+
+	// 2. Default (DontSaveTorrent=false) leaves metadata-saving options unset
+	dcDefault := baseDC
+	dcDefault.DontSaveTorrent = false
+	if _, err := SubmitDownloadTask(context.Background(), dcDefault, magnetRel, model.SeriesStandard); err != nil {
+		t.Fatalf("SubmitDownloadTask(default magnet): %v", err)
+	}
+	c := takeLastCall()
+	if c.method != "aria2.addUri" {
+		t.Fatalf("expected aria2.addUri, got %s", c.method)
+	}
+	if _, exists := c.opts["bt-save-metadata"]; exists {
+		t.Fatalf("expected no bt-save-metadata when DontSaveTorrent=false, got %+v", c.opts)
+	}
+	if _, exists := c.opts["rpc-save-upload-metadata"]; exists {
+		t.Fatalf("expected no rpc-save-upload-metadata when DontSaveTorrent=false, got %+v", c.opts)
+	}
+
+	if _, err := SubmitDownloadTask(context.Background(), dcDefault, torrentRel, model.SeriesStandard); err != nil {
+		t.Fatalf("SubmitDownloadTask(default torrent): %v", err)
+	}
+	c = takeLastCall()
+	if c.method != "aria2.addTorrent" {
+		t.Fatalf("expected aria2.addTorrent, got %s", c.method)
+	}
+	if _, exists := c.opts["rpc-save-upload-metadata"]; exists {
+		t.Fatalf("expected no rpc-save-upload-metadata when DontSaveTorrent=false, got %+v", c.opts)
+	}
+
+	// 3. Enabled (DontSaveTorrent=true) injects string "false" / "mem" flags across addUri and addTorrent
+	dcDontSave := baseDC
+	dcDontSave.DontSaveTorrent = true
+
+	if _, err := SubmitDownloadTask(context.Background(), dcDontSave, magnetRel, model.SeriesStandard); err != nil {
+		t.Fatalf("SubmitDownloadTask(dontSave magnet): %v", err)
+	}
+	c = takeLastCall()
+	if c.method != "aria2.addUri" {
+		t.Fatalf("expected aria2.addUri, got %s", c.method)
+	}
+	if c.opts["bt-save-metadata"] != "false" || c.opts["rpc-save-upload-metadata"] != "false" {
+		t.Fatalf("expected bt-save-metadata='false' and rpc-save-upload-metadata='false', got %+v", c.opts)
+	}
+	if _, exists := c.opts["follow-torrent"]; exists {
+		t.Fatalf("did not expect follow-torrent for magnet URI, got %+v", c.opts)
+	}
+
+	if _, err := SubmitDownloadTask(context.Background(), dcDontSave, torrentRel, model.SeriesStandard); err != nil {
+		t.Fatalf("SubmitDownloadTask(dontSave torrent): %v", err)
+	}
+	c = takeLastCall()
+	if c.method != "aria2.addTorrent" {
+		t.Fatalf("expected aria2.addTorrent, got %s", c.method)
+	}
+	if c.opts["rpc-save-upload-metadata"] != "false" || c.opts["bt-save-metadata"] != "false" {
+		t.Fatalf("expected rpc-save-upload-metadata='false' and bt-save-metadata='false' on addTorrent, got %+v", c.opts)
+	}
+
+	if _, err := SubmitDownloadTask(context.Background(), dcDontSave, uriFallbackRel, model.SeriesStandard); err != nil {
+		t.Fatalf("SubmitDownloadTask(dontSave direct uri): %v", err)
+	}
+	c = takeLastCall()
+	if c.method != "aria2.addUri" {
+		t.Fatalf("expected aria2.addUri, got %s", c.method)
+	}
+	if c.opts["follow-torrent"] != "mem" || c.opts["bt-save-metadata"] != "false" || c.opts["rpc-save-upload-metadata"] != "false" {
+		t.Fatalf("expected follow-torrent='mem', bt-save-metadata='false', rpc-save-upload-metadata='false', got %+v", c.opts)
+	}
+}
+
 

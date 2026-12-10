@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -145,6 +146,41 @@ func writeError(w http.ResponseWriter, err error) {
 		"code":  code,
 		"error": msg,
 	})
+}
+
+func decodeOptionalJSON(r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return fmt.Errorf("%w: JSON 格式解析失败", engine.ErrValidation)
+	}
+	return nil
+}
+
+func parseOptionalBoolQuery(r *http.Request, key string) (*bool, error) {
+	q := r.URL.Query()
+	if !q.Has(key) {
+		return nil, nil
+	}
+	raw := strings.TrimSpace(strings.ToLower(q.Get(key)))
+	if raw == "" {
+		return nil, nil
+	}
+	switch raw {
+	case "true", "1", "yes":
+		v := true
+		return &v, nil
+	case "false", "0", "no":
+		v := false
+		return &v, nil
+	default:
+		return nil, fmt.Errorf("%w: 无效的布尔参数 %s=%s", engine.ErrValidation, key, raw)
+	}
 }
 
 func decodeJSON(r *http.Request, dst any) error {
@@ -883,7 +919,22 @@ func (s *Server) registerRoutes() {
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/queue/{id}/import", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
-		if err := s.svc.CompleteQueueImport(r.PathValue("id")); err != nil {
+		removeSource, err := parseOptionalBoolQuery(r, "removeSource")
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		var req struct {
+			RemoveSource *bool `json:"removeSource"`
+		}
+		if err := decodeOptionalJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		if req.RemoveSource != nil {
+			removeSource = req.RemoveSource
+		}
+		if err := s.svc.CompleteQueueImportWithOptions(r.PathValue("id"), removeSource); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -892,7 +943,26 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("DELETE /api/v3/queue/{id}", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
 		block := r.URL.Query().Get("blocklist") == "true" || r.URL.Query().Get("blocklist") == "1"
-		if err := s.svc.RemoveQueueItem(r.PathValue("id"), block); err != nil {
+		deleteFiles, err := parseOptionalBoolQuery(r, "deleteFiles")
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		var req struct {
+			Blocklist   *bool `json:"blocklist"`
+			DeleteFiles *bool `json:"deleteFiles"`
+		}
+		if err := decodeOptionalJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		if req.Blocklist != nil {
+			block = *req.Blocklist
+		}
+		if req.DeleteFiles != nil {
+			deleteFiles = req.DeleteFiles
+		}
+		if err := s.svc.RemoveQueueItemWithOptions(r.PathValue("id"), block, deleteFiles); err != nil {
 			writeError(w, err)
 			return
 		}

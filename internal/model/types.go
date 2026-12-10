@@ -258,9 +258,11 @@ type DownloadClient struct {
 	RecentPriority           string   `json:"recentPriority,omitempty"` // "default" | "first"
 	SequentialOrder          bool     `json:"sequentialOrder,omitempty"`
 	FirstAndLastPiece        bool     `json:"firstAndLastPiece,omitempty"`
+	DontSaveTorrent          bool     `json:"dontSaveTorrent,omitempty"`
 	SeedRatioLimit           float64  `json:"seedRatioLimit,omitempty"`
 	SeedTimeLimitMinutes     int      `json:"seedTimeLimitMinutes,omitempty"`
 	RemoveCompletedDownloads bool     `json:"removeCompletedDownloads"`
+	RemoveSourceFiles        *bool    `json:"removeSourceFiles,omitempty"`
 	RemoveFailedDownloads    bool     `json:"removeFailedDownloads"`
 	Enabled                  bool     `json:"enabled"`
 	Priority                 int      `json:"priority"`

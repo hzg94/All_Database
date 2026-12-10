@@ -253,3 +253,81 @@ func TestDownloadEndpointsRequireAvailableDownloader(t *testing.T) {
 		t.Fatalf("expected physical media file on disk at %s: %v", epAfter.FilePath, err)
 	}
 }
+
+func TestDownloadClientAria2DontSaveTorrentPersistence(t *testing.T) {
+	tr := installAPIMockTransport(t)
+	srv, _ := setupTestServer(t)
+
+	recSetup := doReq(t, srv, http.MethodPost, "/api/v3/auth/setup", "", "", map[string]any{
+		"username":        "admin",
+		"displayName":     "管理员",
+		"email":           "admin@jumai.local",
+		"password":        "jumai2026",
+		"confirmPassword": "jumai2026",
+	})
+	if recSetup.Code != http.StatusOK {
+		t.Fatalf("setup failed: %s", recSetup.Body.String())
+	}
+	var auth struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(recSetup.Body).Decode(&auth)
+
+	tr.register("127.0.0.1:16802", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"1","result":{"version":"1.37.0","enabledFeatures":["BitTorrent"]}}`))
+	}))
+
+	recCreate := doReq(t, srv, http.MethodPost, "/api/v3/settings/download-clients", auth.Token, "", map[string]any{
+		"name":            "API-Aria2",
+		"implementation":  "Aria2",
+		"host":            "127.0.0.1",
+		"port":            16802,
+		"apiKey":          "aria2-sec",
+		"dontSaveTorrent": true,
+		"enabled":         true,
+	})
+	if recCreate.Code != http.StatusOK {
+		t.Fatalf("create Aria2 client failed (%d): %s", recCreate.Code, recCreate.Body.String())
+	}
+	var createResp struct {
+		Client    model.DownloadClient `json:"client"`
+		Bootstrap struct {
+			Workspace model.WorkspaceSnapshot `json:"workspace"`
+		} `json:"bootstrap"`
+	}
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("decode create resp: %v", err)
+	}
+	if !createResp.Client.DontSaveTorrent {
+		t.Fatalf("expected persisted client.DontSaveTorrent=true, got false")
+	}
+	if len(createResp.Bootstrap.Workspace.DownloadClients) != 1 || !createResp.Bootstrap.Workspace.DownloadClients[0].DontSaveTorrent {
+		t.Fatalf("expected bootstrap download client DontSaveTorrent=true, got %+v", createResp.Bootstrap.Workspace.DownloadClients)
+	}
+
+	// Update back to false
+	recUpdate := doReq(t, srv, http.MethodPost, "/api/v3/settings/download-clients", auth.Token, "", map[string]any{
+		"id":              createResp.Client.ID,
+		"name":            "API-Aria2",
+		"implementation":  "Aria2",
+		"host":            "127.0.0.1",
+		"port":            16802,
+		"apiKey":          "aria2-sec",
+		"dontSaveTorrent": false,
+		"enabled":         true,
+	})
+	if recUpdate.Code != http.StatusOK {
+		t.Fatalf("update Aria2 client failed (%d): %s", recUpdate.Code, recUpdate.Body.String())
+	}
+	var updateResp struct {
+		Client model.DownloadClient `json:"client"`
+	}
+	if err := json.Unmarshal(recUpdate.Body.Bytes(), &updateResp); err != nil {
+		t.Fatalf("decode update resp: %v", err)
+	}
+	if updateResp.Client.DontSaveTorrent {
+		t.Fatalf("expected updated client.DontSaveTorrent=false, got true")
+	}
+}
+

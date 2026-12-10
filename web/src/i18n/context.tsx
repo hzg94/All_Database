@@ -66,6 +66,8 @@ const DYNAMIC_EN_EXACT: Record<string, string> = {
   '中英双语': 'Bilingual (ZH/EN)',
   '简繁日双语': 'ZH/JP Subs',
   '原盘多音轨': 'Multi-Audio Original',
+  '原音 + 简繁字幕': 'Original Audio + ZH Subs',
+  '日语 + 简日双语': 'Japanese + ZH/JP Subs',
   // Genres
   剧情: 'Drama',
   科幻: 'Sci-Fi',
@@ -92,18 +94,32 @@ const DYNAMIC_EN_EXACT: Record<string, string> = {
   'RSS 增量订阅同步': 'RSS Incremental Feed Sync',
   '轮询所有已启用索引器的最新 RSS 种子流并执行画质规则匹配':
     'Poll latest RSS feeds across all enabled indexers and evaluate quality profile rules',
+  '轮询所有已启用 RSS 的索引器并自动抓取符合画质阈值的缺失或升级分集':
+    'Poll all RSS-enabled indexers and automatically grab missing or upgradeable episodes matching quality cutoffs',
   '剧集排期与磁盘扫描': 'Series Schedule & Disk Scan',
   '同步剧集最新播出日期、扫描媒体库根目录文件变动并校准缺失状态':
     'Sync latest episode air dates, scan media root folders, and reconcile missing status',
+  '同步剧集播出日期状态（即将播出 → 缺失）并更新媒体根目录可用容量':
+    'Sync episode air-date transitions (Upcoming -> Missing), reconcile disk files, and refresh root folder free space',
   '系统与客户端健康巡检': 'System & Client Health Check',
   '检测索引器连通性、下载客户端 RPC 状态以及存储卷剩余容量告警':
     'Check indexer connectivity, download client RPC status, and storage volume free space',
+  '系统组件健康巡检': 'System Component Health Check',
+  '实时并发探测索引器、下载客户端 RPC、存储根目录读写容量、TMDB/豆瓣元数据与 AI 服务连通性':
+    'Probe indexers, download client RPCs, root folder read/write capacity, TMDB/Douban metadata, and AI service connectivity concurrently',
   '媒体库自动重命名与目录整理': 'Library Auto-Rename & Folder Organizer',
   '扫描存储目录未规范视频与已入库分集，按模板自动重命名视频及同目录外挂字幕':
     'Scan storage folders and organize episode videos & sidecar subtitles using naming templates',
   'AI 智能扫描路径与影视入库': 'AI Smart Path Scan & Library Import',
   '调用已配置的 AI 模型扫描媒体库根目录新增影片与剧集，自动匹配元数据并入库':
     'Invoke configured AI model to identify unmapped videos in root folders and match metadata',
+  '通知汇总与 Webhook 定时投递': 'Notification Digest & Scheduled Webhook Delivery',
+  '按账号时区检查每日晚间汇总 (21:00) 与每周播出入库周报，向外部 Webhook 与通知中心投递汇总消息':
+    'Check daily evening digests (21:00) and weekly reports by account timezone, delivering summaries to webhooks and notification center',
+  '巡检完成：所有入库分集均符合当前命名规则':
+    'Scan complete: all imported episodes conform to current naming rules',
+  '当前无到期的每日/每周汇总通知队列':
+    'No daily or weekly notification digests due for delivery',
   尚未运行: 'Never run',
   等待首次执行: 'Waiting for first run',
   尚未登录: 'Never signed in',
@@ -129,6 +145,8 @@ const DYNAMIC_EN_EXACT: Record<string, string> = {
   下载入库: 'Import Pipeline',
   系统巡检: 'Health Check',
   数据库: 'Database',
+  元数据服务: 'Metadata Service',
+  'AI 扫描引擎': 'AI Scanner',
 };
 
 function translateDynamicToEnglish(raw: string): string {
@@ -139,6 +157,27 @@ function translateDynamicToEnglish(raw: string): string {
   // Episode default title: "第 3 集" -> "Episode 3"
   const epMatch = trimmed.match(/^第\s*(\d+)\s*[集话話]$/);
   if (epMatch) return `Episode ${epMatch[1]}`;
+
+  // Scheduled auto-rename result
+  const renameMatch = trimmed.match(
+    /^自动重命名\s*(\d+)\s*集，本地磁盘新识别归档\s*(\d+)\s*集(?:（含\s*(\d+)\s*个外挂字幕\/NFO）)?$/
+  );
+  if (renameMatch) {
+    const sidecar = renameMatch[3] ? ` (incl. ${renameMatch[3]} sidecar subtitles/NFOs)` : '';
+    return `Auto-renamed ${renameMatch[1]} ep(s), archived ${renameMatch[2]} newly detected disk ep(s)${sidecar}`;
+  }
+
+  // Scheduled series refresh & disk scan result
+  if (trimmed.startsWith('排期与磁盘校准完成：')) {
+    return trimmed
+      .replace('排期与磁盘校准完成：', 'Schedule & disk scan complete: ')
+      .replace(/同步外部元数据\s*(\d+)\s*部/, 'synced metadata for $1 series')
+      .replace(/(\d+)\s*集已到播出日转为缺失待抓/, '$1 aired ep(s) marked missing')
+      .replace(/(\d+)\s*集本地文件缺失已重置待抓/, '$1 missing local file(s) reset')
+      .replace(/校准文件体积\s*(\d+)\s*集/, 'calibrated size for $1 ep(s)')
+      .replace(/补建空剧集\/季目录\s*(\d+)\s*个/, 'created $1 empty series/season folder(s)')
+      .replace(/刷新\s*(\d+)\s*个存储卷容量/, 'refreshed $1 storage volume(s)');
+  }
 
   // Common device descriptions
   if (trimmed.includes('桌面端') && trimmed.includes('浏览器')) {
