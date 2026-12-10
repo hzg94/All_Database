@@ -74,6 +74,7 @@ const IMPORT_MODE_OPTIONS: Array<{ value: ManualBindMode; label: string }> = [
 type LiveScanItemStatus =
   | 'calling'
   | 'identified'
+  | 'skipped'
   | 'ignored'
   | 'failed'
   | 'discovered';
@@ -972,7 +973,7 @@ export function AIScanModal({
                       onChange={(e) => setSkipBound(e.target.checked)}
                       className="h-4 w-4 rounded border-slate-300 accent-sky-600"
                     />
-                    <span>跳过已绑定入库的文件</span>
+                    <span>跳过库中已有影视/分集</span>
                   </label>
                   <label className="flex items-center gap-2 rounded-xl border border-slate-900/10 bg-white/50 dark:bg-white/[0.03] px-3 py-2 text-xs text-slate-700 cursor-pointer">
                     <input
@@ -1144,6 +1145,8 @@ export function AIScanModal({
                             <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-600" />
                           ) : item.status === 'identified' ? (
                             <Check className="h-3 w-3 shrink-0 text-emerald-600" />
+                          ) : item.status === 'skipped' ? (
+                            <CheckCircle2 className="h-3 w-3 shrink-0 text-slate-400" />
                           ) : item.status === 'failed' ? (
                             <AlertTriangle className="h-3 w-3 shrink-0 text-rose-600" />
                           ) : (
@@ -1164,9 +1167,11 @@ export function AIScanModal({
                               ? 'text-sky-600'
                               : item.status === 'identified'
                                 ? 'text-emerald-700 dark:text-emerald-300'
-                                : item.status === 'failed'
-                                  ? 'text-rose-600'
-                                  : 'text-slate-400'
+                                : item.status === 'skipped'
+                                  ? 'text-slate-500'
+                                  : item.status === 'failed'
+                                    ? 'text-rose-600'
+                                    : 'text-slate-400'
                           }`}
                         >
                           {item.detail}
@@ -1237,7 +1242,7 @@ export function AIScanModal({
                         未发现待识别的新增影视文件
                       </p>
                       <p className="text-xs text-slate-500">
-                        目录内的视频文件可能均已绑定入库，或可以关闭「跳过已绑定入库的文件」后重新扫描。
+                        目录内的视频文件可能均已入库，或可以关闭「跳过库中已有影视/分集」后重新扫描。
                       </p>
                     </>
                   )}

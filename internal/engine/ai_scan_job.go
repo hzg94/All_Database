@@ -360,6 +360,38 @@ func (s *Service) applyAIScanJobEventLocked(job *model.AIScanJob, ev model.AISca
 			}
 			job.StatusLine = fmt.Sprintf("《%s》%s", g.Title, metaBadge)
 		}
+	case "file_skipped_bound":
+		rel := ev.CurrentRelPath
+		if ev.FileCandidate != nil && ev.FileCandidate.RelPath != "" {
+			rel = ev.FileCandidate.RelPath
+		} else if rel == "" {
+			rel = ev.CurrentFileName
+		}
+		if rel != "" {
+			key := ev.CurrentFilePath
+			if ev.FileCandidate != nil && ev.FileCandidate.FilePath != "" {
+				key = ev.FileCandidate.FilePath
+			}
+			if key == "" {
+				key = rel
+			}
+			sizeGB := ev.CurrentSizeGB
+			if ev.FileCandidate != nil && ev.FileCandidate.SizeGB > 0 {
+				sizeGB = ev.FileCandidate.SizeGB
+			}
+			detail := strings.TrimSpace(ev.Message)
+			if detail == "" {
+				detail = "库中已存在，自动跳过"
+			}
+			job.Feed = upsertAIScanFeedEntry(job.Feed, model.AIScanFeedEntry{
+				Key:     key,
+				Index:   ev.CurrentIndex,
+				RelPath: rel,
+				SizeGB:  sizeGB,
+				Status:  "skipped",
+				Detail:  detail,
+			})
+		}
 	case "file_ignored":
 		rel := ev.CurrentRelPath
 		if ev.FileCandidate != nil && ev.FileCandidate.RelPath != "" {

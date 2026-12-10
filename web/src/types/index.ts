@@ -995,6 +995,7 @@ export type AIScanStreamEventType =
   | 'file_discovered'
   | 'ai_calling'
   | 'file_identified'
+  | 'file_skipped_bound'
   | 'file_ignored'
   | 'file_failed'
   | 'metadata_matching'
