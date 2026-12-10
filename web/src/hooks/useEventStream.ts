@@ -1,17 +1,19 @@
 import { useEffect } from 'react';
-import { getStoredToken } from '@/api/client';
-import type { QueueItem } from '@/types';
+import { getStoredToken, normalizeAIScanJob } from '@/api/client';
+import type { AIScanJob, QueueItem } from '@/types';
 
 interface SSEHandlers {
   enabled: boolean;
   onQueueProgress: (queue: QueueItem[]) => void;
   onWorkspaceUpdated: () => void;
+  onAIScanProgress?: (job: AIScanJob | null) => void;
 }
 
 export function useEventStream({
   enabled,
   onQueueProgress,
   onWorkspaceUpdated,
+  onAIScanProgress,
 }: SSEHandlers) {
   useEffect(() => {
     if (!enabled) return;
@@ -28,6 +30,10 @@ export function useEventStream({
           onQueueProgress(parsed.payload as QueueItem[]);
         } else if (parsed.type === 'workspace_updated') {
           onWorkspaceUpdated();
+        } else if (parsed.type === 'ai_scan_progress') {
+          onAIScanProgress?.(
+            normalizeAIScanJob(parsed.payload as AIScanJob | null | undefined)
+          );
         }
       } catch {
         // ignore malformed heartbeat frames
@@ -37,5 +43,5 @@ export function useEventStream({
     return () => {
       es.close();
     };
-  }, [enabled, onQueueProgress, onWorkspaceUpdated]);
+  }, [enabled, onQueueProgress, onWorkspaceUpdated, onAIScanProgress]);
 }

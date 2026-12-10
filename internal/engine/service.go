@@ -28,6 +28,7 @@ var (
 	ErrForbidden      = errors.New("当前账号权限不足")
 	ErrNotFound       = errors.New("未找到请求的资源")
 	ErrValidation     = errors.New("请求参数校验失败")
+	ErrConflict       = errors.New("存在正在进行中的任务冲突")
 	ErrTOTPRequired   = errors.New("TOTP_REQUIRED")
 	emailPattern      = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
 	usernamePattern   = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,20}$`)
@@ -51,6 +52,11 @@ type Service struct {
 	webhookWG        sync.WaitGroup
 	digestRetryMu    sync.Mutex
 	digestRetryAfter map[string]time.Time
+	aiScanMu         sync.Mutex
+	aiScanJob        *model.AIScanJob
+	aiScanCancel     context.CancelFunc
+	aiScanStopID     string
+	aiScanDoneCh     chan struct{}
 	store            store.Store
 	hub              *sse.Hub
 	meta             *metadata.Provider
@@ -5049,52 +5055,7 @@ func (s *Service) RunScheduledTask(taskID string) (string, error) {
 	}
 
 	if taskID == "task-ai-scan" {
-		s.setScheduledTaskRunning(taskID, true)
-		defer s.setScheduledTaskRunning(taskID, false)
-
-		aiCfg := s.getAIConfigSnapshot()
-		if err := ai.ValidateConfig(aiCfg, true); err != nil {
-			result = "AI 智能扫描未启用或配置不完整，请先前往「系统设置 → AI 智能扫描」配置并启用"
-		} else {
-			scanCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-			preview, applyRes, scanErr := s.ScanPathsWithAI(scanCtx, model.AIScanRequest{
-				Recursive:     true,
-				SkipBound:     true,
-				SkipSamples:   true,
-				MatchMetadata: true,
-				AutoImport:    true,
-			})
-			cancel()
-			if scanErr != nil {
-				result = fmt.Sprintf("AI 扫描执行异常：%s", trimValidationPrefix(scanErr.Error()))
-			} else if applyRes != nil && (applyRes.CreatedSeriesCount > 0 || applyRes.BoundFilesCount > 0) {
-				result = fmt.Sprintf("AI 扫描 %d 个新文件：识别 %d 部影视，新增 %d 部、关联 %d 部，成功绑定入库 %d 集",
-					preview.IdentifiedFiles, len(preview.Groups), applyRes.CreatedSeriesCount, applyRes.UpdatedSeriesCount, applyRes.BoundFilesCount)
-			} else {
-				result = fmt.Sprintf("AI 巡检完成（共发现 %d 个本地视频，跳过已入库 %d 个），暂无待导入的新增影视",
-					preview.TotalFilesFound, preview.SkippedBoundFiles)
-			}
-		}
-
-		finNow := time.Now()
-		nowLabel = FormatLocalTimestamp(finNow)
-		s.mu.Lock()
-		for i := range s.state.Workspace.ScheduledTasks {
-			if s.state.Workspace.ScheduledTasks[i].ID == taskID {
-				s.state.Workspace.ScheduledTasks[i].LastRunAt = nowLabel
-				s.state.Workspace.ScheduledTasks[i].LastResult = result
-				s.state.Workspace.ScheduledTasks[i].Running = false
-				break
-			}
-		}
-		if err := s.persistLocked(); err != nil {
-			s.mu.Unlock()
-			return "", err
-		}
-		s.mu.Unlock()
-		s.recordScheduledTaskRun(taskID, finNow)
-		s.broadcastState("workspace_updated", map[string]any{"task": taskID, "result": result})
-		return result, nil
+		return s.runScheduledAIScanTask(taskID)
 	}
 
 	if taskID == "task-health-check" {

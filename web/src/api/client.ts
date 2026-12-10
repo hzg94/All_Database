@@ -2,6 +2,7 @@ import type {
   AIConfig,
   AIScanApplyRequest,
   AIScanApplyResult,
+  AIScanJob,
   AIScanPreviewResult,
   AIScanRequest,
   AIScanStreamEvent,
@@ -129,6 +130,47 @@ function normalizeSeries(s: Series): Series {
   };
 }
 
+function normalizeAIScanPreview(p?: AIScanPreviewResult): AIScanPreviewResult | undefined {
+  if (!p) return undefined;
+  return {
+    ...p,
+    scannedPaths: Array.isArray(p.scannedPaths) ? p.scannedPaths : [],
+    groups: Array.isArray(p.groups)
+      ? p.groups.map((g) => ({
+          ...g,
+          files: Array.isArray(g.files) ? g.files : [],
+        }))
+      : [],
+    ignoredItems: Array.isArray(p.ignoredItems) ? p.ignoredItems : [],
+    warnings: Array.isArray(p.warnings) ? p.warnings : [],
+    unidentifiedFiles: Array.isArray(p.unidentifiedFiles)
+      ? p.unidentifiedFiles
+      : [],
+  };
+}
+
+export function normalizeAIScanJob(
+  job: AIScanJob | null | undefined
+): AIScanJob | null {
+  if (!job) return null;
+  return {
+    ...job,
+    feed: Array.isArray(job.feed) ? job.feed : [],
+    preview: normalizeAIScanPreview(job.preview),
+    applyResult: job.applyResult
+      ? {
+          ...job.applyResult,
+          groups: Array.isArray(job.applyResult.groups)
+            ? job.applyResult.groups
+            : [],
+          errors: Array.isArray(job.applyResult.errors)
+            ? job.applyResult.errors
+            : [],
+        }
+      : undefined,
+  };
+}
+
 function normalizeUserProfile(u: UserProfile): UserProfile {
   return {
     ...u,
@@ -241,6 +283,9 @@ function normalizeApiResponse(raw: unknown): unknown {
   }
   if (obj.createdSeries && typeof obj.createdSeries === 'object') {
     out.createdSeries = normalizeSeries(obj.createdSeries as Series);
+  }
+  if ('job' in obj) {
+    out.job = normalizeAIScanJob(obj.job as AIScanJob | null | undefined);
   }
   return out;
 }
@@ -1213,6 +1258,38 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  getBackgroundAIScan: () =>
+    request<{
+      ok: boolean;
+      job: AIScanJob | null;
+    }>('/api/v3/ai/scan/background'),
+
+  startBackgroundAIScan: (payload: AIScanRequest) =>
+    request<{
+      ok: boolean;
+      job: AIScanJob;
+    }>('/api/v3/ai/scan/background', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  stopBackgroundAIScan: (jobId?: string) =>
+    request<{
+      ok: boolean;
+      job: AIScanJob | null;
+    }>('/api/v3/ai/scan/background/stop', {
+      method: 'POST',
+      body: JSON.stringify(jobId ? { jobId } : {}),
+    }),
+
+  clearBackgroundAIScan: (jobId?: string) =>
+    request<{ ok: boolean }>(
+      `/api/v3/ai/scan/background${jobId ? `?jobId=${encodeURIComponent(jobId)}` : ''}`,
+      {
+        method: 'DELETE',
+      }
+    ),
 
   runScheduledTask: (id: string, opts?: { full?: boolean }) =>
     request<{

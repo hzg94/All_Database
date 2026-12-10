@@ -964,6 +964,7 @@ export interface AIScanApplyGroup {
 }
 
 export interface AIScanApplyRequest {
+  jobId?: string;
   importMode?: ManualBindMode;
   qualityProfileId?: string;
   monitorStrategy?: MonitorStrategy;
@@ -1023,4 +1024,38 @@ export interface AIScanStreamEvent {
   applyResult?: AIScanApplyResult;
   bootstrap?: BootstrapPayload;
   error?: string;
+}
+
+export type AIScanJobStatus = 'running' | 'completed' | 'stopped' | 'failed';
+
+export interface AIScanFeedEntry {
+  key: string;
+  index?: number;
+  relPath: string;
+  sizeGB?: number;
+  status: 'calling' | 'identified' | 'ignored' | 'failed' | string;
+  detail: string;
+}
+
+export interface AIScanJob {
+  id: string;
+  status: AIScanJobStatus;
+  phase: 'discovering' | 'identifying' | 'importing' | 'done' | 'stopped' | string;
+  autoImport: boolean;
+  trigger: 'manual' | 'background' | 'scheduled' | string;
+  request: AIScanRequest;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  currentIndex: number;
+  totalCandidates: number;
+  currentFilePath?: string;
+  currentRelPath?: string;
+  currentSizeGB?: number;
+  latestIdentifiedPath?: string;
+  statusLine: string;
+  error?: string;
+  feed: AIScanFeedEntry[];
+  preview?: AIScanPreviewResult;
+  applyResult?: AIScanApplyResult;
 }

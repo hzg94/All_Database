@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
@@ -12,6 +12,7 @@ import {
   FolderSearch,
   Layers,
   Loader2,
+  Minimize2,
   Plus,
   RefreshCw,
   Search,
@@ -29,8 +30,8 @@ import {
   type AIScanApplyGroup,
   type AIScanApplyResult,
   type AIScanFileCandidate,
+  type AIScanJob,
   type AIScanPreviewResult,
-  type AIScanStreamEvent,
   type AIScanWorkGroup,
   type BootstrapPayload,
   type CatalogSeriesItem,
@@ -50,6 +51,10 @@ interface AIScanModalProps {
   aiConfig?: AIConfig;
   enableImageProxy?: boolean;
   initialPaths?: string[];
+  attachJob?: boolean;
+  backgroundJob: AIScanJob | null;
+  onBackgroundJobChange: (job: AIScanJob | null) => void;
+  onMinimizeToBackground: () => void;
   onOpenFileManager?: (
     currentPath: string,
     onSelect: (path: string) => void
@@ -141,6 +146,10 @@ export function AIScanModal({
   aiConfig,
   enableImageProxy = true,
   initialPaths,
+  attachJob = false,
+  backgroundJob,
+  onBackgroundJobChange,
+  onMinimizeToBackground,
   onOpenFileManager,
   onOpenAISettings,
   onClose,
@@ -157,6 +166,7 @@ export function AIScanModal({
   const [skipBound, setSkipBound] = useState(true);
   const [skipSamples, setSkipSamples] = useState(true);
   const [matchMetadata, setMatchMetadata] = useState(true);
+  const [runInBackground, setRunInBackground] = useState(false);
   const [importMode, setImportMode] = useState<ManualBindMode>(
     aiConfig?.defaultImportMode || 'inplace'
   );
@@ -167,6 +177,23 @@ export function AIScanModal({
     useState<MonitorStrategy>('all');
   const [targetRootFolder, setTargetRootFolder] = useState('');
 
+  const [attachedJobId, setAttachedJobId] = useState<string | null>(() => {
+    if (!backgroundJob) return null;
+    if (backgroundJob.status === 'running' || attachJob) {
+      return backgroundJob.id;
+    }
+    if (
+      (!initialPaths || initialPaths.length === 0) &&
+      !backgroundJob.applyResult &&
+      (backgroundJob.preview?.groups?.length ?? 0) > 0
+    ) {
+      return backgroundJob.id;
+    }
+    return null;
+  });
+
+  const [startingScan, setStartingScan] = useState(false);
+  const [stoppingScan, setStoppingScan] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanStopped, setScanStopped] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -196,9 +223,9 @@ export function AIScanModal({
   const [latestIdentifiedPath, setLatestIdentifiedPath] = useState('');
   const [liveFeed, setLiveFeed] = useState<LiveScanFeedItem[]>([]);
 
-  const abortRef = useRef<AbortController | null>(null);
   const editedGroupsRef = useRef<Set<string>>(new Set());
   const editedFilesRef = useRef<Set<string>>(new Set());
+  const lastSyncedJobIdRef = useRef<string | null>(null);
 
   // Inline metadata rematch state per groupKey
   const [rematchGroupKey, setRematchGroupKey] = useState<string | null>(null);
@@ -206,24 +233,37 @@ export function AIScanModal({
   const [rematchLoading, setRematchLoading] = useState(false);
   const [rematchItems, setRematchItems] = useState<CatalogSeriesItem[]>([]);
 
+  const handleCloseModal = useCallback(() => {
+    if (scanning) {
+      onMinimizeToBackground();
+      return;
+    }
+    if (applyOutcome && attachedJobId) {
+      void api.clearBackgroundAIScan(attachedJobId).catch(() => {});
+      onBackgroundJobChange(null);
+    }
+    onClose();
+  }, [
+    scanning,
+    applyOutcome,
+    attachedJobId,
+    onMinimizeToBackground,
+    onBackgroundJobChange,
+    onClose,
+  ]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented) {
-        abortRef.current?.abort();
-        onClose();
+        e.preventDefault();
+        handleCloseModal();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
-      abortRef.current?.abort();
     };
-  }, [onClose]);
-
-  const handleCloseModal = () => {
-    abortRef.current?.abort();
-    onClose();
-  };
+  }, [handleCloseModal]);
 
   const toggleRootPath = (path: string) => {
     setSelectedPaths((prev) =>
@@ -243,19 +283,7 @@ export function AIScanModal({
     setCustomPathInput('');
   };
 
-  const upsertFeedItem = (nextItem: LiveScanFeedItem) => {
-    setLiveFeed((prev) => {
-      const idx = prev.findIndex((it) => it.key === nextItem.key);
-      if (idx === -1) {
-        return [nextItem, ...prev].slice(0, 120);
-      }
-      const copy = [...prev];
-      copy[idx] = { ...copy[idx], ...nextItem };
-      return copy;
-    });
-  };
-
-  const syncFromPreviewSnapshot = (snap: AIScanPreviewResult) => {
+  const syncFromPreviewSnapshot = useCallback((snap: AIScanPreviewResult) => {
     setPreview(snap);
     const nextGroups = snap.groups ?? [];
     setGroups((prev) =>
@@ -277,263 +305,131 @@ export function AIScanModal({
       }
       return changed ? copy : prev;
     });
+  }, []);
+
+  // Automatically attach if a background job starts while modal is open
+  useEffect(() => {
+    if (backgroundJob?.status === 'running' && attachedJobId !== backgroundJob.id) {
+      setAttachedJobId(backgroundJob.id);
+    }
+  }, [backgroundJob, attachedJobId]);
+
+  // Keep UI synchronized with the attached server-side background scan job
+  useEffect(() => {
+    if (!backgroundJob || !attachedJobId || backgroundJob.id !== attachedJobId) {
+      return;
+    }
+
+    if (lastSyncedJobIdRef.current !== backgroundJob.id) {
+      lastSyncedJobIdRef.current = backgroundJob.id;
+      editedGroupsRef.current.clear();
+      editedFilesRef.current.clear();
+      setGroups([]);
+      setExpandedGroups({});
+      setShowLiveFeed(true);
+    }
+
+    const isRun = backgroundJob.status === 'running';
+    setScanning(isRun);
+    setScanStopped(backgroundJob.status === 'stopped');
+    if (backgroundJob.status === 'stopped') {
+      setScanPhase('stopped');
+    } else if (
+      backgroundJob.phase === 'discovering' ||
+      backgroundJob.phase === 'identifying' ||
+      backgroundJob.phase === 'importing' ||
+      backgroundJob.phase === 'done'
+    ) {
+      setScanPhase(backgroundJob.phase);
+    } else {
+      setScanPhase(isRun ? 'identifying' : 'done');
+    }
+
+    setCurrentIndex(backgroundJob.currentIndex ?? 0);
+    setTotalCandidates(backgroundJob.totalCandidates ?? 0);
+    setStatusLine(backgroundJob.statusLine || '');
+    setActiveRelPath(backgroundJob.currentRelPath || '');
+    setActiveSizeGB(backgroundJob.currentSizeGB);
+    setLatestIdentifiedPath(backgroundJob.latestIdentifiedPath || '');
+    setErrorMsg(backgroundJob.error || '');
+
+    if (Array.isArray(backgroundJob.feed)) {
+      setLiveFeed(
+        backgroundJob.feed.map((it) => ({
+          key: it.key,
+          index: it.index,
+          relPath: it.relPath,
+          sizeGB: it.sizeGB,
+          status: (it.status as LiveScanItemStatus) || 'identified',
+          detail: it.detail,
+        }))
+      );
+    }
+
+    if (backgroundJob.applyResult) {
+      setApplyOutcome(backgroundJob.applyResult);
+    } else {
+      setApplyOutcome(null);
+    }
+
+    if (backgroundJob.preview) {
+      syncFromPreviewSnapshot(backgroundJob.preview);
+    }
+  }, [backgroundJob, attachedJobId, syncFromPreviewSnapshot]);
+
+  const handleStopScan = async () => {
+    const targetId = attachedJobId || backgroundJob?.id;
+    if (!targetId || stoppingScan) return;
+    setStoppingScan(true);
+    try {
+      const res = await api.stopBackgroundAIScan(targetId);
+      onBackgroundJobChange(res.job);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '停止后台扫描失败');
+    } finally {
+      setStoppingScan(false);
+    }
   };
 
-  const handleStopScan = () => {
-    abortRef.current?.abort();
-    setScanStopped(true);
-    setScanPhase('stopped');
-    setScanning(false);
-    setStatusLine('已手动停止后续扫描，以下已识别的影视可继续确认导入');
-  };
-
-  const handleRunScan = async (autoImport: boolean) => {
+  const handleRunScan = async (autoImport: boolean, backgroundOverride?: boolean) => {
     if (selectedPaths.length === 0) {
       setErrorMsg('请至少选择一个存储根目录或添加本地扫描路径');
       return;
     }
 
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+    const shouldMinimize = backgroundOverride ?? runInBackground;
     editedGroupsRef.current.clear();
     editedFilesRef.current.clear();
-
+    lastSyncedJobIdRef.current = null;
     setErrorMsg('');
     setApplyOutcome(null);
-    setScanStopped(false);
-    setScanning(true);
-    setScanPhase('discovering');
-    setCurrentIndex(0);
-    setTotalCandidates(0);
-    setActiveRelPath('');
-    setActiveSizeGB(undefined);
-    setLatestIdentifiedPath('');
-    setLiveFeed([]);
-    setShowLiveFeed(true);
-    setGroups([]);
-    setExpandedGroups({});
-    setStatusLine('正在连接并逐个扫描目标路径中的视频文件...');
-
-    // Switch immediately into the live progressive view so items show up one by one
-    setPreview({
-      scanId: 'pending',
-      scannedAt: '',
-      scannedPaths: selectedPaths,
-      aiProvider: aiConfig?.provider || '',
-      aiModel: aiConfig?.model || '',
-      importMode,
-      totalFilesFound: 0,
-      skippedBoundFiles: 0,
-      skippedSamples: 0,
-      identifiedFiles: 0,
-      ignoredByAiFiles: 0,
-      groups: [],
-      warnings: [],
-    });
-
-    const handleStreamEvent = (ev: AIScanStreamEvent) => {
-      if (ev.phase === 'discovering') setScanPhase('discovering');
-      else if (ev.phase === 'identifying') setScanPhase('identifying');
-      else if (ev.phase === 'importing') setScanPhase('importing');
-      else if (ev.phase === 'done') setScanPhase('done');
-
-      if (typeof ev.currentIndex === 'number' && ev.currentIndex > 0) {
-        setCurrentIndex(ev.currentIndex);
-      }
-      if (typeof ev.totalCandidates === 'number' && ev.totalCandidates >= 0) {
-        setTotalCandidates(ev.totalCandidates);
-      }
-      if (ev.message) {
-        setStatusLine(ev.message);
-      }
-
-      if (ev.preview) {
-        syncFromPreviewSnapshot(ev.preview);
-      } else if (
-        typeof ev.totalFilesFound === 'number' ||
-        typeof ev.skippedBoundFiles === 'number' ||
-        typeof ev.skippedSamples === 'number' ||
-        typeof ev.identifiedFiles === 'number' ||
-        typeof ev.ignoredByAiFiles === 'number'
-      ) {
-        setPreview((prev) =>
-          prev
-            ? {
-                ...prev,
-                totalFilesFound: ev.totalFilesFound ?? prev.totalFilesFound,
-                skippedBoundFiles:
-                  ev.skippedBoundFiles ?? prev.skippedBoundFiles,
-                skippedSamples: ev.skippedSamples ?? prev.skippedSamples,
-                identifiedFiles: ev.identifiedFiles ?? prev.identifiedFiles,
-                ignoredByAiFiles: ev.ignoredByAiFiles ?? prev.ignoredByAiFiles,
-              }
-            : prev
-        );
-      }
-
-      switch (ev.type) {
-        case 'file_discovered': {
-          if (ev.currentRelPath) {
-            setActiveRelPath(ev.currentRelPath);
-            setActiveSizeGB(undefined);
-          }
-          break;
-        }
-        case 'ai_calling': {
-          const rel = ev.currentRelPath || ev.currentFileName || '';
-          setActiveRelPath(rel);
-          setActiveSizeGB(ev.currentSizeGB);
-          if (rel) {
-            upsertFeedItem({
-              key: ev.currentFilePath || rel,
-              index: ev.currentIndex,
-              relPath: rel,
-              sizeGB: ev.currentSizeGB,
-              status: 'calling',
-              detail: '正在调用 AI 模型识别...',
-            });
-          }
-          break;
-        }
-        case 'file_identified': {
-          const cand = ev.fileCandidate;
-          const grp = ev.group;
-          const rel =
-            cand?.relPath || ev.currentRelPath || ev.currentFileName || '';
-          if (cand?.filePath) {
-            setLatestIdentifiedPath(cand.filePath);
-          }
-          if (rel) {
-            const epTag =
-              grp?.mediaType === 'movie'
-                ? '电影'
-                : cand
-                  ? `S${String(cand.seasonNumber).padStart(2, '0')}E${String(
-                      cand.episodeNumber
-                    ).padStart(2, '0')}`
-                  : '';
-            upsertFeedItem({
-              key: cand?.filePath || ev.currentFilePath || rel,
-              index: ev.currentIndex,
-              relPath: rel,
-              sizeGB: cand?.sizeGB ?? ev.currentSizeGB,
-              status: 'identified',
-              detail: grp
-                ? `《${grp.title}》${epTag ? ` · ${epTag}` : ''}`
-                : 'AI 识别完成',
-            });
-          }
-          break;
-        }
-        case 'group_updated': {
-          if (ev.group && ev.currentRelPath) {
-            const g = ev.group;
-            const cat = g.matchedCatalogItem;
-            const metaBadge = cat?.tmdbId
-              ? `TMDB #${cat.tmdbId}`
-              : cat?.doubanId
-                ? `豆瓣 #${cat.doubanId}`
-                : '已匹配元数据';
-            setStatusLine(`《${g.title}》${metaBadge}`);
-          }
-          break;
-        }
-        case 'file_ignored': {
-          const rel =
-            ev.fileCandidate?.relPath ||
-            ev.currentRelPath ||
-            ev.currentFileName ||
-            '';
-          if (rel) {
-            upsertFeedItem({
-              key:
-                ev.fileCandidate?.filePath || ev.currentFilePath || rel,
-              index: ev.currentIndex,
-              relPath: rel,
-              sizeGB: ev.fileCandidate?.sizeGB ?? ev.currentSizeGB,
-              status: 'ignored',
-              detail: ev.fileCandidate?.reason
-                ? `过滤花絮/特典（${ev.fileCandidate.reason}）`
-                : 'AI 过滤为花絮/无关视频',
-            });
-          }
-          break;
-        }
-        case 'file_failed': {
-          const rel = ev.currentRelPath || ev.currentFileName || '';
-          if (rel) {
-            upsertFeedItem({
-              key: ev.currentFilePath || rel,
-              index: ev.currentIndex,
-              relPath: rel,
-              sizeGB: ev.currentSizeGB,
-              status: 'failed',
-              detail: ev.error || 'AI 识别失败',
-            });
-          }
-          break;
-        }
-        case 'completed': {
-          setActiveRelPath('');
-          setActiveSizeGB(undefined);
-          setScanPhase('done');
-          if (autoImport && ev.applyResult && ev.bootstrap) {
-            setApplyOutcome(ev.applyResult);
-            onCompleted(ev.bootstrap, ev.applyResult);
-          }
-          break;
-        }
-        case 'error': {
-          setErrorMsg(ev.error || ev.message || 'AI 扫描执行失败');
-          break;
-        }
-      }
-    };
+    setStartingScan(true);
 
     try {
-      await api.streamScanPathsWithAI(
-        {
-          paths: selectedPaths,
-          recursive,
-          skipBound,
-          skipSamples,
-          oneByOne: true,
-          matchMetadata,
-          importMode,
-          targetRootFolder: targetRootFolder || undefined,
-          qualityProfileId: qualityProfileId || undefined,
-          monitorStrategy,
-          autoImport,
-        },
-        handleStreamEvent,
-        controller.signal
-      );
-    } catch (err) {
-      if (
-        controller.signal.aborted ||
-        (err instanceof DOMException && err.name === 'AbortError')
-      ) {
-        return;
-      }
-      setErrorMsg(
-        err instanceof Error ? err.message : 'AI 扫描路径失败，请检查配置'
-      );
-      // Return to config panel if scan failed before discovering anything
-      setGroups((curGroups) => {
-        if (curGroups.length === 0) {
-          setPreview((curPrev) =>
-            curPrev && curPrev.scanId === 'pending' && curPrev.totalFilesFound === 0
-              ? null
-              : curPrev
-          );
-        }
-        return curGroups;
+      const res = await api.startBackgroundAIScan({
+        paths: selectedPaths,
+        recursive,
+        skipBound,
+        skipSamples,
+        oneByOne: (aiConfig?.batchSize ?? 1) <= 1,
+        matchMetadata,
+        importMode,
+        targetRootFolder: targetRootFolder || undefined,
+        qualityProfileId: qualityProfileId || undefined,
+        monitorStrategy,
+        autoImport,
       });
-    } finally {
-      if (abortRef.current === controller) {
-        setScanning(false);
+      onBackgroundJobChange(res.job);
+      setAttachedJobId(res.job.id);
+      if (shouldMinimize) {
+        onMinimizeToBackground();
       }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : '启动 AI 扫描失败，请检查配置'
+      );
+    } finally {
+      setStartingScan(false);
     }
   };
 
@@ -596,6 +492,7 @@ export function AIScanModal({
     setApplying(true);
     try {
       const res = await api.applyAIScan({
+        jobId: attachedJobId || undefined,
         importMode,
         qualityProfileId: qualityProfileId || undefined,
         monitorStrategy,
@@ -682,8 +579,18 @@ export function AIScanModal({
     );
   };
 
-  const resetToConfig = () => {
-    abortRef.current?.abort();
+  const resetToConfig = async () => {
+    const targetId = attachedJobId || backgroundJob?.id;
+    if (targetId && backgroundJob?.status !== 'running') {
+      try {
+        await api.clearBackgroundAIScan(targetId);
+        onBackgroundJobChange(null);
+      } catch {
+        // ignore if already cleared
+      }
+    }
+    setAttachedJobId(null);
+    lastSyncedJobIdRef.current = null;
     setScanning(false);
     setScanStopped(false);
     setScanPhase('idle');
@@ -736,6 +643,16 @@ export function AIScanModal({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {scanning && (
+              <button
+                type="button"
+                onClick={onMinimizeToBackground}
+                className="glass-nav-active inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold text-sky-700 hover:bg-sky-500/20"
+              >
+                <Minimize2 className="h-3.5 w-3.5" />
+                后台运行
+              </button>
+            )}
             {onOpenAISettings && (
               <button
                 type="button"
@@ -829,6 +746,26 @@ export function AIScanModal({
           {/* Scan Configuration Panel */}
           {!preview ? (
             <div className="space-y-5">
+              {backgroundJob &&
+                backgroundJob.status !== 'running' &&
+                !backgroundJob.applyResult &&
+                (backgroundJob.preview?.groups?.length ?? 0) > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-500/25 bg-sky-500/[0.08] px-4 py-3 text-xs text-sky-900 dark:text-sky-200">
+                    <span>
+                      检测到上次后台扫描已识别{' '}
+                      <strong>{backgroundJob.preview?.groups.length}</strong> 部影视（
+                      <strong>{backgroundJob.preview?.identifiedFiles ?? 0}</strong> 个视频文件）待确认入库。
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setAttachedJobId(backgroundJob.id)}
+                      className="rounded-full bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 shrink-0"
+                    >
+                      查看上次扫描结果
+                    </button>
+                  </div>
+                )}
+
               {/* Target Paths */}
               <div className="glass-panel rounded-2xl p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1056,6 +993,23 @@ export function AIScanModal({
                     <span>自动匹配 TMDB/豆瓣元数据</span>
                   </label>
                 </div>
+
+                <label className="flex items-start gap-2.5 rounded-xl border border-sky-500/20 bg-sky-500/[0.05] px-4 py-3 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={runInBackground}
+                    onChange={(e) => setRunInBackground(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-sky-600"
+                  />
+                  <div>
+                    <p className="font-semibold text-slate-900">
+                      后台静默扫描模式（提交后立即收起弹窗在后台持续运行）
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      开启后无需等待即可关闭弹窗继续操作其他页面（支持刷新恢复与通知提醒）；未开启时也可在扫描过程中随时点击「后台运行」。
+                    </p>
+                  </div>
+                </label>
               </div>
             </div>
           ) : (
@@ -1113,14 +1067,25 @@ export function AIScanModal({
                       </button>
                     )}
                     {scanning && (
-                      <button
-                        type="button"
-                        onClick={handleStopScan}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-xs font-medium text-rose-700 hover:bg-rose-500/20 transition-colors"
-                      >
-                        <Square className="h-3 w-3 fill-current" />
-                        停止扫描
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={onMinimizeToBackground}
+                          className="glass-control inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium text-sky-700 hover:bg-white dark:hover:bg-white/[0.08] transition-colors"
+                        >
+                          <Minimize2 className="h-3 w-3" />
+                          转入后台
+                        </button>
+                        <button
+                          type="button"
+                          disabled={stoppingScan}
+                          onClick={() => void handleStopScan()}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-xs font-medium text-rose-700 hover:bg-rose-500/20 disabled:opacity-50 transition-colors"
+                        >
+                          <Square className="h-3 w-3 fill-current" />
+                          {stoppingScan ? '停止中...' : '停止扫描'}
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -1752,21 +1717,39 @@ export function AIScanModal({
                 </button>
                 <button
                   type="button"
-                  disabled={scanning || !aiReady || selectedPaths.length === 0}
+                  disabled={
+                    startingScan || scanning || !aiReady || selectedPaths.length === 0
+                  }
                   onClick={() => void handleRunScan(false)}
                   className="glass-control inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-sky-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50"
                 >
-                  <FolderSearch className="h-3.5 w-3.5" />
-                  逐个扫描并预览
+                  {startingScan ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : runInBackground ? (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <FolderSearch className="h-3.5 w-3.5" />
+                  )}
+                  {runInBackground ? '后台扫描并预览' : '逐个扫描并预览'}
                 </button>
                 <button
                   type="button"
-                  disabled={scanning || !aiReady || selectedPaths.length === 0}
+                  disabled={
+                    startingScan || scanning || !aiReady || selectedPaths.length === 0
+                  }
                   onClick={() => void handleRunScan(true)}
                   className="glass-cta inline-flex items-center gap-1.5 rounded-full px-5 py-2 text-xs font-semibold text-white disabled:opacity-50"
                 >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  一键逐个扫描并自动入库
+                  {startingScan ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : runInBackground ? (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  {runInBackground
+                    ? '后台扫描并自动入库'
+                    : '一键逐个扫描并自动入库'}
                 </button>
               </div>
             </>
@@ -1775,7 +1758,7 @@ export function AIScanModal({
               <button
                 type="button"
                 disabled={scanning || applying}
-                onClick={resetToConfig}
+                onClick={() => void resetToConfig()}
                 className="glass-control inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-medium text-slate-700 disabled:opacity-50"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -1784,14 +1767,25 @@ export function AIScanModal({
 
               <div className="flex flex-wrap items-center gap-2.5">
                 {scanning ? (
-                  <button
-                    type="button"
-                    onClick={handleStopScan}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-500/20"
-                  >
-                    <Square className="h-3.5 w-3.5 fill-current" />
-                    停止扫描并保留已识别项
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={onMinimizeToBackground}
+                      className="glass-control inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-sky-700 hover:bg-white dark:hover:bg-white/[0.08]"
+                    >
+                      <Minimize2 className="h-3.5 w-3.5" />
+                      后台运行
+                    </button>
+                    <button
+                      type="button"
+                      disabled={stoppingScan}
+                      onClick={() => void handleStopScan()}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      <Square className="h-3.5 w-3.5 fill-current" />
+                      {stoppingScan ? '停止中...' : '停止扫描并保留已识别项'}
+                    </button>
+                  </>
                 ) : (
                   <button
                     type="button"

@@ -128,6 +128,9 @@ func writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, engine.ErrNotFound):
 		status = http.StatusNotFound
 		code = "NOT_FOUND"
+	case errors.Is(err, engine.ErrConflict):
+		status = http.StatusConflict
+		code = "CONFLICT"
 	case errors.Is(err, engine.ErrValidation):
 		status = http.StatusBadRequest
 		code = "VALIDATION_ERROR"
@@ -136,6 +139,7 @@ func writeError(w http.ResponseWriter, err error) {
 	msg := err.Error()
 	for _, prefix := range []string{
 		engine.ErrValidation.Error() + ": ",
+		engine.ErrConflict.Error() + ": ",
 		engine.ErrUnauthorized.Error() + ": ",
 		engine.ErrForbidden.Error() + ": ",
 	} {
@@ -499,6 +503,7 @@ func (s *Server) registerRoutes() {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
 
 		ch, unsub := s.hub.Subscribe()
 		defer unsub()
@@ -1683,6 +1688,60 @@ func (s *Server) registerRoutes() {
 			"ok":        true,
 			"result":    res,
 			"bootstrap": s.svc.GetBootstrapPayload(),
+		})
+	}))
+
+	s.mux.HandleFunc("GET /api/v3/ai/scan/background", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":  true,
+			"job": s.svc.GetBackgroundAIScanJob(),
+		})
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/ai/scan/background", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		var req model.AIScanRequest
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		job, err := s.svc.StartBackgroundAIScan(req, "background")
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"ok":  true,
+			"job": job,
+		})
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/ai/scan/background/stop", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			JobID string `json:"jobId"`
+		}
+		if err := decodeOptionalJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		job, err := s.svc.StopBackgroundAIScan(req.JobID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":  true,
+			"job": job,
+		})
+	}))
+
+	s.mux.HandleFunc("DELETE /api/v3/ai/scan/background", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		jobID := r.URL.Query().Get("jobId")
+		if err := s.svc.ClearBackgroundAIScan(jobID); err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true,
 		})
 	}))
 

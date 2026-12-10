@@ -129,6 +129,7 @@ type AIScanApplyGroup struct {
 
 // AIScanApplyRequest commits selected AI-recognized works and files into the library.
 type AIScanApplyRequest struct {
+	JobID            string             `json:"jobId,omitempty"`
 	ImportMode       ManualBindMode     `json:"importMode,omitempty"`
 	QualityProfileID string             `json:"qualityProfileId,omitempty"`
 	MonitorStrategy  MonitorStrategy    `json:"monitorStrategy,omitempty"`
@@ -178,4 +179,48 @@ type AIScanStreamEvent struct {
 	ApplyResult       *AIScanApplyResult       `json:"applyResult,omitempty"`
 	Bootstrap         any                      `json:"bootstrap,omitempty"`
 	Error             string                   `json:"error,omitempty"`
+}
+
+// AIScanJobStatus identifies the lifecycle state of a server-managed background AI scan job.
+type AIScanJobStatus string
+
+const (
+	AIScanJobRunning   AIScanJobStatus = "running"
+	AIScanJobCompleted AIScanJobStatus = "completed"
+	AIScanJobStopped   AIScanJobStatus = "stopped"
+	AIScanJobFailed    AIScanJobStatus = "failed"
+)
+
+// AIScanFeedEntry records one recent item in the live one-by-one AI identification feed.
+type AIScanFeedEntry struct {
+	Key     string  `json:"key"`
+	Index   int     `json:"index,omitempty"`
+	RelPath string  `json:"relPath"`
+	SizeGB  float64 `json:"sizeGB,omitempty"`
+	Status  string  `json:"status"` // "calling" | "identified" | "ignored" | "failed"
+	Detail  string  `json:"detail"`
+}
+
+// AIScanJob represents an asynchronous or tracked background AI scan task managed by the Go server.
+type AIScanJob struct {
+	ID                   string               `json:"id"`
+	Status               AIScanJobStatus      `json:"status"`
+	Phase                string               `json:"phase"`
+	AutoImport           bool                 `json:"autoImport"`
+	Trigger              string               `json:"trigger"` // "manual" | "background" | "scheduled"
+	Request              AIScanRequest        `json:"request"`
+	StartedAt            string               `json:"startedAt"`
+	UpdatedAt            string               `json:"updatedAt"`
+	FinishedAt           string               `json:"finishedAt,omitempty"`
+	CurrentIndex         int                  `json:"currentIndex"`
+	TotalCandidates      int                  `json:"totalCandidates"`
+	CurrentFilePath      string               `json:"currentFilePath,omitempty"`
+	CurrentRelPath       string               `json:"currentRelPath,omitempty"`
+	CurrentSizeGB        float64              `json:"currentSizeGB,omitempty"`
+	LatestIdentifiedPath string               `json:"latestIdentifiedPath,omitempty"`
+	StatusLine           string               `json:"statusLine"`
+	Error                string               `json:"error,omitempty"`
+	Feed                 []AIScanFeedEntry    `json:"feed"`
+	Preview              *AIScanPreviewResult `json:"preview,omitempty"`
+	ApplyResult          *AIScanApplyResult   `json:"applyResult,omitempty"`
 }

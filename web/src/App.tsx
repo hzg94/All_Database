@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { Bell, Loader2, Menu, Plus, X } from 'lucide-react';
 import { ApiError, api, setStoredToken } from '@/api/client';
@@ -12,6 +12,7 @@ import { useLiquidGlassHighlight } from '@/hooks/useLiquidGlassHighlight';
 import { ThemeProvider, useTheme } from '@/hooks/useTheme';
 import type {
   AccentTheme,
+  AIScanJob,
   BootstrapPayload,
   CatalogSeriesItem,
   Episode,
@@ -34,6 +35,7 @@ import {
 } from './components/FileManagerModal';
 import { ManualBindModal } from './components/ManualBindModal';
 import { AIScanModal } from './components/AIScanModal';
+import { BackgroundScanBadge } from './components/BackgroundScanBadge';
 import { PosterPickerModal } from './components/PosterPickerModal';
 import { RenamePreviewModal } from './components/RenamePreviewModal';
 import { CalendarView } from './components/CalendarView';
@@ -144,12 +146,68 @@ function AppShell() {
   } | null>(null);
   const [aiScanTarget, setAiScanTarget] = useState<{
     initialPaths?: string[];
+    attachJob?: boolean;
   } | null>(null);
+  const [backgroundScanJob, setBackgroundScanJob] = useState<AIScanJob | null>(
+    null
+  );
   const [toast, setToast] = useState<string | null>(null);
+
+  const aiScanOpenRef = useRef(false);
+  aiScanOpenRef.current = Boolean(aiScanTarget);
+  const prevScanStateRef = useRef<{ id: string; status: string } | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
   }, []);
+
+  const syncBackgroundScanJob = useCallback(
+    (job: AIScanJob | null) => {
+      setBackgroundScanJob(job);
+      if (!job) {
+        prevScanStateRef.current = null;
+        return;
+      }
+      const prev = prevScanStateRef.current;
+      prevScanStateRef.current = { id: job.id, status: job.status };
+
+      const transitionedFromRunning =
+        prev && prev.id === job.id && prev.status === 'running' && job.status !== 'running';
+
+      if (transitionedFromRunning) {
+        if (job.status === 'completed') {
+          void refreshBootstrap();
+        }
+        if (!aiScanOpenRef.current) {
+          if (job.status === 'completed') {
+            if (
+              job.applyResult &&
+              (job.applyResult.createdSeriesCount > 0 ||
+                job.applyResult.boundFilesCount > 0)
+            ) {
+              notify(
+                `后台 AI 扫描入库完成：新增 ${job.applyResult.createdSeriesCount} 部、关联 ${job.applyResult.updatedSeriesCount} 部，绑定 ${job.applyResult.boundFilesCount} 个文件`
+              );
+            } else if ((job.preview?.groups?.length ?? 0) > 0 && !job.autoImport) {
+              notify(
+                `后台 AI 扫描完成：识别 ${job.preview?.groups.length ?? 0} 部影视（${job.preview?.identifiedFiles ?? 0} 个文件），请点击右下角卡片确认入库`
+              );
+            } else {
+              notify('后台 AI 扫描完成：暂无待入库的新增视频文件');
+            }
+          } else if (job.status === 'stopped') {
+            notify(
+              `后台 AI 扫描已停止，已保留 ${job.preview?.groups?.length ?? 0} 部已识别影视`
+            );
+          } else if (job.status === 'failed') {
+            notify(`后台 AI 扫描失败：${job.error || '请检查 AI 模型配置'}`);
+          }
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [notify]
+  );
 
   const runWithNotify = useCallback(
     async (task: () => Promise<void>, fallbackErr: string) => {
@@ -173,6 +231,22 @@ function AppShell() {
     }
   }, []);
 
+  const loadSessionWorkspace = useCallback(async (isActive?: () => boolean) => {
+    const [boot, bgScan] = await Promise.all([
+      api.getBootstrap(),
+      api.getBackgroundAIScan().catch(() => ({ ok: false, job: null })),
+    ]);
+    if (isActive && !isActive()) return;
+    setData(boot);
+    if (bgScan.job) {
+      prevScanStateRef.current = {
+        id: bgScan.job.id,
+        status: bgScan.job.status,
+      };
+      setBackgroundScanJob(bgScan.job);
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     api
@@ -182,8 +256,7 @@ function AppShell() {
         setIsInitialized(st.initialized);
         if (st.user) {
           setActiveUser(st.user);
-          const boot = await api.getBootstrap();
-          if (active) setData(boot);
+          await loadSessionWorkspace(() => active);
         }
       })
       .catch(() => {})
@@ -193,7 +266,7 @@ function AppShell() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [loadSessionWorkspace]);
 
   // Subscribe to real-time SSE updates from Go server
   const handleQueueProgress = useCallback((queue: QueueItem[]) => {
@@ -215,7 +288,21 @@ function AppShell() {
     enabled: Boolean(activeUser),
     onQueueProgress: handleQueueProgress,
     onWorkspaceUpdated: refreshBootstrap,
+    onAIScanProgress: syncBackgroundScanJob,
   });
+
+  useEffect(() => {
+    if (!activeUser || backgroundScanJob?.status !== 'running') return;
+    const timer = window.setInterval(() => {
+      api
+        .getBackgroundAIScan()
+        .then((res) => {
+          syncBackgroundScanJob(res.job);
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [activeUser, backgroundScanJob?.status, syncBackgroundScanJob]);
 
   useEffect(() => {
     if (!toast) return;
@@ -230,7 +317,6 @@ function AppShell() {
         setInteractiveSearchTarget(null);
         setPosterPickerSeriesId(null);
         setRenameModalTarget(null);
-        setAiScanTarget(null);
         setMobileNavOpen(false);
         setNotifOpen(false);
       }
@@ -255,8 +341,7 @@ function AppShell() {
       setStoredToken(res.token, rememberMe);
       setActiveUser(res.user);
       setIsInitialized(true);
-      const boot = await api.getBootstrap();
-      setData(boot);
+      await loadSessionWorkspace();
       setActiveSection('series');
       setSelectedSeriesId(null);
       setHasNavigated(false);
@@ -283,8 +368,7 @@ function AppShell() {
       setStoredToken(res.token, rememberMe);
       setActiveUser(res.user);
       setIsInitialized(true);
-      const boot = await api.getBootstrap();
-      setData(boot);
+      await loadSessionWorkspace();
       setActiveSection('series');
       setSelectedSeriesId(null);
       setHasNavigated(false);
@@ -309,6 +393,9 @@ function AppShell() {
     setInteractiveSearchTarget(null);
     setManualBindTarget(null);
     setFileManagerTarget(null);
+    setAiScanTarget(null);
+    setBackgroundScanJob(null);
+    prevScanStateRef.current = null;
     setMobileNavOpen(false);
     setNotifOpen(false);
     setSelectedSeriesId(null);
@@ -319,6 +406,9 @@ function AppShell() {
   const handleResetInstance = async () => {
     await api.resetInstance();
     setStoredToken('');
+    setAiScanTarget(null);
+    setBackgroundScanJob(null);
+    prevScanStateRef.current = null;
     setActiveUser(null);
     setIsInitialized(false);
     notify('已重置账号初始化状态，可重新配置管理员');
@@ -884,6 +974,7 @@ function AppShell() {
                             ? () => setAiScanTarget({})
                             : undefined
                         }
+                        backgroundScanJob={backgroundScanJob}
                         onMassEdit={(payload) =>
                           runWithNotify(async () => {
                             const res = await api.massEditSeries(payload);
@@ -1345,6 +1436,13 @@ function AppShell() {
               aiConfig={ws.ai}
               enableImageProxy={ws.metadata?.enableImageProxy ?? true}
               initialPaths={aiScanTarget.initialPaths}
+              attachJob={aiScanTarget.attachJob}
+              backgroundJob={backgroundScanJob}
+              onBackgroundJobChange={syncBackgroundScanJob}
+              onMinimizeToBackground={() => {
+                setAiScanTarget(null);
+                notify('AI 扫描已转入后台运行，可通过右下角进度卡片查看或控制');
+              }}
               onOpenFileManager={(currentPath, onSelect) =>
                 setFileManagerTarget({
                   mode: 'pick',
@@ -1509,6 +1607,39 @@ function AppShell() {
                 }
               }}
               onSelectSeries={handleSelectSeries}
+            />
+          )}
+        </AnimatePresence>
+
+        <AnimatePresence>
+          {activeUser && canEdit && backgroundScanJob && !aiScanTarget && (
+            <BackgroundScanBadge
+              key={`bg-scan-${backgroundScanJob.id}`}
+              job={backgroundScanJob}
+              onOpenModal={() => setAiScanTarget({ attachJob: true })}
+              onStop={async () => {
+                try {
+                  const res = await api.stopBackgroundAIScan(
+                    backgroundScanJob.id
+                  );
+                  syncBackgroundScanJob(res.job);
+                  notify('已停止后台 AI 扫描任务');
+                } catch (err) {
+                  notify(
+                    err instanceof Error ? err.message : '停止后台扫描失败'
+                  );
+                }
+              }}
+              onDismiss={async () => {
+                try {
+                  await api.clearBackgroundAIScan(backgroundScanJob.id);
+                  syncBackgroundScanJob(null);
+                } catch (err) {
+                  notify(
+                    err instanceof Error ? err.message : '清除后台扫描状态失败'
+                  );
+                }
+              }}
             />
           )}
         </AnimatePresence>

@@ -10,6 +10,7 @@ import {
   ImagePlus,
   LayoutGrid,
   List,
+  Loader2,
   Plus,
   Search,
   Square,
@@ -17,6 +18,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  AIScanJob,
   QualityProfile,
   RootFolder,
   Series,
@@ -41,6 +43,7 @@ interface SeriesLibraryViewProps {
   onOpenPosterPicker?: (series: Series) => void;
   onOpenBatchRename?: (seriesIds: string[]) => void;
   onOpenAIScan?: () => void;
+  backgroundScanJob?: AIScanJob | null;
   onMassEdit: (payload: {
     seriesIds: string[];
     monitored?: boolean;
@@ -476,6 +479,7 @@ export function SeriesLibraryView({
   onOpenPosterPicker,
   onOpenBatchRename,
   onOpenAIScan,
+  backgroundScanJob,
   onMassEdit,
 }: SeriesLibraryViewProps) {
   const { locale, tr, localizeText } = useI18n();
@@ -741,10 +745,38 @@ export function SeriesLibraryView({
               <button
                 type="button"
                 onClick={onOpenAIScan}
-                className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold text-sky-700 hover:bg-white dark:hover:bg-white/[0.08] transition-colors whitespace-nowrap"
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  backgroundScanJob?.status === 'running'
+                    ? 'glass-nav-active text-sky-700'
+                    : 'glass-control text-sky-700 hover:bg-white dark:hover:bg-white/[0.08]'
+                }`}
               >
-                <FolderSearch className="h-3.5 w-3.5 text-sky-600" />
-                {tr('AI 扫描入库', 'AI Path Scan')}
+                {backgroundScanJob?.status === 'running' ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
+                    {backgroundScanJob.totalCandidates > 0
+                      ? tr(
+                          `后台扫描中 (${backgroundScanJob.currentIndex}/${backgroundScanJob.totalCandidates})`,
+                          `Scanning (${backgroundScanJob.currentIndex}/${backgroundScanJob.totalCandidates})`
+                        )
+                      : tr('后台扫描中...', 'Scanning...')}
+                  </>
+                ) : backgroundScanJob &&
+                  !backgroundScanJob.applyResult &&
+                  (backgroundScanJob.preview?.groups?.length ?? 0) > 0 ? (
+                  <>
+                    <FolderSearch className="h-3.5 w-3.5 text-emerald-600" />
+                    {tr(
+                      `扫描待确认 (${backgroundScanJob.preview?.groups?.length ?? 0})`,
+                      `Review Scan (${backgroundScanJob.preview?.groups?.length ?? 0})`
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <FolderSearch className="h-3.5 w-3.5 text-sky-600" />
+                    {tr('AI 扫描入库', 'AI Path Scan')}
+                  </>
+                )}
               </button>
             )}
 

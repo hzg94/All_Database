@@ -3,16 +3,20 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"jumai/internal/ai"
 	"jumai/internal/metadata"
 	"jumai/internal/model"
+	"jumai/internal/sse"
 	"jumai/internal/store"
 )
 
@@ -360,5 +364,320 @@ func TestAIScanPathsPreviewAndAutoImport(t *testing.T) {
 	}
 	if len(preview2.Groups) != 0 || apply2.BoundFilesCount != 0 {
 		t.Fatalf("expected 0 unbound groups on second scan, got groups=%d bound=%d", len(preview2.Groups), apply2.BoundFilesCount)
+	}
+}
+
+func TestBackgroundAIScanJobLifecycleStopConflictAndApply(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	hub := sse.NewHub()
+	sseCh, unsub := hub.Subscribe()
+	defer unsub()
+
+	svc, err := NewService(st, hub)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+
+	mediaRoot := t.TempDir()
+	if _, err := svc.AddRootFolder(mediaRoot, 0, 0); err != nil {
+		t.Fatalf("AddRootFolder failed: %v", err)
+	}
+
+	file1 := filepath.Join(mediaRoot, "Alpha.Show.S01E01.1080p.mkv")
+	file2 := filepath.Join(mediaRoot, "Beta.Movie.2024.1080p.mkv")
+	for _, fp := range []string{file1, file2} {
+		if err := os.WriteFile(fp, []byte(strings.Repeat("v", 512)), 0o644); err != nil {
+			t.Fatalf("write file failed: %v", err)
+		}
+	}
+
+	firstDone := make(chan struct{})
+	secondStarted := make(chan struct{})
+	var callNum atomic.Int32
+
+	ai.SetCustomTransport(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		n := callNum.Add(1)
+		if n == 2 {
+			close(secondStarted)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		replyBytes, _ := json.Marshal(map[string]any{
+			"items": []map[string]any{
+				{
+					"idx":           0,
+					"ignore":        false,
+					"mediaType":     "tv",
+					"seriesType":    "standard",
+					"title":         "阿尔法行动",
+					"originalTitle": "Alpha Show",
+					"searchQuery":   "阿尔法行动",
+					"year":          2025,
+					"seasonNumber":  1,
+					"episodeNumber": 1,
+					"quality":       "WEBDL-1080p",
+					"confidence":    "high",
+				},
+			},
+		})
+		_ = json.NewEncoder(rec).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": string(replyBytes)}},
+			},
+		})
+		close(firstDone)
+		return rec.Result(), nil
+	}))
+	t.Cleanup(func() { ai.SetCustomTransport(nil) })
+
+	if _, err := svc.UpdateAIConfig(model.AIConfig{
+		Enabled:           true,
+		Provider:          model.AIProviderOpenAI,
+		BaseURL:           "https://ai.test/v1",
+		APIKey:            "sk-test",
+		Model:             "gpt-4o-mini",
+		DefaultImportMode: model.ManualBindInPlace,
+	}); err != nil {
+		t.Fatalf("UpdateAIConfig failed: %v", err)
+	}
+
+	job, err := svc.StartBackgroundAIScan(model.AIScanRequest{
+		Paths:         []string{mediaRoot},
+		Recursive:     true,
+		SkipBound:     true,
+		SkipSamples:   true,
+		OneByOne:      true,
+		MatchMetadata: false,
+		AutoImport:    false,
+	}, "background")
+	if err != nil {
+		t.Fatalf("StartBackgroundAIScan failed: %v", err)
+	}
+	if job.Status != model.AIScanJobRunning {
+		t.Fatalf("expected job running, got %s", job.Status)
+	}
+
+	// Wait until file 1 is identified and file 2 AI request is in flight
+	select {
+	case <-firstDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for first AI call")
+	}
+	select {
+	case <-secondStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for second AI call to start")
+	}
+
+	// Conflict when starting another background scan while active
+	if _, err := svc.StartBackgroundAIScan(model.AIScanRequest{
+		Paths:     []string{mediaRoot},
+		Recursive: true,
+	}, "background"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for concurrent background scan, got %v", err)
+	}
+
+	// Cannot clear while running
+	if err := svc.ClearBackgroundAIScan(job.ID); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected ErrValidation clearing running job, got %v", err)
+	}
+
+	// Scheduled task skips cleanly instead of colliding
+	schedMsg, err := svc.RunScheduledTask("task-ai-scan")
+	if err != nil {
+		t.Fatalf("RunScheduledTask failed: %v", err)
+	}
+	if !strings.Contains(schedMsg, "跳过") {
+		t.Fatalf("expected scheduled task to skip while background scan active, got %q", schedMsg)
+	}
+
+	// Stop the active background scan; partial results from file 1 must be preserved
+	stoppedJob, err := svc.StopBackgroundAIScan(job.ID)
+	if err != nil {
+		t.Fatalf("StopBackgroundAIScan failed: %v", err)
+	}
+	if stoppedJob == nil || stoppedJob.Status != model.AIScanJobStopped {
+		t.Fatalf("expected stopped job status, got %+v", stoppedJob)
+	}
+	if stoppedJob.Preview == nil || len(stoppedJob.Preview.Groups) != 1 || stoppedJob.Preview.Groups[0].Title != "阿尔法行动" {
+		t.Fatalf("expected preserved partial group 阿尔法行动 after stop, got %+v", stoppedJob.Preview)
+	}
+
+	// Apply the preserved group and verify jobId marks job applied
+	g := stoppedJob.Preview.Groups[0]
+	applyRes, err := svc.ApplyAIScan(context.Background(), model.AIScanApplyRequest{
+		JobID:      stoppedJob.ID,
+		ImportMode: model.ManualBindInPlace,
+		Groups: []model.AIScanApplyGroup{
+			{
+				Title:         g.Title,
+				OriginalTitle: g.OriginalTitle,
+				Year:          g.Year,
+				MediaType:     g.MediaType,
+				SeriesType:    g.SeriesType,
+				RootFolder:    mediaRoot,
+				Files: []model.AIScanApplyFile{
+					{
+						FilePath:      g.Files[0].FilePath,
+						SeasonNumber:  g.Files[0].SeasonNumber,
+						EpisodeNumber: g.Files[0].EpisodeNumber,
+						Quality:       g.Files[0].Quality,
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyAIScan failed: %v", err)
+	}
+	if applyRes.BoundFilesCount != 1 {
+		t.Fatalf("expected 1 bound file, got %d", applyRes.BoundFilesCount)
+	}
+
+	afterApply := svc.GetBackgroundAIScanJob()
+	if afterApply == nil || afterApply.Status != model.AIScanJobCompleted || afterApply.ApplyResult == nil || afterApply.ApplyResult.BoundFilesCount != 1 {
+		t.Fatalf("expected job updated with applyResult, got %+v", afterApply)
+	}
+
+	// Verify SSE emitted ai_scan_progress frames
+	sawProgressEvent := false
+	for len(sseCh) > 0 {
+		raw := <-sseCh
+		if strings.Contains(string(raw), `"type":"ai_scan_progress"`) {
+			sawProgressEvent = true
+			break
+		}
+	}
+	if !sawProgressEvent {
+		t.Fatalf("expected at least one ai_scan_progress SSE event")
+	}
+
+	// Clear finished job
+	if err := svc.ClearBackgroundAIScan(stoppedJob.ID); err != nil {
+		t.Fatalf("ClearBackgroundAIScan failed: %v", err)
+	}
+	if svc.GetBackgroundAIScanJob() != nil {
+		t.Fatalf("expected nil job after ClearBackgroundAIScan")
+	}
+}
+
+func TestBackgroundAIScanBatchModeAndAutoImport(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc, err := NewService(st, sse.NewHub())
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+
+	mediaRoot := t.TempDir()
+	if _, err := svc.AddRootFolder(mediaRoot, 0, 0); err != nil {
+		t.Fatalf("AddRootFolder failed: %v", err)
+	}
+	for _, name := range []string{"Dune.Part.Two.2024.2160p.mkv", "Severance.S01E01.1080p.mkv"} {
+		if err := os.WriteFile(filepath.Join(mediaRoot, name), []byte(strings.Repeat("x", 512)), 0o644); err != nil {
+			t.Fatalf("write file failed: %v", err)
+		}
+	}
+
+	var aiCalls atomic.Int32
+	ai.SetCustomTransport(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		aiCalls.Add(1)
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		userMsg := ""
+		if len(body.Messages) > 1 {
+			userMsg = body.Messages[1].Content
+		}
+		idx := strings.Index(userMsg, "{")
+		var parsed struct {
+			Files []ai.FilePromptItem `json:"files"`
+		}
+		if idx >= 0 {
+			_ = json.Unmarshal([]byte(userMsg[idx:]), &parsed)
+		}
+		items := make([]map[string]any, 0, len(parsed.Files))
+		for _, f := range parsed.Files {
+			if strings.Contains(f.FileName, "Dune") {
+				items = append(items, map[string]any{
+					"idx": f.Index, "ignore": false, "mediaType": "movie", "seriesType": "standard",
+					"title": "沙丘2", "originalTitle": "Dune: Part Two", "searchQuery": "沙丘2",
+					"year": 2024, "seasonNumber": 1, "episodeNumber": 1, "quality": "WEBDL-2160p", "confidence": "high",
+				})
+			} else {
+				items = append(items, map[string]any{
+					"idx": f.Index, "ignore": false, "mediaType": "tv", "seriesType": "standard",
+					"title": "人生切割术", "originalTitle": "Severance", "searchQuery": "人生切割术",
+					"year": 2022, "seasonNumber": 1, "episodeNumber": 1, "quality": "WEBDL-1080p", "confidence": "high",
+				})
+			}
+		}
+		raw, _ := json.Marshal(map[string]any{"items": items})
+		_ = json.NewEncoder(rec).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(raw)}}},
+		})
+		return rec.Result(), nil
+	}))
+	t.Cleanup(func() { ai.SetCustomTransport(nil) })
+
+	if _, err := svc.UpdateAIConfig(model.AIConfig{
+		Enabled:           true,
+		Provider:          model.AIProviderOpenAI,
+		BaseURL:           "https://ai.test/v1",
+		APIKey:            "sk-test",
+		Model:             "gpt-4o-mini",
+		BatchSize:         10,
+		DefaultImportMode: model.ManualBindInPlace,
+	}); err != nil {
+		t.Fatalf("UpdateAIConfig failed: %v", err)
+	}
+
+	job, err := svc.StartBackgroundAIScan(model.AIScanRequest{
+		Paths:         []string{mediaRoot},
+		Recursive:     true,
+		SkipBound:     true,
+		SkipSamples:   true,
+		OneByOne:      false,
+		MatchMetadata: false,
+		AutoImport:    true,
+	}, "background")
+	if err != nil {
+		t.Fatalf("StartBackgroundAIScan failed: %v", err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	var doneJob *model.AIScanJob
+	for time.Now().Before(deadline) {
+		cur := svc.GetBackgroundAIScanJob()
+		if cur != nil && cur.ID == job.ID && cur.Status != model.AIScanJobRunning {
+			doneJob = cur
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if doneJob == nil || doneJob.Status != model.AIScanJobCompleted {
+		t.Fatalf("expected completed batch background job, got %+v", doneJob)
+	}
+	if aiCalls.Load() != 1 {
+		t.Fatalf("expected 1 batched AI call for BatchSize=10, got %d", aiCalls.Load())
+	}
+	if doneJob.ApplyResult == nil || doneJob.ApplyResult.CreatedSeriesCount != 2 || doneJob.ApplyResult.BoundFilesCount != 2 {
+		t.Fatalf("expected 2 created & bound works, got %+v", doneJob.ApplyResult)
 	}
 }
