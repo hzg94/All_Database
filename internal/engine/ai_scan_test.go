@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -679,5 +680,128 @@ func TestBackgroundAIScanBatchModeAndAutoImport(t *testing.T) {
 	}
 	if doneJob.ApplyResult == nil || doneJob.ApplyResult.CreatedSeriesCount != 2 || doneJob.ApplyResult.BoundFilesCount != 2 {
 		t.Fatalf("expected 2 created & bound works, got %+v", doneJob.ApplyResult)
+	}
+}
+
+func TestAIScanAndBrowseUnlimitedFiles(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc, err := NewService(st, nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+
+	mediaRoot := t.TempDir()
+	if _, err := svc.AddRootFolder(mediaRoot, 0, 0); err != nil {
+		t.Fatalf("AddRootFolder failed: %v", err)
+	}
+
+	const totalVideos = 450
+	for i := 1; i <= totalVideos; i++ {
+		fp := filepath.Join(mediaRoot, fmt.Sprintf("Long.Running.Anime.E%04d.1080p.mkv", i))
+		if err := os.WriteFile(fp, []byte("vid"), 0o644); err != nil {
+			t.Fatalf("write file %d failed: %v", i, err)
+		}
+	}
+
+	// Verify BrowseFileSystem lists all 450 entries (previously truncated at 400)
+	browse := svc.BrowseFileSystem(mediaRoot, true, false)
+	if len(browse.Entries) != totalVideos {
+		t.Fatalf("expected BrowseFileSystem to return all %d entries, got %d", totalVideos, len(browse.Entries))
+	}
+
+	// Verify PreviewManualBind discovers all 450 files (previously truncated at 200)
+	manualCands, err := svc.PreviewManualBind(model.ManualBindPreviewRequest{
+		DirPath:   mediaRoot,
+		Recursive: true,
+		MediaOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("PreviewManualBind failed: %v", err)
+	}
+	if len(manualCands) != totalVideos {
+		t.Fatalf("expected PreviewManualBind to return all %d candidates, got %d", totalVideos, len(manualCands))
+	}
+
+	// Verify AI scan discovers and identifies all 450 files without 400-file truncation
+	ai.SetCustomTransport(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		userMsg := ""
+		if len(body.Messages) > 1 {
+			userMsg = body.Messages[1].Content
+		}
+		idx := strings.Index(userMsg, "{")
+		var parsed struct {
+			Files []ai.FilePromptItem `json:"files"`
+		}
+		if idx >= 0 {
+			_ = json.Unmarshal([]byte(userMsg[idx:]), &parsed)
+		}
+		items := make([]map[string]any, 0, len(parsed.Files))
+		for _, f := range parsed.Files {
+			items = append(items, map[string]any{
+				"idx":           f.Index,
+				"ignore":        false,
+				"mediaType":     "tv",
+				"seriesType":    "anime",
+				"title":         "长篇动画",
+				"originalTitle": "Long Running Anime",
+				"searchQuery":   "长篇动画",
+				"year":          2020,
+				"seasonNumber":  1,
+				"episodeNumber": f.Index + 1,
+				"quality":       "WEBDL-1080p",
+				"confidence":    "high",
+			})
+		}
+		raw, _ := json.Marshal(map[string]any{"items": items})
+		_ = json.NewEncoder(rec).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(raw)}}},
+		})
+		return rec.Result(), nil
+	}))
+	t.Cleanup(func() { ai.SetCustomTransport(nil) })
+
+	if _, err := svc.UpdateAIConfig(model.AIConfig{
+		Enabled:           true,
+		Provider:          model.AIProviderOpenAI,
+		BaseURL:           "https://ai.test/v1",
+		APIKey:            "sk-test",
+		Model:             "gpt-4o-mini",
+		BatchSize:         80,
+		DefaultImportMode: model.ManualBindInPlace,
+	}); err != nil {
+		t.Fatalf("UpdateAIConfig failed: %v", err)
+	}
+
+	preview, _, err := svc.ScanPathsWithAI(context.Background(), model.AIScanRequest{
+		Paths:         []string{mediaRoot},
+		Recursive:     true,
+		SkipBound:     true,
+		SkipSamples:   true,
+		MatchMetadata: false,
+		AutoImport:    false,
+	})
+	if err != nil {
+		t.Fatalf("ScanPathsWithAI failed: %v", err)
+	}
+	if preview.TotalFilesFound != totalVideos || preview.IdentifiedFiles != totalVideos {
+		t.Fatalf("expected all %d files scanned & identified, got found=%d identified=%d", totalVideos, preview.TotalFilesFound, preview.IdentifiedFiles)
+	}
+	for _, w := range preview.Warnings {
+		if strings.Contains(w, "上限") {
+			t.Fatalf("unexpected truncation warning: %s", w)
+		}
 	}
 }

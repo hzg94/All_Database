@@ -873,6 +873,7 @@ export interface AIScanRequest {
   paths?: string[];
   recursive: boolean;
   maxDepth?: number;
+  maxFiles?: number;
   skipBound: boolean;
   skipSamples: boolean;
   minFileSizeMB?: number;

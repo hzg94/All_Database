@@ -32,6 +32,7 @@ type AIScanRequest struct {
 	Paths            []string        `json:"paths,omitempty"`
 	Recursive        bool            `json:"recursive"`
 	MaxDepth         int             `json:"maxDepth,omitempty"`
+	MaxFiles         int             `json:"maxFiles,omitempty"`
 	SkipBound        bool            `json:"skipBound"`
 	SkipSamples      bool            `json:"skipSamples"`
 	MinFileSizeMB    float64         `json:"minFileSizeMB,omitempty"`

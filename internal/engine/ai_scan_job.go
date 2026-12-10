@@ -433,6 +433,7 @@ func (s *Service) runTrackedAIScan(
 	trigger string,
 ) (model.AIScanPreviewResult, *model.AIScanApplyResult, error) {
 	var lastDiscoveryBroadcast time.Time
+	var lastProgressBroadcast time.Time
 
 	onEvent := func(ev model.AIScanStreamEvent) {
 		var snap *model.AIScanJob
@@ -441,16 +442,27 @@ func (s *Service) runTrackedAIScan(
 		s.aiScanMu.Lock()
 		if s.aiScanJob != nil && s.aiScanJob.ID == jobID {
 			s.applyAIScanJobEventLocked(s.aiScanJob, ev)
-			if ev.Type == "file_discovered" {
-				if lastDiscoveryBroadcast.IsZero() || time.Since(lastDiscoveryBroadcast) >= 180*time.Millisecond {
-					lastDiscoveryBroadcast = time.Now()
+			now := time.Now()
+			switch ev.Type {
+			case "file_discovered":
+				if lastDiscoveryBroadcast.IsZero() || now.Sub(lastDiscoveryBroadcast) >= 180*time.Millisecond {
+					lastDiscoveryBroadcast = now
 					shouldBroadcast = true
 					snap = cloneAIScanJob(s.aiScanJob)
 				}
-			} else if ev.Type != "completed" {
+			case "completed":
 				// Final completed frame will be broadcast after finalizing job.Status below
+			case "scan_started", "importing", "group_updated", "error":
+				lastProgressBroadcast = now
 				shouldBroadcast = true
 				snap = cloneAIScanJob(s.aiScanJob)
+			default:
+				// For large libraries (>100 candidates), throttle high-frequency per-file SSE snapshots to avoid flooding clients
+				if s.aiScanJob.TotalCandidates <= 100 || lastProgressBroadcast.IsZero() || now.Sub(lastProgressBroadcast) >= 250*time.Millisecond {
+					lastProgressBroadcast = now
+					shouldBroadcast = true
+					snap = cloneAIScanJob(s.aiScanJob)
+				}
 			}
 		}
 		s.aiScanMu.Unlock()
@@ -583,7 +595,7 @@ func (s *Service) runScheduledAIScanTask(taskID string) (string, error) {
 		} else {
 			nowLabel := FormatLocalTimestamp(time.Now())
 			jobID := security.GenerateID("aiscanjob")
-			scanCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			scanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 			doneCh := make(chan struct{})
 
 			s.aiScanMu.Lock()

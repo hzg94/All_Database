@@ -285,10 +285,6 @@ func (s *Service) BrowseFileSystem(rawPath string, includeFiles, showHidden bool
 			BoundEpisodeID:   bMeta.episodeID,
 			BoundEpisodeCode: bMeta.episodeCode,
 		})
-
-		if len(entries) >= 400 {
-			break
-		}
 	}
 
 	sort.Slice(entries, func(i, j int) bool {

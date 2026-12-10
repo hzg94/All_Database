@@ -225,14 +225,12 @@ func collectMediaFilesForAIScan(
 	onDiscover func(diskDiscoverEvent),
 ) (files []scannedLocalMedia, totalFound int, skippedBound int, skippedSamples int, truncated bool) {
 	if maxDepth <= 0 {
-		maxDepth = 5
+		maxDepth = 16
 	}
-	if maxDepth > 10 {
-		maxDepth = 10
+	if maxDepth > 32 {
+		maxDepth = 32
 	}
-	if maxFiles <= 0 {
-		maxFiles = 400
-	}
+	hasFileLimit := maxFiles > 0
 
 	seen := make(map[string]bool)
 	isCancelled := func() bool {
@@ -303,7 +301,7 @@ func collectMediaFilesForAIScan(
 					return
 				}
 			}
-			if len(files) >= maxFiles {
+			if hasFileLimit && len(files) >= maxFiles {
 				truncated = true
 				return
 			}
@@ -326,15 +324,24 @@ func collectMediaFilesForAIScan(
 			continue
 		}
 
+		seenDirs := make(map[string]bool)
 		var walk func(cur string, depth int, inExtraDir bool)
 		walk = func(cur string, depth int, inExtraDir bool) {
 			if isCancelled() {
 				return
 			}
-			if len(files) >= maxFiles {
+			if hasFileLimit && len(files) >= maxFiles {
 				truncated = true
 				return
 			}
+			realDir := cur
+			if resolved, rErr := filepath.EvalSymlinks(cur); rErr == nil && resolved != "" {
+				realDir = resolved
+			}
+			if seenDirs[realDir] {
+				return
+			}
+			seenDirs[realDir] = true
 			entries, rErr := os.ReadDir(cur)
 			if rErr != nil {
 				return
@@ -818,7 +825,7 @@ func (s *Service) ScanPathsWithAIStream(
 		req.SkipSamples,
 		req.MinFileSizeMB,
 		boundMap,
-		400,
+		req.MaxFiles,
 		func(ev diskDiscoverEvent) {
 			preview.TotalFilesFound = ev.totalFound
 			preview.SkippedBoundFiles = ev.skippedBound
@@ -854,8 +861,8 @@ func (s *Service) ScanPathsWithAIStream(
 	preview.TotalFilesFound = totalFound
 	preview.SkippedBoundFiles = skippedBound
 	preview.SkippedSamples = skippedSamples
-	if truncated {
-		preview.Warnings = append(preview.Warnings, "单次扫描文件数已达上限 (400 个)，部分深层文件未纳入本次识别")
+	if truncated && req.MaxFiles > 0 {
+		preview.Warnings = append(preview.Warnings, fmt.Sprintf("单次扫描文件数已达设定上限 (%d 个)，部分深层文件未纳入本次识别", req.MaxFiles))
 	}
 
 	if len(scanned) == 0 {

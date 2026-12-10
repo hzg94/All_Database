@@ -303,16 +303,23 @@ func collectMediaFilesFromDir(rootDir string, recursive bool, mediaOnly bool, ma
 		return []string{cleanDir}, nil
 	}
 
-	if maxFiles <= 0 {
-		maxFiles = 200
-	}
+	hasFileLimit := maxFiles > 0
 	out := make([]string, 0, 32)
+	seenDirs := make(map[string]bool)
 
 	var walkDepth func(cur string, depth int)
 	walkDepth = func(cur string, depth int) {
-		if len(out) >= maxFiles {
+		if hasFileLimit && len(out) >= maxFiles {
 			return
 		}
+		realDir := cur
+		if resolved, rErr := filepath.EvalSymlinks(cur); rErr == nil && resolved != "" {
+			realDir = resolved
+		}
+		if seenDirs[realDir] {
+			return
+		}
+		seenDirs[realDir] = true
 		entries, rErr := os.ReadDir(cur)
 		if rErr != nil {
 			return
@@ -321,7 +328,7 @@ func collectMediaFilesFromDir(rootDir string, recursive bool, mediaOnly bool, ma
 			return strings.ToLower(entries[i].Name()) < strings.ToLower(entries[j].Name())
 		})
 		for _, de := range entries {
-			if len(out) >= maxFiles {
+			if hasFileLimit && len(out) >= maxFiles {
 				return
 			}
 			name := de.Name()
@@ -334,7 +341,7 @@ func collectMediaFilesFromDir(rootDir string, recursive bool, mediaOnly bool, ma
 				continue
 			}
 			if st.IsDir() {
-				if recursive && depth < 2 {
+				if recursive && depth < 16 {
 					walkDepth(full, depth+1)
 				}
 				continue
@@ -375,7 +382,7 @@ func (s *Service) PreviewManualBind(req model.ManualBindPreviewRequest) ([]model
 			return nil, fmt.Errorf("%w: 未找到本地文件 %s", ErrValidation, clean)
 		}
 		if info.IsDir() {
-			scanned, sErr := collectMediaFilesFromDir(clean, req.Recursive, true, 200)
+			scanned, sErr := collectMediaFilesFromDir(clean, req.Recursive, true, 0)
 			if sErr != nil {
 				return nil, sErr
 			}
@@ -403,7 +410,7 @@ func (s *Service) PreviewManualBind(req model.ManualBindPreviewRequest) ([]model
 			// Default directory scans to media video files unless caller explicitly passed files
 			mediaOnly = true
 		}
-		scanned, err := collectMediaFilesFromDir(rawDir, req.Recursive, mediaOnly, 200)
+		scanned, err := collectMediaFilesFromDir(rawDir, req.Recursive, mediaOnly, 0)
 		if err != nil {
 			return nil, err
 		}
