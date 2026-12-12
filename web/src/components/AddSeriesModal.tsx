@@ -11,6 +11,7 @@ import {
   Loader2,
   PenLine,
   Plus,
+  RefreshCw,
   Search,
   Settings2,
   Sparkles,
@@ -97,6 +98,7 @@ export function AddSeriesModal({
   const [activeTrendingId, setActiveTrendingId] = useState('db-hot-tv');
   const [onlineItems, setOnlineItems] = useState<CatalogSeriesItem[]>([]);
   const [onlineWarnings, setOnlineWarnings] = useState<string[]>([]);
+  const [onlineCacheHit, setOnlineCacheHit] = useState(false);
   const [onlineLoading, setOnlineLoading] = useState(false);
   const [selectedOnlineKey, setSelectedOnlineKey] = useState<string>('');
   const searchSeqRef = useRef(0);
@@ -174,7 +176,7 @@ export function AddSeriesModal({
     }
   };
 
-  const loadTrendingPreset = async (presetId: string) => {
+  const loadTrendingPreset = async (presetId: string, refresh = false) => {
     const preset =
       TRENDING_TAGS.find((t) => t.id === presetId) ?? TRENDING_TAGS[0];
     setActiveTrendingId(preset.id);
@@ -186,10 +188,12 @@ export function AddSeriesModal({
         source: preset.source,
         mediaType: preset.mediaType,
         tag: preset.tag,
+        refresh,
       });
       if (seq !== searchSeqRef.current) return;
       const items = res.result.items ?? [];
       setOnlineItems(items);
+      setOnlineCacheHit(Boolean(res.result.cacheHit));
       setOnlineWarnings(res.result.warnings ?? []);
       const firstAvailable = items.find((it) => !isAlreadyInLibrary(it)) ?? items[0];
       if (firstAvailable) {
@@ -213,11 +217,12 @@ export function AddSeriesModal({
   const runOnlineSearch = async (
     q: string,
     src: 'hybrid' | 'douban' | 'tmdb',
-    mt: 'all' | 'tv' | 'movie'
+    mt: 'all' | 'tv' | 'movie',
+    refresh = false
   ) => {
     const clean = q.trim();
     if (!clean) {
-      void loadTrendingPreset(activeTrendingId);
+      void loadTrendingPreset(activeTrendingId, refresh);
       return;
     }
     const seq = ++searchSeqRef.current;
@@ -228,10 +233,12 @@ export function AddSeriesModal({
         q: clean,
         source: src,
         mediaType: mt,
+        refresh,
       });
       if (seq !== searchSeqRef.current) return;
       const items = res.result.items ?? [];
       setOnlineItems(items);
+      setOnlineCacheHit(Boolean(res.result.cacheHit));
       setOnlineWarnings(res.result.warnings ?? []);
       const firstAvailable = items.find((it) => !isAlreadyInLibrary(it)) ?? items[0];
       if (firstAvailable) {
@@ -502,6 +509,33 @@ export function AddSeriesModal({
                         <Search className="h-3.5 w-3.5" />
                       )}
                       搜索
+                    </button>
+                    <button
+                      type="button"
+                      disabled={onlineLoading}
+                      onClick={() =>
+                        void runOnlineSearch(
+                          onlineQuery,
+                          onlineSource,
+                          onlineMediaType,
+                          true
+                        )
+                      }
+                      title={
+                        onlineCacheHit
+                          ? '当前展示本地缓存结果，点击强制实时拉取最新元数据'
+                          : '强制绕过缓存实时刷新'
+                      }
+                      className={`glass-control inline-flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-medium whitespace-nowrap ${
+                        onlineCacheHit
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${onlineLoading ? 'animate-spin' : ''}`}
+                      />
+                      {onlineCacheHit ? '缓存命中 · 刷新' : '实时刷新'}
                     </button>
                   </div>
 

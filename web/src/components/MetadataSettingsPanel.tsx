@@ -1,21 +1,36 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Database,
   Eye,
   EyeOff,
   Film,
+  Flame,
   Globe,
+  HardDrive,
   Image as ImageIcon,
   KeyRound,
   Loader2,
   Network,
   PlugZap,
+  RefreshCw,
   Save,
   Sparkles,
+  Trash2,
   Tv,
+  Zap,
 } from 'lucide-react';
-import type { MetadataConfig, MetadataSource } from '@/types';
+import { api } from '@/api/client';
+import { useI18n } from '@/i18n/context';
+import type {
+  BootstrapPayload,
+  MetadataCacheStats,
+  MetadataConfig,
+  MetadataSource,
+} from '@/types';
 import { GlassSelect } from './GlassSelect';
 
 interface MetadataTestOutcome {
@@ -26,6 +41,7 @@ interface MetadataTestOutcome {
 
 interface MetadataSettingsPanelProps {
   metadata?: MetadataConfig;
+  initialCacheStats?: MetadataCacheStats;
   isAdmin: boolean;
   canEdit: boolean;
   onSave: (config: MetadataConfig) => Promise<void>;
@@ -33,6 +49,8 @@ interface MetadataSettingsPanelProps {
     target: 'tmdb' | 'douban' | 'all',
     config: MetadataConfig
   ) => Promise<MetadataTestOutcome>;
+  onBootstrapUpdated?: (bootstrap: BootstrapPayload) => void;
+  onNotify?: (message: string) => void;
 }
 
 const DEFAULT_METADATA_CONFIG: MetadataConfig = {
@@ -48,18 +66,38 @@ const DEFAULT_METADATA_CONFIG: MetadataConfig = {
   preferSource: 'hybrid',
   enableImageProxy: true,
   httpProxy: '',
+  cacheEnabled: true,
+  cacheTtlHours: 24,
+  imageCacheTtlDays: 7,
+  cacheMaxSizeMb: 512,
 };
+
+function formatBytes(bytes: number | undefined): string {
+  const b = Math.max(0, Number(bytes ?? 0));
+  if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(2)} GB`;
+  if (b >= 1024 ** 2) return `${(b / 1024 ** 2).toFixed(2)} MB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${b} B`;
+}
 
 export function MetadataSettingsPanel({
   metadata,
+  initialCacheStats,
   isAdmin,
   canEdit,
   onSave,
   onTest,
+  onBootstrapUpdated,
+  onNotify,
 }: MetadataSettingsPanelProps) {
+  const { tr } = useI18n();
   const [draft, setDraft] = useState<MetadataConfig>(() => ({
     ...DEFAULT_METADATA_CONFIG,
     ...metadata,
+    cacheEnabled: metadata?.cacheEnabled ?? true,
+    cacheTtlHours: metadata?.cacheTtlHours ?? 24,
+    imageCacheTtlDays: metadata?.imageCacheTtlDays ?? 7,
+    cacheMaxSizeMb: metadata?.cacheMaxSizeMb ?? 512,
   }));
   const [showTmdbKey, setShowTmdbKey] = useState(false);
   const [showDoubanToken, setShowDoubanToken] = useState(false);
@@ -70,15 +108,55 @@ export function MetadataSettingsPanel({
   const [testResults, setTestResults] = useState<
     Partial<Record<'tmdb' | 'douban' | 'all', MetadataTestOutcome>>
   >({});
+  const [cacheStats, setCacheStats] = useState<MetadataCacheStats | undefined>(
+    initialCacheStats
+  );
+  const [cacheBusy, setCacheBusy] = useState<
+    'refresh' | 'warm' | 'prune' | 'clear-all' | 'clear-data' | 'clear-images' | null
+  >(null);
+  const [warmIncludeStills, setWarmIncludeStills] = useState(false);
+  const [cacheNotice, setCacheNotice] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [showRecentEntries, setShowRecentEntries] = useState(false);
+
+  const loadCacheStats = useCallback(async () => {
+    try {
+      const res = await api.getMetadataCacheStats(true);
+      if (res.ok && res.stats) {
+        setCacheStats(res.stats);
+      }
+    } catch {
+      // ignore initial telemetry error when offline
+    }
+  }, []);
 
   useEffect(() => {
     if (metadata) {
       setDraft({
         ...DEFAULT_METADATA_CONFIG,
         ...metadata,
+        cacheEnabled: metadata.cacheEnabled ?? true,
+        cacheTtlHours: metadata.cacheTtlHours ?? 24,
+        imageCacheTtlDays: metadata.imageCacheTtlDays ?? 7,
+        cacheMaxSizeMb: metadata.cacheMaxSizeMb ?? 512,
       });
     }
   }, [metadata]);
+
+  useEffect(() => {
+    if (initialCacheStats) {
+      setCacheStats((prev) => ({
+        ...initialCacheStats,
+        recentEntries: prev?.recentEntries ?? initialCacheStats.recentEntries,
+      }));
+    }
+  }, [initialCacheStats]);
+
+  useEffect(() => {
+    void loadCacheStats();
+  }, [loadCacheStats, metadata]);
 
   const handleTest = async (target: 'tmdb' | 'douban' | 'all') => {
     setTestingTarget(target);
@@ -105,8 +183,84 @@ export function MetadataSettingsPanel({
     setSaving(true);
     try {
       await onSave(draft);
+      await loadCacheStats();
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRefreshCacheStats = async () => {
+    setCacheBusy('refresh');
+    try {
+      await loadCacheStats();
+    } finally {
+      setCacheBusy(null);
+    }
+  };
+
+  const handleClearCache = async (scope: 'all' | 'data' | 'images') => {
+    const busyKey =
+      scope === 'data'
+        ? 'clear-data'
+        : scope === 'images'
+          ? 'clear-images'
+          : 'clear-all';
+    setCacheBusy(busyKey);
+    try {
+      const res = await api.clearMetadataCache(scope);
+      setCacheStats(res.result.stats);
+      setCacheNotice({ ok: true, message: res.result.message });
+      onNotify?.(res.result.message);
+      if (res.bootstrap) {
+        onBootstrapUpdated?.(res.bootstrap);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : tr('清理缓存失败', 'Failed to clear cache');
+      setCacheNotice({ ok: false, message: msg });
+      onNotify?.(msg);
+    } finally {
+      setCacheBusy(null);
+    }
+  };
+
+  const handlePruneCache = async () => {
+    setCacheBusy('prune');
+    try {
+      const res = await api.pruneMetadataCache();
+      setCacheStats(res.result.stats);
+      setCacheNotice({ ok: true, message: res.result.message });
+      onNotify?.(res.result.message);
+      if (res.bootstrap) {
+        onBootstrapUpdated?.(res.bootstrap);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : tr('清理过期缓存失败', 'Failed to prune expired cache');
+      setCacheNotice({ ok: false, message: msg });
+      onNotify?.(msg);
+    } finally {
+      setCacheBusy(null);
+    }
+  };
+
+  const handleWarmCache = async () => {
+    setCacheBusy('warm');
+    try {
+      const res = await api.warmMetadataCache(warmIncludeStills);
+      setCacheStats(res.result.stats);
+      setCacheNotice({ ok: true, message: res.result.message });
+      onNotify?.(res.result.message);
+      if (res.bootstrap) {
+        onBootstrapUpdated?.(res.bootstrap);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : tr('缓存预热失败', 'Cache warm-up failed');
+      setCacheNotice({ ok: false, message: msg });
+      onNotify?.(msg);
+    } finally {
+      setCacheBusy(null);
     }
   };
 
@@ -556,6 +710,475 @@ export function MetadataSettingsPanel({
           </div>
         </section>
       </div>
+
+      {/* Persistent Two-Tier Metadata & Poster Cache Section */}
+      <section className="glass-panel rounded-2xl p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500/12 border border-indigo-500/20 text-indigo-600 dark:text-indigo-400">
+              <Database className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-base font-semibold text-slate-900">
+                  {tr(
+                    '双层持久化元数据与海报缓存',
+                    'Two-Tier Persistent Metadata & Poster Cache'
+                  )}
+                </h3>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium border ${
+                    (draft.cacheEnabled ?? true)
+                      ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-slate-900/10 bg-slate-900/[0.04] text-slate-500'
+                  }`}
+                >
+                  {(draft.cacheEnabled ?? true)
+                    ? cacheStats?.persistent
+                      ? tr('L1 内存 + L2 磁盘已启用', 'L1 RAM + L2 Disk Active')
+                      : tr('L1 内存缓存已启用', 'L1 RAM Cache Active')
+                    : tr('缓存已停用', 'Cache Disabled')}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-500 leading-relaxed max-w-3xl">
+                {tr(
+                  '自动将 TMDB/豆瓣检索结果、分季分集详情与海报/背景图持久化至本地磁盘并配合 LRU 热内存加速；容器或服务重启后依然即时命中，显著降低上游频控风险。',
+                  'Persists TMDB/Douban searches, series/episode guides, and posters on disk with an LRU memory tier so restarts remain instant and resilient against upstream rate limits.'
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={cacheBusy !== null}
+              onClick={() => void handleRefreshCacheStats()}
+              className="glass-control inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${cacheBusy === 'refresh' ? 'animate-spin' : ''}`}
+              />
+              {tr('刷新统计', 'Refresh Stats')}
+            </button>
+            {isAdmin && (
+              <button
+                type="submit"
+                disabled={saving}
+                className="glass-cta inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {saving ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                {tr('保存缓存策略', 'Save Cache Policy')}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Policy Settings Row */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 pt-2 border-t border-slate-900/10">
+          <div className="flex items-end">
+            <label className="flex items-start gap-2.5 rounded-xl border border-slate-900/10 bg-white/55 dark:bg-white/[0.03] px-3.5 py-2.5 text-xs text-slate-700 cursor-pointer w-full">
+              <input
+                type="checkbox"
+                disabled={!isAdmin}
+                checked={draft.cacheEnabled ?? true}
+                onChange={(e) =>
+                  setDraft({ ...draft, cacheEnabled: e.target.checked })
+                }
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-indigo-600"
+              />
+              <span className="min-w-0">
+                <span className="font-semibold text-slate-900 block">
+                  {tr('开启元数据与图片缓存', 'Enable Metadata & Image Cache')}
+                </span>
+                <span className="block text-[11px] text-slate-500 mt-0.5">
+                  {tr(
+                    '包含单飞请求去重与跨重启磁盘持久化',
+                    'Includes singleflight deduplication & disk persistence'
+                  )}
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <label className="block text-xs">
+            <span className="text-slate-600 font-medium">
+              {tr('详情元数据有效期（小时）', 'Detail Metadata TTL (hours)')}
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={720}
+              disabled={!isAdmin}
+              value={draft.cacheTtlHours ?? 24}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  cacheTtlHours: Math.max(
+                    1,
+                    Math.min(720, Number(e.target.value) || 24)
+                  ),
+                })
+              }
+              className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"
+            />
+            <span className="mt-1 block text-[11px] text-slate-400">
+              {tr('搜索自动取 ≤1 小时，榜单 ≤2 小时', 'Search capped at 1h, trending at 2h')}
+            </span>
+          </label>
+
+          <label className="block text-xs">
+            <span className="text-slate-600 font-medium">
+              {tr('海报与剧照有效期（天）', 'Poster & Still TTL (days)')}
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={365}
+              disabled={!isAdmin}
+              value={draft.imageCacheTtlDays ?? 7}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  imageCacheTtlDays: Math.max(
+                    1,
+                    Math.min(365, Number(e.target.value) || 7)
+                  ),
+                })
+              }
+              className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"
+            />
+            <span className="mt-1 block text-[11px] text-slate-400">
+              {tr('同步应用浏览器 ETag 强缓存协商', 'Also sets browser ETag & Cache-Control')}
+            </span>
+          </label>
+
+          <label className="block text-xs">
+            <span className="text-slate-600 font-medium">
+              {tr('磁盘缓存配额上限（MB）', 'Disk Quota Limit (MB)')}
+            </span>
+            <input
+              type="number"
+              min={32}
+              max={10240}
+              step={32}
+              disabled={!isAdmin}
+              value={draft.cacheMaxSizeMb ?? 512}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  cacheMaxSizeMb: Math.max(
+                    32,
+                    Math.min(10240, Number(e.target.value) || 512)
+                  ),
+                })
+              }
+              className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"
+            />
+            <span className="mt-1 block text-[11px] text-slate-400">
+              {tr('超额时自动按 LRU 淘汰最久未访问条目', 'Auto-evicts oldest LRU entries when full')}
+            </span>
+          </label>
+        </div>
+
+        {/* Live Telemetry Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="rounded-xl border border-slate-900/8 bg-white/55 dark:bg-white/[0.03] p-3.5 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <span className="inline-flex items-center gap-1 font-medium">
+                <Sparkles className="h-3.5 w-3.5 text-sky-500" />
+                {tr('元数据条目', 'Metadata Entries')}
+              </span>
+              <span className="font-mono text-slate-400">
+                {formatBytes(cacheStats?.dataSizeBytes)}
+              </span>
+            </div>
+            <p className="text-xl font-bold font-mono text-slate-900 tabular-nums">
+              {cacheStats?.dataEntries ?? 0}
+            </p>
+            <p className="text-[11px] text-slate-500 truncate">
+              TMDB {cacheStats?.tmdbDataEntries ?? 0} ·{' '}
+              {tr('豆瓣', 'Douban')} {cacheStats?.doubanDataEntries ?? 0} ·{' '}
+              {tr('融合', 'Hybrid')} {cacheStats?.hybridDataEntries ?? 0}
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-900/8 bg-white/55 dark:bg-white/[0.03] p-3.5 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <span className="inline-flex items-center gap-1 font-medium">
+                <ImageIcon className="h-3.5 w-3.5 text-emerald-500" />
+                {tr('海报与剧照', 'Cached Images')}
+              </span>
+              <span className="font-mono text-slate-400">
+                {formatBytes(cacheStats?.imageSizeBytes)}
+              </span>
+            </div>
+            <p className="text-xl font-bold font-mono text-slate-900 tabular-nums">
+              {cacheStats?.imageEntries ?? 0}
+            </p>
+            <p className="text-[11px] text-slate-500 truncate">
+              {tr('L1 热内存', 'L1 RAM')}: {cacheStats?.memoryImageEntries ?? 0}{' '}
+              ({formatBytes(cacheStats?.memoryImageBytes)})
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-900/8 bg-white/55 dark:bg-white/[0.03] p-3.5 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <span className="inline-flex items-center gap-1 font-medium">
+                <Zap className="h-3.5 w-3.5 text-amber-500" />
+                {tr('缓存命中率', 'Hit Rate')}
+              </span>
+              <span className="font-mono text-slate-400">
+                {(cacheStats?.hits ?? 0) + (cacheStats?.misses ?? 0)}{' '}
+                {tr('次请求', 'req')}
+              </span>
+            </div>
+            <p className="text-xl font-bold font-mono text-slate-900 tabular-nums">
+              {(cacheStats?.hitRatePercent ?? 0).toFixed(1)}%
+            </p>
+            <p className="text-[11px] text-slate-500 truncate">
+              {tr('内存', 'RAM')} {cacheStats?.memoryHits ?? 0} ·{' '}
+              {tr('磁盘', 'Disk')} {cacheStats?.diskHits ?? 0} ·{' '}
+              {tr('回源', 'Miss')} {cacheStats?.misses ?? 0}
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-900/8 bg-white/55 dark:bg-white/[0.03] p-3.5 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <span className="inline-flex items-center gap-1 font-medium">
+                <HardDrive className="h-3.5 w-3.5 text-indigo-500" />
+                {tr('磁盘配额占用', 'Disk Quota Usage')}
+              </span>
+              <span className="font-mono text-slate-400">
+                {cacheStats?.maxSizeMb ?? draft.cacheMaxSizeMb ?? 512} MB
+              </span>
+            </div>
+            <p className="text-xl font-bold font-mono text-slate-900 tabular-nums">
+              {formatBytes(cacheStats?.totalSizeBytes)}
+            </p>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-900/10">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-sky-500 to-indigo-500 transition-all"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    ((cacheStats?.totalSizeBytes ?? 0) /
+                      Math.max(
+                        1,
+                        (cacheStats?.maxSizeMb ?? draft.cacheMaxSizeMb ?? 512) *
+                          1024 *
+                          1024
+                      )) *
+                      100
+                  ).toFixed(1)}%`,
+                }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Directory & Timestamp Metadata */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
+            {cacheStats?.cacheDir && (
+              <span className="font-mono truncate max-w-full" title={cacheStats.cacheDir}>
+                {tr('缓存目录', 'Cache Dir')}: {cacheStats.cacheDir}
+              </span>
+            )}
+            {cacheStats?.lastWarmedAt && (
+              <span>
+                {tr('最近预热', 'Last Warmed')}: {cacheStats.lastWarmedAt}
+              </span>
+            )}
+            {cacheStats?.lastPrunedAt && (
+              <span>
+                {tr('最近清理', 'Last Pruned')}: {cacheStats.lastPrunedAt}
+              </span>
+            )}
+          </div>
+
+          {(cacheStats?.recentEntries?.length ?? 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowRecentEntries((v) => !v)}
+              className="inline-flex items-center gap-1 font-medium text-sky-700 hover:text-sky-800 dark:text-sky-300"
+            >
+              {showRecentEntries ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+              {showRecentEntries
+                ? tr('收起最近缓存条目', 'Hide Recent Entries')
+                : tr(
+                    `查看最近缓存条目 (${cacheStats?.recentEntries?.length ?? 0})`,
+                    `Inspect Recent Entries (${cacheStats?.recentEntries?.length ?? 0})`
+                  )}
+            </button>
+          )}
+        </div>
+
+        {/* Action Bar */}
+        {canEdit && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-900/10 pt-4">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={cacheBusy !== null}
+                onClick={() => void handleWarmCache()}
+                className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-sky-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50"
+              >
+                {cacheBusy === 'warm' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Flame className="h-3.5 w-3.5 text-amber-500" />
+                )}
+                {cacheBusy === 'warm'
+                  ? tr('正在预热媒体库缓存...', 'Warming library cache...')
+                  : tr('预热媒体库海报与元数据', 'Warm Library Cache')}
+              </button>
+
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={warmIncludeStills}
+                  onChange={(e) => setWarmIncludeStills(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 accent-sky-600"
+                />
+                {tr('含分集剧照', 'Include episode stills')}
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={cacheBusy !== null}
+                onClick={() => void handlePruneCache()}
+                className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50"
+              >
+                {cacheBusy === 'prune' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                {tr('清理过期条目', 'Prune Expired')}
+              </button>
+
+              <button
+                type="button"
+                disabled={cacheBusy !== null}
+                onClick={() => void handleClearCache('data')}
+                className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50"
+              >
+                {cacheBusy === 'clear-data' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                {tr('清空元数据', 'Clear Metadata')}
+              </button>
+
+              <button
+                type="button"
+                disabled={cacheBusy !== null}
+                onClick={() => void handleClearCache('images')}
+                className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50"
+              >
+                {cacheBusy === 'clear-images' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                {tr('清空海报缓存', 'Clear Images')}
+              </button>
+
+              <button
+                type="button"
+                disabled={cacheBusy !== null}
+                onClick={() => void handleClearCache('all')}
+                className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-500/15 disabled:opacity-50"
+              >
+                {cacheBusy === 'clear-all' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                {tr('全部清空', 'Clear All')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {cacheNotice && (
+          <div
+            className={`flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+              cacheNotice.ok
+                ? 'border-emerald-200 bg-emerald-50/80 dark:border-emerald-500/30 dark:bg-emerald-500/12 text-emerald-900 dark:text-emerald-200'
+                : 'border-amber-200 bg-amber-50/85 dark:border-amber-500/30 dark:bg-amber-500/12 text-amber-900 dark:text-amber-200'
+            }`}
+          >
+            {cacheNotice.ok ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-600" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
+            )}
+            <span className="leading-relaxed">{cacheNotice.message}</span>
+          </div>
+        )}
+
+        {showRecentEntries && (cacheStats?.recentEntries?.length ?? 0) > 0 && (
+          <div className="overflow-x-auto rounded-xl border border-slate-900/10 bg-white/50 dark:bg-white/[0.02]">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-900/10 text-[11px] text-slate-500">
+                <tr>
+                  <th className="px-3 py-2 font-medium">{tr('类型', 'Type')}</th>
+                  <th className="px-3 py-2 font-medium">{tr('词条 / 资源', 'Entry')}</th>
+                  <th className="px-3 py-2 font-medium">{tr('大小', 'Size')}</th>
+                  <th className="px-3 py-2 font-medium">{tr('层级', 'Tier')}</th>
+                  <th className="px-3 py-2 font-medium">{tr('过期时间', 'Expires')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-900/6">
+                {cacheStats?.recentEntries?.map((ent) => (
+                  <tr key={`${ent.kind}-${ent.key}`} className="hover:bg-slate-900/[0.02]">
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      <span className="rounded-md bg-slate-900/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-700">
+                        {ent.source} · {ent.category}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 max-w-[280px] truncate text-slate-800" title={ent.label}>
+                      {ent.label}
+                    </td>
+                    <td className="px-3 py-2 whitespace-nowrap font-mono text-slate-500">
+                      {ent.sizeBytes > 0 ? formatBytes(ent.sizeBytes) : '—'}
+                    </td>
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          ent.inMemory
+                            ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                        }`}
+                      >
+                        {ent.inMemory
+                          ? tr('内存 + 磁盘', 'RAM + Disk')
+                          : tr('磁盘持久化', 'Disk')}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 whitespace-nowrap font-mono text-[11px] text-slate-500">
+                      {ent.expiresAt}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </form>
   );
 }

@@ -186,13 +186,20 @@ func NewService(st store.Store, hub *sse.Hub) (*Service, error) {
 	if loaded.Accounts == nil {
 		loaded.Accounts = []model.UserAccount{}
 	}
+	var metaCacheDir string
+	if st != nil && strings.TrimSpace(st.Path()) != "" {
+		metaCacheDir = filepath.Join(filepath.Dir(st.Path()), "metadata-cache")
+	}
+	metaProv := metadata.NewProviderWithCacheDir(metaCacheDir)
+	metaProv.ApplyConfig(loaded.Workspace.Metadata)
+
 	svc := &Service{
 		autoTaskInFlight: make(map[string]bool),
 		taskLastRun:      make(map[string]time.Time),
 		schedNotify:      make(chan struct{}, 1),
 		store:            st,
 		hub:              hub,
-		meta:             metadata.NewProvider(),
+		meta:             metaProv,
 		ai:               ai.NewClient(),
 		state:            loaded,
 		startedAt:        time.Now(),
@@ -1344,6 +1351,11 @@ func (s *Service) buildSystemStatusLocked() model.SystemStatus {
 	loc, _ := s.primaryLocationLocked()
 	tasksCopy := cloneNonNilSlice(s.state.Workspace.ScheduledTasks)
 	healthChecks := cloneNonNilSlice(ComputeHealthChecksWithStore(s.state.Workspace, s.store.Path()))
+	var cacheStats *model.MetadataCacheStats
+	if s.meta != nil {
+		st := s.meta.CacheStats(store.NormalizeMetadataConfig(s.state.Workspace.Metadata), false)
+		cacheStats = &st
+	}
 	return model.SystemStatus{
 		Version:        "2.4.0",
 		GoVersion:      runtime.Version(),
@@ -1354,6 +1366,7 @@ func (s *Service) buildSystemStatusLocked() model.SystemStatus {
 		ServerTime:     FormatLocalTimestamp(time.Now().In(loc)),
 		HealthChecks:   healthChecks,
 		ScheduledTasks: tasksCopy,
+		MetadataCache:  cacheStats,
 	}
 }
 
@@ -2304,6 +2317,10 @@ func (s *Service) hydrateLinkedSeriesBatch(seriesID string) map[string]model.Cat
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			ctx, cancel := context.WithTimeout(context.Background(), perTimeout)
+			if seriesID != "" {
+				// Explicit per-series refresh always bypasses read cache to pull latest air dates/episodes
+				ctx = metadata.WithBypassCache(ctx)
+			}
 			defer cancel()
 			if hydrated, hErr := s.meta.HydrateDetail(ctx, cfg, target.seed); hErr == nil && hydrated.Title != "" {
 				resMu.Lock()
@@ -5200,7 +5217,11 @@ func (s *Service) RunScheduledTask(taskID string) (string, error) {
 		s.mu.Unlock()
 		return "", err
 	}
+	metaSnap := store.NormalizeMetadataConfig(s.state.Workspace.Metadata)
 	s.mu.Unlock()
+	if taskID == "task-refresh-series" && s.meta != nil {
+		s.meta.PruneCache(metaSnap)
+	}
 	s.recordScheduledTaskRun(taskID, time.Now())
 	s.broadcastState("workspace_updated", map[string]any{"task": taskID, "result": result})
 	return result, nil

@@ -20,6 +20,10 @@ import type {
   ManualBindMode,
   ManualBindResponse,
   MediaNamingConfig,
+  MetadataCacheClearResult,
+  MetadataCachePruneResult,
+  MetadataCacheStats,
+  MetadataCacheWarmResult,
   MetadataConfig,
   MetadataSearchResponse,
   MonitorStrategy,
@@ -231,6 +235,14 @@ function normalizeSystemStatus(sys: SystemStatus): SystemStatus {
     ...sys,
     healthChecks: Array.isArray(sys.healthChecks) ? sys.healthChecks : [],
     scheduledTasks: Array.isArray(sys.scheduledTasks) ? sys.scheduledTasks : [],
+    metadataCache: sys.metadataCache
+      ? {
+          ...sys.metadataCache,
+          recentEntries: Array.isArray(sys.metadataCache.recentEntries)
+            ? sys.metadataCache.recentEntries
+            : [],
+        }
+      : undefined,
   };
 }
 
@@ -453,11 +465,13 @@ export const api = {
     q: string;
     source?: string;
     mediaType?: string;
+    refresh?: boolean;
   }) => {
     const qs = new URLSearchParams();
     qs.set('q', params.q);
     if (params.source) qs.set('source', params.source);
     if (params.mediaType) qs.set('mediaType', params.mediaType);
+    if (params.refresh) qs.set('refresh', 'true');
     return request<{ ok: boolean; result: MetadataSearchResponse }>(
       `/api/v3/metadata/search?${qs.toString()}`
     );
@@ -467,11 +481,13 @@ export const api = {
     source?: string;
     mediaType?: string;
     tag?: string;
+    refresh?: boolean;
   }) => {
     const qs = new URLSearchParams();
     if (params?.source) qs.set('source', params.source);
     if (params?.mediaType) qs.set('mediaType', params.mediaType);
     if (params?.tag) qs.set('tag', params.tag);
+    if (params?.refresh) qs.set('refresh', 'true');
     const query = qs.toString();
     return request<{ ok: boolean; result: MetadataSearchResponse }>(
       `/api/v3/metadata/trending${query ? `?${query}` : ''}`
@@ -483,16 +499,52 @@ export const api = {
     mediaType?: string;
     tmdbId?: number;
     doubanId?: string;
+    refresh?: boolean;
   }) => {
     const qs = new URLSearchParams();
     if (params.source) qs.set('source', params.source);
     if (params.mediaType) qs.set('mediaType', params.mediaType);
     if (params.tmdbId) qs.set('tmdbId', String(params.tmdbId));
     if (params.doubanId) qs.set('doubanId', params.doubanId);
+    if (params.refresh) qs.set('refresh', 'true');
     return request<{ ok: boolean; item: CatalogSeriesItem }>(
       `/api/v3/metadata/detail?${qs.toString()}`
     );
   },
+
+  getMetadataCacheStats: (entries = true) =>
+    request<{ ok: boolean; stats: MetadataCacheStats }>(
+      `/api/v3/metadata/cache?entries=${entries ? 'true' : 'false'}`
+    ),
+
+  clearMetadataCache: (scope: 'all' | 'data' | 'images' = 'all') =>
+    request<{
+      ok: boolean;
+      result: MetadataCacheClearResult;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/metadata/cache/clear', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    }),
+
+  pruneMetadataCache: () =>
+    request<{
+      ok: boolean;
+      result: MetadataCachePruneResult;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/metadata/cache/prune', {
+      method: 'POST',
+    }),
+
+  warmMetadataCache: (includeStills = false) =>
+    request<{
+      ok: boolean;
+      result: MetadataCacheWarmResult;
+      bootstrap: BootstrapPayload;
+    }>('/api/v3/metadata/cache/warm', {
+      method: 'POST',
+      body: JSON.stringify({ includeStills }),
+    }),
 
   matchSeriesMetadata: (
     seriesId: string,

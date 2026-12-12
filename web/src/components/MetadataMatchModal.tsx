@@ -7,6 +7,7 @@ import {
   Globe,
   Link2,
   Loader2,
+  RefreshCw,
   Search,
   Sparkles,
   Star,
@@ -41,13 +42,14 @@ export function MetadataMatchModal({
   );
   const [results, setResults] = useState<CatalogSeriesItem[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [cacheHit, setCacheHit] = useState(false);
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<CatalogSeriesItem | null>(null);
   const [overwriteTitle, setOverwriteTitle] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  const runSearch = async (q: string, src: string) => {
+  const runSearch = async (q: string, src: string, refresh = false) => {
     const clean = q.trim();
     if (!clean) return;
     setLoading(true);
@@ -57,9 +59,11 @@ export function MetadataMatchModal({
         q: clean,
         source: src,
         mediaType: series.mediaType || 'all',
+        refresh,
       });
       const items = res.result.items ?? [];
       setResults(items);
+      setCacheHit(Boolean(res.result.cacheHit));
       setWarnings(res.result.warnings ?? []);
       if (items.length > 0) {
         setSelected(items[0]);
@@ -174,6 +178,22 @@ export function MetadataMatchModal({
                   <Search className="h-3.5 w-3.5" />
                 )}
                 在线检索
+              </button>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void runSearch(query, source, true)}
+                title="绕过本地缓存强制实时检索最新数据"
+                className={`glass-control inline-flex items-center justify-center gap-1 rounded-xl px-3 py-2 text-xs font-medium whitespace-nowrap ${
+                  cacheHit
+                    ? 'text-emerald-700 dark:text-emerald-300'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
+                />
+                {cacheHit ? '缓存 · 刷新' : '实时刷新'}
               </button>
             </div>
 

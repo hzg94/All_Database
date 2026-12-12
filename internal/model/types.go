@@ -100,6 +100,85 @@ type MetadataConfig struct {
 	PreferSource        MetadataSource `json:"preferSource"`
 	EnableImageProxy    bool           `json:"enableImageProxy"`
 	HttpProxy           string         `json:"httpProxy,omitempty"`
+	CacheEnabled        *bool          `json:"cacheEnabled,omitempty"`
+	CacheTTLHours       int            `json:"cacheTtlHours,omitempty"`
+	ImageCacheTTLDays   int            `json:"imageCacheTtlDays,omitempty"`
+	CacheMaxSizeMB      int            `json:"cacheMaxSizeMb,omitempty"`
+}
+
+// MetadataCacheEntryInfo describes a single cached metadata payload or image artifact.
+type MetadataCacheEntryInfo struct {
+	Key        string `json:"key"`
+	Kind       string `json:"kind"`     // "data" | "image"
+	Category   string `json:"category"` // "search" | "trending" | "detail" | "imdb" | "hydrate" | "image"
+	Source     string `json:"source"`   // "tmdb" | "douban" | "hybrid" | "image"
+	Label      string `json:"label"`
+	SizeBytes  int64  `json:"sizeBytes"`
+	CreatedAt  string `json:"createdAt"`
+	ExpiresAt  string `json:"expiresAt"`
+	LastAccess string `json:"lastAccess"`
+	InMemory   bool   `json:"inMemory"`
+	Expired    bool   `json:"expired"`
+}
+
+// MetadataCacheStats summarizes L1 memory + L2 persistent disk metadata and poster cache usage.
+type MetadataCacheStats struct {
+	Enabled            bool                     `json:"enabled"`
+	Persistent         bool                     `json:"persistent"`
+	CacheDir           string                   `json:"cacheDir,omitempty"`
+	TTLHours           int                      `json:"ttlHours"`
+	ImageTTLDays       int                      `json:"imageTtlDays"`
+	MaxSizeMB          int                      `json:"maxSizeMb"`
+	DataEntries        int                      `json:"dataEntries"`
+	ImageEntries       int                      `json:"imageEntries"`
+	MemoryDataEntries  int                      `json:"memoryDataEntries"`
+	MemoryImageEntries int                      `json:"memoryImageEntries"`
+	MemoryImageBytes   int64                    `json:"memoryImageBytes"`
+	DataSizeBytes      int64                    `json:"dataSizeBytes"`
+	ImageSizeBytes     int64                    `json:"imageSizeBytes"`
+	TotalSizeBytes     int64                    `json:"totalSizeBytes"`
+	ExpiredEntries     int                      `json:"expiredEntries"`
+	TmdbDataEntries    int                      `json:"tmdbDataEntries"`
+	DoubanDataEntries  int                      `json:"doubanDataEntries"`
+	HybridDataEntries  int                      `json:"hybridDataEntries"`
+	Hits               int64                    `json:"hits"`
+	MemoryHits         int64                    `json:"memoryHits"`
+	DiskHits           int64                    `json:"diskHits"`
+	Misses             int64                    `json:"misses"`
+	HitRatePercent     float64                  `json:"hitRatePercent"`
+	LastWarmedAt       string                   `json:"lastWarmedAt,omitempty"`
+	LastPrunedAt       string                   `json:"lastPrunedAt,omitempty"`
+	LastClearedAt      string                   `json:"lastClearedAt,omitempty"`
+	RecentEntries      []MetadataCacheEntryInfo `json:"recentEntries,omitempty"`
+}
+
+// MetadataCacheClearResult reports entries removed and bytes freed by a manual cache clear.
+type MetadataCacheClearResult struct {
+	Scope          string             `json:"scope"` // "all" | "data" | "images"
+	RemovedEntries int                `json:"removedEntries"`
+	FreedBytes     int64              `json:"freedBytes"`
+	Message        string             `json:"message"`
+	Stats          MetadataCacheStats `json:"stats"`
+}
+
+// MetadataCachePruneResult reports expired or quota-evicted entries cleaned from cache.
+type MetadataCachePruneResult struct {
+	RemovedExpired int                `json:"removedExpired"`
+	EvictedForCap  int                `json:"evictedForCap"`
+	FreedBytes     int64              `json:"freedBytes"`
+	Message        string             `json:"message"`
+	Stats          MetadataCacheStats `json:"stats"`
+}
+
+// MetadataCacheWarmResult reports metadata and poster pre-warming progress for library series.
+type MetadataCacheWarmResult struct {
+	TotalSeries    int                `json:"totalSeries"`
+	MetadataWarmed int                `json:"metadataWarmed"`
+	ImagesWarmed   int                `json:"imagesWarmed"`
+	FailedCount    int                `json:"failedCount"`
+	DurationMs     int                `json:"durationMs"`
+	Message        string             `json:"message"`
+	Stats          MetadataCacheStats `json:"stats"`
 }
 
 type Episode struct {
@@ -520,6 +599,7 @@ type SystemStatus struct {
 	ServerTime     string              `json:"serverTime"`
 	HealthChecks   []HealthCheckItem   `json:"healthChecks"`
 	ScheduledTasks []ScheduledTaskInfo `json:"scheduledTasks"`
+	MetadataCache  *MetadataCacheStats `json:"metadataCache,omitempty"`
 }
 
 type UserRole string

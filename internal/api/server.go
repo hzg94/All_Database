@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"jumai/internal/engine"
+	"jumai/internal/metadata"
 	"jumai/internal/model"
 	"jumai/internal/sse"
 )
@@ -744,24 +745,40 @@ func (s *Server) registerRoutes() {
 		})
 	}))
 
-	// TMDB & Douban Metadata Search, Trending, Detail & Allowlisted Anti-Hotlink Image Proxy
+	// TMDB & Douban Metadata Search, Trending, Detail, Cache Control & Allowlisted Anti-Hotlink Image Proxy
 	s.mux.HandleFunc("GET /api/v3/metadata/image", func(w http.ResponseWriter, r *http.Request) {
 		rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
-		data, contentType, err := s.svc.ProxyMetadataImage(r.Context(), rawURL)
+		res, err := s.svc.ProxyMetadataImageEx(r.Context(), rawURL)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		if res.ETag != "" {
+			w.Header().Set("ETag", res.ETag)
+		}
+		if res.CacheStatus != "" {
+			w.Header().Set("X-Jumai-Cache", res.CacheStatus)
+		}
+		cacheStats := s.svc.GetMetadataCacheStats(false)
+		maxAgeSec := max(3600, cacheStats.ImageTTLDays*86400)
+		w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", maxAgeSec))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if res.ETag != "" && etagMatches(r.Header.Get("If-None-Match"), res.ETag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", res.ContentType)
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		_, _ = w.Write(res.Data)
 	})
 
 	s.mux.HandleFunc("GET /api/v3/metadata/search", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		res, err := s.svc.SearchMetadata(r.Context(), q.Get("q"), q.Get("source"), q.Get("mediaType"))
+		ctx := r.Context()
+		if refreshFlag, _ := parseOptionalBoolQuery(r, "refresh"); refreshFlag != nil && *refreshFlag {
+			ctx = metadata.WithBypassCache(ctx)
+		}
+		res, err := s.svc.SearchMetadata(ctx, q.Get("q"), q.Get("source"), q.Get("mediaType"))
 		if err != nil {
 			writeError(w, err)
 			return
@@ -774,7 +791,11 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/v3/metadata/trending", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		res, err := s.svc.TrendingMetadata(r.Context(), q.Get("source"), q.Get("mediaType"), q.Get("tag"))
+		ctx := r.Context()
+		if refreshFlag, _ := parseOptionalBoolQuery(r, "refresh"); refreshFlag != nil && *refreshFlag {
+			ctx = metadata.WithBypassCache(ctx)
+		}
+		res, err := s.svc.TrendingMetadata(ctx, q.Get("source"), q.Get("mediaType"), q.Get("tag"))
 		if err != nil {
 			writeError(w, err)
 			return
@@ -787,8 +808,12 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/v3/metadata/detail", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		ctx := r.Context()
+		if refreshFlag, _ := parseOptionalBoolQuery(r, "refresh"); refreshFlag != nil && *refreshFlag {
+			ctx = metadata.WithBypassCache(ctx)
+		}
 		tmdbID, _ := strconv.Atoi(q.Get("tmdbId"))
-		item, err := s.svc.GetMetadataDetail(r.Context(), q.Get("source"), q.Get("mediaType"), tmdbID, q.Get("doubanId"))
+		item, err := s.svc.GetMetadataDetail(ctx, q.Get("source"), q.Get("mediaType"), tmdbID, q.Get("doubanId"))
 		if err != nil {
 			writeError(w, err)
 			return
@@ -796,6 +821,69 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":   true,
 			"item": item,
+		})
+	}))
+
+	s.mux.HandleFunc("GET /api/v3/metadata/cache", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
+		includeEntries := true
+		if flagVal, err := parseOptionalBoolQuery(r, "entries"); err != nil {
+			writeError(w, err)
+			return
+		} else if flagVal != nil {
+			includeEntries = *flagVal
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"stats": s.svc.GetMetadataCacheStats(includeEntries),
+		})
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/metadata/cache/clear", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Scope string `json:"scope,omitempty"`
+		}
+		if err := decodeOptionalJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		res, err := s.svc.ClearMetadataCache(req.Scope)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"result":    res,
+			"bootstrap": s.svc.GetBootstrapPayload(),
+		})
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/metadata/cache/prune", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		res := s.svc.PruneMetadataCache()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"result":    res,
+			"bootstrap": s.svc.GetBootstrapPayload(),
+		})
+	}))
+
+	s.mux.HandleFunc("POST /api/v3/metadata/cache/warm", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			IncludeStills bool `json:"includeStills,omitempty"`
+		}
+		if err := decodeOptionalJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		res, err := s.svc.WarmMetadataCache(r.Context(), req.IncludeStills)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"result":    res,
+			"bootstrap": s.svc.GetBootstrapPayload(),
 		})
 	}))
 
@@ -2006,4 +2094,22 @@ func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("Jumai Go API Server is running. Build frontend in ./web to serve UI."))
+}
+
+func etagMatches(headerVal, currentETag string) bool {
+	if strings.TrimSpace(headerVal) == "" || currentETag == "" {
+		return false
+	}
+	normCurrent := strings.TrimPrefix(strings.TrimSpace(currentETag), "W/")
+	for _, part := range strings.Split(headerVal, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" {
+			return true
+		}
+		cand = strings.TrimPrefix(cand, "W/")
+		if cand == normCurrent {
+			return true
+		}
+	}
+	return false
 }

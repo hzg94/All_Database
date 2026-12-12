@@ -16,6 +16,11 @@ import (
 )
 
 func (p *Provider) TrendingDouban(ctx context.Context, cfg model.MetadataConfig, mediaType string, tag string) ([]model.CatalogSeriesItem, error) {
+	items, _, err := p.trendingDoubanWithHit(ctx, cfg, mediaType, tag)
+	return items, err
+}
+
+func (p *Provider) trendingDoubanWithHit(ctx context.Context, cfg model.MetadataConfig, mediaType string, tag string) ([]model.CatalogSeriesItem, bool, error) {
 	mType := strings.ToLower(strings.TrimSpace(mediaType))
 	if mType != "movie" {
 		mType = "tv"
@@ -25,303 +30,308 @@ func (p *Provider) TrendingDouban(ctx context.Context, cfg model.MetadataConfig,
 		cleanTag = "热门"
 	}
 
-	cacheKey := fmt.Sprintf("douban:trending:%s:%s", mType, cleanTag)
-	if cached, ok := p.getCached(cacheKey); ok {
-		return cached.([]model.CatalogSeriesItem), nil
-	}
-
-	base := strings.TrimRight(strings.TrimSpace(cfg.DoubanBaseURL), "/")
-	if base == "" {
-		return nil, fmt.Errorf("未配置豆瓣服务地址")
-	}
-
-	client := buildHTTPClient(cfg, 10*time.Second)
-	endpoint := fmt.Sprintf(
-		"%s/j/search_subjects?type=%s&tag=%s&sort=recommend&page_limit=18&page_start=0",
-		base,
-		url.QueryEscape(mType),
-		url.QueryEscape(cleanTag),
-	)
-
-	var payload struct {
-		Subjects []struct {
-			ID           string `json:"id"`
-			Title        string `json:"title"`
-			Rate         string `json:"rate"`
-			Cover        string `json:"cover"`
-			EpisodesInfo string `json:"episodes_info"`
-			IsNew        bool   `json:"is_new"`
-		} `json:"subjects"`
-	}
-	if err := fetchJSONEndpoint(ctx, client, endpoint, base, &payload); err != nil {
-		return nil, err
-	}
-
-	isAnimeTag := strings.Contains(cleanTag, "动画") || strings.Contains(cleanTag, "番")
-	items := make([]model.CatalogSeriesItem, 0, len(payload.Subjects))
-	nowYear := time.Now().Year()
-
-	for _, sub := range payload.Subjects {
-		id := strings.TrimSpace(sub.ID)
-		title := strings.TrimSpace(sub.Title)
-		if id == "" || title == "" {
-			continue
-		}
-		rate, _ := strconv.ParseFloat(strings.TrimSpace(sub.Rate), 64)
-		rate = math.Round(rate*10) / 10
-
-		sType := model.SeriesStandard
-		runtime := 45
-		genres := []string{cleanTag}
-		if isAnimeTag {
-			sType = model.SeriesAnime
-			runtime = 24
-			genres = []string{"动画", cleanTag}
-		} else if mType == "movie" {
-			runtime = 115
-			genres = []string{"电影", cleanTag}
+	cacheKey := fmt.Sprintf("douban:trending:%s:%s:%s", cfg.DoubanBaseURL, mType, cleanTag)
+	return cachedFetch(ctx, p, cfg, cacheKey, dataFetchMeta{
+		Category: "trending",
+		Source:   "douban",
+		Label:    fmt.Sprintf("豆瓣榜单 · %s (%s)", cleanTag, mType),
+	}, cacheTrendingTTL(cfg), p.listFlights, func(runCtx context.Context) ([]model.CatalogSeriesItem, error) {
+		base := strings.TrimRight(strings.TrimSpace(cfg.DoubanBaseURL), "/")
+		if base == "" {
+			return nil, fmt.Errorf("未配置豆瓣服务地址")
 		}
 
-		epsPerSeason := 12
-		if mType == "movie" {
-			epsPerSeason = 1
-		} else if digits := takeLeadingDigits(sub.EpisodesInfo); digits != "" {
-			if n, err := strconv.Atoi(digits); err == nil && n > 0 {
-				epsPerSeason = minIntLocal(n, 36)
+		client := buildHTTPClient(cfg, 10*time.Second)
+		endpoint := fmt.Sprintf(
+			"%s/j/search_subjects?type=%s&tag=%s&sort=recommend&page_limit=18&page_start=0",
+			base,
+			url.QueryEscape(mType),
+			url.QueryEscape(cleanTag),
+		)
+
+		var payload struct {
+			Subjects []struct {
+				ID           string `json:"id"`
+				Title        string `json:"title"`
+				Rate         string `json:"rate"`
+				Cover        string `json:"cover"`
+				EpisodesInfo string `json:"episodes_info"`
+				IsNew        bool   `json:"is_new"`
+			} `json:"subjects"`
+		}
+		if err := fetchJSONEndpoint(runCtx, client, endpoint, base, &payload); err != nil {
+			return nil, err
+		}
+
+		isAnimeTag := strings.Contains(cleanTag, "动画") || strings.Contains(cleanTag, "番")
+		items := make([]model.CatalogSeriesItem, 0, len(payload.Subjects))
+		nowYear := time.Now().Year()
+
+		for _, sub := range payload.Subjects {
+			id := strings.TrimSpace(sub.ID)
+			title := strings.TrimSpace(sub.Title)
+			if id == "" || title == "" {
+				continue
 			}
+			rate, _ := strconv.ParseFloat(strings.TrimSpace(sub.Rate), 64)
+			rate = math.Round(rate*10) / 10
+
+			sType := model.SeriesStandard
+			runtime := 45
+			genres := []string{cleanTag}
+			if isAnimeTag {
+				sType = model.SeriesAnime
+				runtime = 24
+				genres = []string{"动画", cleanTag}
+			} else if mType == "movie" {
+				runtime = 115
+				genres = []string{"电影", cleanTag}
+			}
+
+			epsPerSeason := 12
+			if mType == "movie" {
+				epsPerSeason = 1
+			} else if digits := takeLeadingDigits(sub.EpisodesInfo); digits != "" {
+				if n, err := strconv.Atoi(digits); err == nil && n > 0 {
+					epsPerSeason = minIntLocal(n, 36)
+				}
+			}
+
+			overview := fmt.Sprintf("豆瓣「%s」榜单推荐作品", cleanTag)
+			if sub.EpisodesInfo != "" {
+				overview += " · " + sub.EpisodesInfo
+			}
+			if rate > 0 {
+				overview += fmt.Sprintf(" · 豆瓣评分 %.1f", rate)
+			}
+
+			items = append(items, model.CatalogSeriesItem{
+				CatalogID:         "douban-" + id,
+				Title:             title,
+				OriginalTitle:     title,
+				Year:              nowYear,
+				MediaType:         mType,
+				Source:            model.MetadataSourceDouban,
+				DoubanID:          id,
+				PosterURL:         normalizeDoubanPoster(sub.Cover),
+				Rating:            rate,
+				DoubanRating:      rate,
+				Network:           "豆瓣 · " + cleanTag,
+				Status:            model.SeriesContinuing,
+				SeriesType:        sType,
+				RuntimeMinutes:    runtime,
+				Genres:            genres,
+				Overview:          overview,
+				AccentHue:         pickAccentHue(sType, genres),
+				SeasonsCount:      maxInt(1, parseDoubanSeasonNumber(title)),
+				EpisodesPerSeason: epsPerSeason,
+			})
 		}
 
-		overview := fmt.Sprintf("豆瓣「%s」榜单推荐作品", cleanTag)
-		if sub.EpisodesInfo != "" {
-			overview += " · " + sub.EpisodesInfo
-		}
-		if rate > 0 {
-			overview += fmt.Sprintf(" · 豆瓣评分 %.1f", rate)
-		}
-
-		items = append(items, model.CatalogSeriesItem{
-			CatalogID:         "douban-" + id,
-			Title:             title,
-			OriginalTitle:     title,
-			Year:              nowYear,
-			MediaType:         mType,
-			Source:            model.MetadataSourceDouban,
-			DoubanID:          id,
-			PosterURL:         normalizeDoubanPoster(sub.Cover),
-			Rating:            rate,
-			DoubanRating:      rate,
-			Network:           "豆瓣 · " + cleanTag,
-			Status:            model.SeriesContinuing,
-			SeriesType:        sType,
-			RuntimeMinutes:    runtime,
-			Genres:            genres,
-			Overview:          overview,
-			AccentHue:         pickAccentHue(sType, genres),
-			SeasonsCount:      maxInt(1, parseDoubanSeasonNumber(title)),
-			EpisodesPerSeason: epsPerSeason,
-		})
-	}
-
-	p.setCached(cacheKey, items, 15*time.Minute)
-	return items, nil
+		return items, nil
+	})
 }
 
 func (p *Provider) GetDoubanDetail(ctx context.Context, cfg model.MetadataConfig, doubanID string) (model.CatalogSeriesItem, error) {
+	item, _, err := p.getDoubanDetailWithHit(ctx, cfg, doubanID)
+	return item, err
+}
+
+func (p *Provider) getDoubanDetailWithHit(ctx context.Context, cfg model.MetadataConfig, doubanID string) (model.CatalogSeriesItem, bool, error) {
 	cleanID := takeLeadingDigits(strings.TrimSpace(doubanID))
 	if cleanID == "" {
-		return model.CatalogSeriesItem{}, ErrMetadataNotFound
+		return model.CatalogSeriesItem{}, false, ErrMetadataNotFound
 	}
 
-	cacheKey := "douban:detail:" + cleanID
-	if cached, ok := p.getCached(cacheKey); ok {
-		return cached.(model.CatalogSeriesItem), nil
-	}
-
-	client := buildHTTPClient(cfg, 10*time.Second)
-	mobileBase := strings.TrimRight(strings.TrimSpace(cfg.DoubanMobileURL), "/")
-	base := strings.TrimRight(strings.TrimSpace(cfg.DoubanBaseURL), "/")
-	if mobileBase == "" {
-		return model.CatalogSeriesItem{}, fmt.Errorf("未配置豆瓣移动接口地址")
-	}
-
-	for _, kind := range []string{"tv", "movie"} {
-		endpoint := fmt.Sprintf("%s/%s/%s", mobileBase, kind, cleanID)
-		var d struct {
-			ID            string   `json:"id"`
-			Title         string   `json:"title"`
-			OriginalTitle string   `json:"original_title"`
-			Year          string   `json:"year"`
-			Intro         string   `json:"intro"`
-			Type          string   `json:"type"`
-			Subtype       string   `json:"subtype"`
-			Genres        []string `json:"genres"`
-			Countries     []string `json:"countries"`
-			Durations     []string `json:"durations"`
-			Pubdate       []string `json:"pubdate"`
-			EpisodesCount int      `json:"episodes_count"`
-			CoverURL      string   `json:"cover_url"`
-			IMDb          string   `json:"imdb"`
-			Pic           struct {
-				Large  string `json:"large"`
-				Normal string `json:"normal"`
-			} `json:"pic"`
-			Rating struct {
-				Value float64 `json:"value"`
-				Count int     `json:"count"`
-			} `json:"rating"`
-			Actors []struct {
-				Name string `json:"name"`
-			} `json:"actors"`
-			Directors []struct {
-				Name string `json:"name"`
-			} `json:"directors"`
-		}
-		if err := fetchJSONEndpoint(ctx, client, endpoint, base, &d); err != nil || strings.TrimSpace(d.Title) == "" {
-			continue
+	cacheKey := fmt.Sprintf("douban:detail:%s:%s:%s", cfg.DoubanBaseURL, cfg.DoubanMobileURL, cleanID)
+	return cachedFetch(ctx, p, cfg, cacheKey, dataFetchMeta{
+		Category: "detail",
+		Source:   "douban",
+		Label:    "豆瓣 #" + cleanID,
+	}, cacheDetailTTL(cfg), p.detailFlights, func(runCtx context.Context) (model.CatalogSeriesItem, error) {
+		client := buildHTTPClient(cfg, 10*time.Second)
+		mobileBase := strings.TrimRight(strings.TrimSpace(cfg.DoubanMobileURL), "/")
+		base := strings.TrimRight(strings.TrimSpace(cfg.DoubanBaseURL), "/")
+		if mobileBase == "" {
+			return model.CatalogSeriesItem{}, fmt.Errorf("未配置豆瓣移动接口地址")
 		}
 
-		mType := kind
-		if d.EpisodesCount > 1 || strings.EqualFold(d.Subtype, "tv") || strings.EqualFold(d.Type, "tv") {
-			mType = "tv"
-		} else if strings.EqualFold(d.Type, "movie") && d.EpisodesCount <= 1 {
-			mType = "movie"
-		}
-
-		year, _ := strconv.Atoi(strings.TrimSpace(d.Year))
-		if year <= 0 && len(d.Pubdate) > 0 {
-			year = parseYearPrefix(d.Pubdate[0])
-		}
-		if year <= 0 {
-			year = time.Now().Year()
-		}
-
-		origTitle := strings.TrimSpace(d.OriginalTitle)
-		if origTitle == "" {
-			origTitle = strings.TrimSpace(d.Title)
-		}
-
-		isAnime := false
-		for _, g := range d.Genres {
-			if strings.Contains(g, "动画") {
-				isAnime = true
+		for _, kind := range []string{"tv", "movie"} {
+			endpoint := fmt.Sprintf("%s/%s/%s", mobileBase, kind, cleanID)
+			var d struct {
+				ID            string   `json:"id"`
+				Title         string   `json:"title"`
+				OriginalTitle string   `json:"original_title"`
+				Year          string   `json:"year"`
+				Intro         string   `json:"intro"`
+				Type          string   `json:"type"`
+				Subtype       string   `json:"subtype"`
+				Genres        []string `json:"genres"`
+				Countries     []string `json:"countries"`
+				Durations     []string `json:"durations"`
+				Pubdate       []string `json:"pubdate"`
+				EpisodesCount int      `json:"episodes_count"`
+				CoverURL      string   `json:"cover_url"`
+				IMDb          string   `json:"imdb"`
+				Pic           struct {
+					Large  string `json:"large"`
+					Normal string `json:"normal"`
+				} `json:"pic"`
+				Rating struct {
+					Value float64 `json:"value"`
+					Count int     `json:"count"`
+				} `json:"rating"`
+				Actors []struct {
+					Name string `json:"name"`
+				} `json:"actors"`
+				Directors []struct {
+					Name string `json:"name"`
+				} `json:"directors"`
 			}
-		}
-		sType := model.SeriesStandard
-		if isAnime && mType == "tv" {
-			sType = model.SeriesAnime
-		}
-
-		runtime := 45
-		if mType == "movie" {
-			runtime = 115
-		} else if sType == model.SeriesAnime {
-			runtime = 24
-		}
-		if len(d.Durations) > 0 {
-			if mins := extractFirstInt(d.Durations[0]); mins > 0 {
-				runtime = mins
+			if err := fetchJSONEndpoint(runCtx, client, endpoint, base, &d); err != nil || strings.TrimSpace(d.Title) == "" {
+				continue
 			}
-		}
 
-		poster := d.Pic.Large
-		if poster == "" {
-			poster = d.Pic.Normal
-		}
-		if poster == "" {
-			poster = d.CoverURL
-		}
+			mType := kind
+			if d.EpisodesCount > 1 || strings.EqualFold(d.Subtype, "tv") || strings.EqualFold(d.Type, "tv") {
+				mType = "tv"
+			} else if strings.EqualFold(d.Type, "movie") && d.EpisodesCount <= 1 {
+				mType = "movie"
+			}
 
-		cast := make([]string, 0, 6)
-		for _, a := range d.Actors {
-			if strings.TrimSpace(a.Name) != "" {
-				cast = append(cast, strings.TrimSpace(a.Name))
+			year, _ := strconv.Atoi(strings.TrimSpace(d.Year))
+			if year <= 0 && len(d.Pubdate) > 0 {
+				year = parseYearPrefix(d.Pubdate[0])
 			}
-			if len(cast) >= 6 {
-				break
+			if year <= 0 {
+				year = time.Now().Year()
 			}
-		}
 
-		dirs := make([]string, 0, 3)
-		for _, dr := range d.Directors {
-			if strings.TrimSpace(dr.Name) != "" {
-				dirs = append(dirs, strings.TrimSpace(dr.Name))
+			origTitle := strings.TrimSpace(d.OriginalTitle)
+			if origTitle == "" {
+				origTitle = strings.TrimSpace(d.Title)
 			}
-			if len(dirs) >= 3 {
-				break
-			}
-		}
 
-		genres := d.Genres
-		if len(genres) == 0 {
+			isAnime := false
+			for _, g := range d.Genres {
+				if strings.Contains(g, "动画") {
+					isAnime = true
+				}
+			}
+			sType := model.SeriesStandard
+			if isAnime && mType == "tv" {
+				sType = model.SeriesAnime
+			}
+
+			runtime := 45
 			if mType == "movie" {
-				genres = []string{"电影"}
-			} else {
-				genres = []string{"剧情"}
+				runtime = 115
+			} else if sType == model.SeriesAnime {
+				runtime = 24
+			}
+			if len(d.Durations) > 0 {
+				if mins := extractFirstInt(d.Durations[0]); mins > 0 {
+					runtime = mins
+				}
+			}
+
+			poster := d.Pic.Large
+			if poster == "" {
+				poster = d.Pic.Normal
+			}
+			if poster == "" {
+				poster = d.CoverURL
+			}
+
+			cast := make([]string, 0, 6)
+			for _, a := range d.Actors {
+				if strings.TrimSpace(a.Name) != "" {
+					cast = append(cast, strings.TrimSpace(a.Name))
+				}
+				if len(cast) >= 6 {
+					break
+				}
+			}
+
+			dirs := make([]string, 0, 3)
+			for _, dr := range d.Directors {
+				if strings.TrimSpace(dr.Name) != "" {
+					dirs = append(dirs, strings.TrimSpace(dr.Name))
+				}
+				if len(dirs) >= 3 {
+					break
+				}
+			}
+
+			genres := d.Genres
+			if len(genres) == 0 {
+				if mType == "movie" {
+					genres = []string{"电影"}
+				} else {
+					genres = []string{"剧情"}
+				}
+			}
+
+			network := "豆瓣剧集"
+			if mType == "movie" {
+				network = "豆瓣电影"
+			} else if len(d.Countries) > 0 {
+				network = "豆瓣 · " + strings.Join(d.Countries, "/")
+			}
+
+			epsPerSeason := maxInt(1, d.EpisodesCount)
+			if mType == "movie" {
+				epsPerSeason = 1
+			} else if epsPerSeason <= 1 {
+				epsPerSeason = 12
+			}
+
+			rating := math.Round(d.Rating.Value*10) / 10
+			firstAir := ""
+			if len(d.Pubdate) > 0 && len(d.Pubdate[0]) >= 10 {
+				firstAir = d.Pubdate[0][:10]
+			}
+
+			seasons := buildDoubanFallbackSeasons(mType, strings.TrimSpace(d.Title), parseDoubanSeasonNumber(d.Title), epsPerSeason, firstAir)
+
+			return model.CatalogSeriesItem{
+				CatalogID:         "douban-" + cleanID,
+				Title:             strings.TrimSpace(d.Title),
+				OriginalTitle:     origTitle,
+				Year:              year,
+				MediaType:         mType,
+				Source:            model.MetadataSourceDouban,
+				DoubanID:          cleanID,
+				ImdbID:            strings.TrimSpace(d.IMDb),
+				PosterURL:         normalizeDoubanPoster(poster),
+				Rating:            rating,
+				DoubanRating:      rating,
+				VoteCount:         d.Rating.Count,
+				Cast:              cast,
+				Directors:         dirs,
+				OriginCountry:     strings.Join(d.Countries, "/"),
+				Network:           network,
+				Status:            model.SeriesContinuing,
+				SeriesType:        sType,
+				RuntimeMinutes:    runtime,
+				Genres:            genres,
+				Overview:          strings.TrimSpace(d.Intro),
+				AccentHue:         pickAccentHue(sType, genres),
+				SeasonsCount:      len(seasons),
+				EpisodesPerSeason: minIntLocal(epsPerSeason, 36),
+				Seasons:           seasons,
+			}, nil
+		}
+
+		// Fallback to standard Schema.org JSON-LD embedded in subject page
+		if base != "" {
+			if ldItem, err := p.fetchDoubanSubjectLD(runCtx, client, base, cleanID); err == nil && ldItem.Title != "" {
+				return ldItem, nil
 			}
 		}
 
-		network := "豆瓣剧集"
-		if mType == "movie" {
-			network = "豆瓣电影"
-		} else if len(d.Countries) > 0 {
-			network = "豆瓣 · " + strings.Join(d.Countries, "/")
-		}
-
-		epsPerSeason := maxInt(1, d.EpisodesCount)
-		if mType == "movie" {
-			epsPerSeason = 1
-		} else if epsPerSeason <= 1 {
-			epsPerSeason = 12
-		}
-
-		rating := math.Round(d.Rating.Value*10) / 10
-		firstAir := ""
-		if len(d.Pubdate) > 0 && len(d.Pubdate[0]) >= 10 {
-			firstAir = d.Pubdate[0][:10]
-		}
-
-		seasons := buildDoubanFallbackSeasons(mType, strings.TrimSpace(d.Title), parseDoubanSeasonNumber(d.Title), epsPerSeason, firstAir)
-
-		item := model.CatalogSeriesItem{
-			CatalogID:         "douban-" + cleanID,
-			Title:             strings.TrimSpace(d.Title),
-			OriginalTitle:     origTitle,
-			Year:              year,
-			MediaType:         mType,
-			Source:            model.MetadataSourceDouban,
-			DoubanID:          cleanID,
-			ImdbID:            strings.TrimSpace(d.IMDb),
-			PosterURL:         normalizeDoubanPoster(poster),
-			Rating:            rating,
-			DoubanRating:      rating,
-			VoteCount:         d.Rating.Count,
-			Cast:              cast,
-			Directors:         dirs,
-			OriginCountry:     strings.Join(d.Countries, "/"),
-			Network:           network,
-			Status:            model.SeriesContinuing,
-			SeriesType:        sType,
-			RuntimeMinutes:    runtime,
-			Genres:            genres,
-			Overview:          strings.TrimSpace(d.Intro),
-			AccentHue:         pickAccentHue(sType, genres),
-			SeasonsCount:      len(seasons),
-			EpisodesPerSeason: minIntLocal(epsPerSeason, 36),
-			Seasons:           seasons,
-		}
-		p.setCached(cacheKey, item, 25*time.Minute)
-		return item, nil
-	}
-
-	// Fallback to standard Schema.org JSON-LD embedded in subject page
-	if base != "" {
-		if ldItem, err := p.fetchDoubanSubjectLD(ctx, client, base, cleanID); err == nil && ldItem.Title != "" {
-			p.setCached(cacheKey, ldItem, 25*time.Minute)
-			return ldItem, nil
-		}
-	}
-
-	return model.CatalogSeriesItem{}, ErrMetadataNotFound
+		return model.CatalogSeriesItem{}, ErrMetadataNotFound
+	})
 }
 
 func (p *Provider) fetchDoubanSubjectLD(ctx context.Context, client *http.Client, base string, cleanID string) (model.CatalogSeriesItem, error) {
