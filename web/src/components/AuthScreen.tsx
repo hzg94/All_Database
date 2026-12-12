@@ -113,20 +113,22 @@ export function AuthScreen({
   };
 
   return (
-    <motion.div
-      key={isInitialized ? 'auth-login-screen' : 'auth-setup-screen'}
-      initial={{ opacity: 0, y: 16 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -12, scale: 0.99 }}
-      transition={{ type: 'spring', stiffness: 320, damping: 30, mass: 0.9 }}
-      className="relative z-10 min-h-screen flex flex-col items-center justify-center px-4 py-10 sm:px-8"
+    <div
+      className="relative z-10 min-h-screen min-h-[100dvh] w-full flex flex-col items-center px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))] sm:px-8 sm:py-10"
     >
-      <div className="fixed top-5 right-5 z-30 flex items-center gap-2">
+      <div className="w-full max-w-[460px] flex items-center justify-end gap-2 mb-4 md:mb-0 md:w-auto md:max-w-none md:fixed md:top-5 md:right-5 z-30">
         <LanguageSwitcher />
         <ThemeSwitcher />
       </div>
 
-      <div className="w-full max-w-[460px] space-y-6">
+      <motion.div
+        key={isInitialized ? 'auth-login-screen' : 'auth-setup-screen'}
+        initial={{ y: 12 }}
+        animate={{ y: 0 }}
+        exit={{ opacity: 0, y: -10, scale: 0.99 }}
+        transition={{ type: 'spring', stiffness: 320, damping: 30, mass: 0.9 }}
+        className="my-auto w-full max-w-[460px] space-y-5 sm:space-y-6"
+      >
         <div className="text-center space-y-1.5">
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
             {tr('剧脉', 'Jumai', '劇脈')}
@@ -215,7 +217,7 @@ export function AuthScreen({
                       if (error) setError('');
                     }}
                     placeholder={tr('输入用户名或电子邮箱', 'Enter username or email')}
-                    className="glass-control w-full rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                    className="glass-control w-full rounded-xl pl-10 pr-4 py-2.5 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                   />
                 </div>
               </div>
@@ -242,7 +244,7 @@ export function AuthScreen({
                       if (error) setError('');
                     }}
                     placeholder={tr('输入登录密码', 'Enter password')}
-                    className="glass-control w-full rounded-xl pl-10 pr-11 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                    className="glass-control w-full rounded-xl pl-10 pr-11 py-2.5 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                   />
                   <button
                     type="button"
@@ -293,7 +295,7 @@ export function AuthScreen({
                         '输入验证器 App 中的 6 位验证码',
                         '6-digit authenticator code'
                       )}
-                      className="glass-control w-full rounded-xl pl-10 pr-4 py-2.5 font-mono text-sm tracking-widest text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                      className="glass-control w-full rounded-xl pl-10 pr-4 py-2.5 font-mono text-base sm:text-sm tracking-widest text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                     />
                   </div>
                 </motion.div>
@@ -349,7 +351,7 @@ export function AuthScreen({
                         if (error) setError('');
                       }}
                       placeholder={tr('如 admin', 'e.g. admin')}
-                      className="glass-control w-full rounded-xl pl-9 pr-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                      className="glass-control w-full rounded-xl pl-9 pr-3 py-2 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                     />
                   </div>
                 </div>
@@ -369,7 +371,7 @@ export function AuthScreen({
                       if (error) setError('');
                     }}
                     placeholder={tr('如 林深', 'e.g. Alex')}
-                    className="glass-control w-full rounded-xl px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                    className="glass-control w-full rounded-xl px-3.5 py-2 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                   />
                 </div>
               </div>
@@ -396,7 +398,7 @@ export function AuthScreen({
                       if (error) setError('');
                     }}
                     placeholder="admin@jumai.local"
-                    className="glass-control w-full rounded-xl pl-10 pr-4 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                    className="glass-control w-full rounded-xl pl-10 pr-4 py-2 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                   />
                 </div>
               </div>
@@ -424,7 +426,7 @@ export function AuthScreen({
                         if (error) setError('');
                       }}
                       placeholder={tr('至少 6 位字符', 'Min 6 characters')}
-                      className="glass-control w-full rounded-xl pl-9 pr-9 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                      className="glass-control w-full rounded-xl pl-9 pr-9 py-2 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                     />
                     <button
                       type="button"
@@ -462,7 +464,7 @@ export function AuthScreen({
                       if (error) setError('');
                     }}
                     placeholder={tr('再次输入密码', 'Re-enter password')}
-                    className="glass-control w-full rounded-xl px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                    className="glass-control w-full rounded-xl px-3.5 py-2 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                   />
                 </div>
               </div>
@@ -497,7 +499,7 @@ export function AuthScreen({
             </form>
           )}
         </section>
-      </div>
-    </motion.div>
+      </motion.div>
+    </div>
   );
 }

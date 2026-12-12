@@ -82,7 +82,7 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
   useEffect(() => {
     if (!open) return;
 
-    const handlePointerDown = (e: MouseEvent) => {
+    const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (
         triggerRef.current?.contains(target) ||
@@ -102,13 +102,13 @@ export function ThemeSwitcher({ compact = false }: ThemeSwitcherProps) {
       }
     };
 
-    window.addEventListener('mousedown', handlePointerDown, true);
+    window.addEventListener('pointerdown', handlePointerDown, true);
     window.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('resize', updatePosition);
     window.addEventListener('scroll', updatePosition, true);
 
     return () => {
-      window.removeEventListener('mousedown', handlePointerDown, true);
+      window.removeEventListener('pointerdown', handlePointerDown, true);
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
