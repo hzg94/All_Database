@@ -256,7 +256,15 @@ function AppShell() {
         setIsInitialized(st.initialized);
         if (st.user) {
           setActiveUser(st.user);
-          await loadSessionWorkspace(() => active);
+          try {
+            await loadSessionWorkspace(() => active);
+          } catch (err) {
+            if (!active) return;
+            if (err instanceof ApiError && err.status === 401) {
+              setStoredToken('');
+            }
+            setActiveUser(null);
+          }
         }
       })
       .catch(() => {})
@@ -585,7 +593,7 @@ function AppShell() {
       <ThemeUserSync user={activeUser} />
       <I18nUserSync user={activeUser} />
       <MotionConfig reducedMotion="user">
-        <div className="app-canvas relative min-h-screen flex text-slate-900 overflow-x-clip">
+        <div className="app-canvas relative min-h-screen min-h-[100dvh] flex text-slate-900 overflow-x-clip">
           <div
             aria-hidden="true"
             className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
@@ -601,13 +609,13 @@ function AppShell() {
           {!authReady ? (
             <div
               key="auth-loading"
-              className="relative z-10 flex-1 min-h-screen flex items-center justify-center text-sm text-slate-500 gap-2"
+              className="relative z-10 flex-1 min-h-screen min-h-[100dvh] flex items-center justify-center text-sm text-slate-500 gap-2"
             >
               <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
               {tr('正在连接剧脉 Go 服务端...', 'Connecting to Jumai Go server...')}
             </div>
           ) : !activeUser ? (
-            <div key="auth-view" className="flex-1 min-w-0">
+            <div key="auth-view" className="relative z-10 flex-1 min-w-0 w-full">
               <AuthScreen
                 isInitialized={isInitialized}
                 onLogin={handleLogin}
@@ -617,7 +625,7 @@ function AppShell() {
           ) : !ws || !sys ? (
             <div
               key="data-loading"
-              className="relative z-10 flex-1 min-h-screen flex items-center justify-center text-sm text-slate-500 gap-2"
+              className="relative z-10 flex-1 min-h-screen min-h-[100dvh] flex items-center justify-center text-sm text-slate-500 gap-2"
             >
               <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
               {tr('正在加载媒体库数据...', 'Loading media library...')}
@@ -625,7 +633,7 @@ function AppShell() {
           ) : (
             <motion.div
               key="workspace-shell"
-              initial={{ opacity: 0 }}
+              initial={false}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.2, ease: 'easeOut' }}
@@ -645,13 +653,13 @@ function AppShell() {
               />
 
               <div className="relative z-10 flex-1 flex flex-col min-w-0">
-                <header className="glass-topbar sticky top-0 z-30 flex h-16 items-center justify-between gap-4 px-4 sm:px-8">
-                  <div className="flex items-center gap-3 min-w-0">
+                <header className="glass-topbar sticky top-0 z-30 flex h-16 items-center justify-between gap-2 sm:gap-4 px-3 sm:px-8">
+                  <div className="flex items-center gap-2 sm:gap-3 min-w-0">
                     <button
                       type="button"
                       onClick={() => setMobileNavOpen(true)}
                       aria-label="打开导航菜单"
-                      className="lg:hidden rounded-xl p-2 text-slate-600 hover:bg-slate-900/[0.06] hover:text-slate-900 transition-colors"
+                      className="lg:hidden shrink-0 rounded-xl p-2 text-slate-600 hover:bg-slate-900/[0.06] hover:text-slate-900 transition-colors"
                     >
                       <Menu className="h-5 w-5" />
                     </button>
@@ -703,7 +711,7 @@ function AppShell() {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                     <LanguageSwitcher onPersistLocale={handlePersistLocale} />
                     <ThemeSwitcher />
 
@@ -725,10 +733,13 @@ function AppShell() {
                       <button
                         type="button"
                         onClick={() => setAddModalOpen(true)}
-                        className="glass-cta inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-white transition-all duration-150 whitespace-nowrap"
+                        aria-label={tr('添加剧集', 'Add Series')}
+                        className="glass-cta inline-flex items-center gap-1.5 rounded-full px-3 py-2 sm:px-4 text-xs font-semibold text-white transition-all duration-150 whitespace-nowrap"
                       >
                         <Plus className="h-4 w-4" aria-hidden="true" />
-                        {tr('添加剧集', 'Add Series')}
+                        <span className="hidden min-[390px]:inline">
+                          {tr('添加剧集', 'Add Series')}
+                        </span>
                       </button>
                     )}
                   </div>

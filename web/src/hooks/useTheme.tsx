@@ -160,8 +160,12 @@ export function ThemeProvider({ children, onPersist }: ThemeProviderProps) {
       setSystemDark(e.matches);
     };
     setSystemDark(mql.matches);
-    mql.addEventListener('change', handleChange);
-    return () => mql.removeEventListener('change', handleChange);
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleChange);
+      return () => mql.removeEventListener('change', handleChange);
+    }
+    mql.addListener?.(handleChange);
+    return () => mql.removeListener?.(handleChange);
   }, []);
 
   const resolvedMode: 'light' | 'dark' =

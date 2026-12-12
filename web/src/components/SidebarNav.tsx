@@ -70,8 +70,8 @@ function SidebarNavPanel({
   };
 
   return (
-    <div className="glass-sidebar flex h-full flex-col">
-      <div className="flex h-16 items-center justify-between px-6 border-b border-slate-900/10">
+    <div className="glass-sidebar flex h-full min-h-0 flex-col">
+      <div className="flex h-16 shrink-0 items-center justify-between px-6 border-b border-slate-900/10">
         <button
           type="button"
           onClick={() => {
@@ -95,7 +95,7 @@ function SidebarNavPanel({
         </button>
       </div>
 
-      <nav aria-label={tr('主导航', 'Main navigation')} className="flex-1 px-3 py-5">
+      <nav aria-label={tr('主导航', 'Main navigation')} className="flex-1 min-h-0 overflow-y-auto px-3 py-5">
         <div ref={bindNav} className="relative flex flex-col gap-1.5">
           {rect.ready && (
             <motion.div
@@ -161,7 +161,7 @@ function SidebarNavPanel({
         </div>
       </nav>
 
-      <div className="px-3 pt-3 pb-6 border-t border-slate-900/10 space-y-2.5">
+      <div className="shrink-0 px-3 pt-3 pb-[max(1.5rem,env(safe-area-inset-bottom))] border-t border-slate-900/10 space-y-2.5">
         <div className="flex items-center justify-between gap-2 rounded-2xl px-2.5 py-2 hover:bg-slate-900/[0.03] transition-colors">
           <button
             type="button"
