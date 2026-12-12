@@ -999,6 +999,7 @@ function AppShell() {
                         apiKey={activeUser.apiKey}
                         canEdit={canEdit}
                         timezone={activeUser.timezone}
+                        enableImageProxy={ws.metadata?.enableImageProxy ?? true}
                         onChangeTimezone={handleChangeTimezone}
                         onSelectSeries={handleSelectSeries}
                         onOpenInteractiveSearch={(s, ep) =>
