@@ -2654,10 +2654,13 @@ export function SettingsView({
           {tab === 'metadata' && onSaveMetadata && onTestMetadata && (
             <MetadataSettingsPanel
               metadata={metadata}
+              initialCacheStats={systemStatus.metadataCache}
               isAdmin={isAdmin}
               canEdit={canEdit}
               onSave={onSaveMetadata}
               onTest={onTestMetadata}
+              onBootstrapUpdated={onBootstrapUpdated}
+              onNotify={onNotify}
             />
           )}
 

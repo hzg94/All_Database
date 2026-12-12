@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 var (
 	imdbIDPattern       = regexp.MustCompile(`(?i)^tt\d{6,10}$`)
 	titleNormalizeRegex = regexp.MustCompile(`[\s·:：\-—_!！?？,，.。'’"“”()（）\[\]【】]+`)
+	errHydrateUnfetched = errors.New("hydrate fetched no upstream metadata")
 )
 
 type SearchResponse struct {
@@ -21,6 +23,7 @@ type SearchResponse struct {
 	Source         string                    `json:"source"`
 	TmdbConfigured bool                      `json:"tmdbConfigured"`
 	DoubanEnabled  bool                      `json:"doubanEnabled"`
+	CacheHit       bool                      `json:"cacheHit,omitempty"`
 	Warnings       []string                  `json:"warnings,omitempty"`
 }
 
@@ -144,12 +147,13 @@ func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query s
 
 	// 1. Direct ID / URL shortcuts (douban:12345, tmdb:94997, tt1234567, Douban/TMDB URLs)
 	if dbID, ok := parseDoubanShortcut(q); ok && doubanReady {
-		item, err := p.GetDoubanDetail(ctx, cfg, dbID)
+		item, hit1, err := p.getDoubanDetailWithHit(ctx, cfg, dbID)
 		if err != nil {
 			return resp, err
 		}
-		hydrated, _ := p.HydrateDetail(ctx, cfg, item)
+		hydrated, hit2, _ := p.hydrateDetailWithHit(ctx, cfg, item)
 		resp.Items = []model.CatalogSeriesItem{hydrated}
+		resp.CacheHit = hit1 && hit2
 		return resp, nil
 	}
 
@@ -157,19 +161,21 @@ func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query s
 		if !tmdbReady {
 			return resp, ErrAPIKeyMissing
 		}
-		item, err := p.GetTMDBDetail(ctx, cfg, mt, tmdbID)
+		item, hit1, err := p.getTMDBDetailWithHit(ctx, cfg, mt, tmdbID)
 		if err != nil {
 			return resp, err
 		}
-		hydrated, _ := p.HydrateDetail(ctx, cfg, item)
+		hydrated, hit2, _ := p.hydrateDetailWithHit(ctx, cfg, item)
 		resp.Items = []model.CatalogSeriesItem{hydrated}
+		resp.CacheHit = hit1 && hit2
 		return resp, nil
 	}
 
 	if imdbIDPattern.MatchString(q) && tmdbReady {
-		if item, err := p.FindTMDBByIMDb(ctx, cfg, q); err == nil {
-			hydrated, _ := p.HydrateDetail(ctx, cfg, item)
+		if item, hit1, err := p.findTMDBByIMDbWithHit(ctx, cfg, q); err == nil {
+			hydrated, hit2, _ := p.hydrateDetailWithHit(ctx, cfg, item)
 			resp.Items = []model.CatalogSeriesItem{hydrated}
+			resp.CacheHit = hit1 && hit2
 			return resp, nil
 		}
 	}
@@ -190,6 +196,8 @@ func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query s
 	var (
 		tmdbItems   []model.CatalogSeriesItem
 		doubanItems []model.CatalogSeriesItem
+		tmdbHit     bool
+		doubanHit   bool
 		tmdbErr     error
 		doubanErr   error
 		wg          sync.WaitGroup
@@ -199,14 +207,14 @@ func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query s
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tmdbItems, tmdbErr = p.SearchTMDB(ctx, cfg, q, mediaType)
+			tmdbItems, tmdbHit, tmdbErr = p.searchTMDBWithHit(ctx, cfg, q, mediaType)
 		}()
 	}
 	if runDouban {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			doubanItems, doubanErr = p.SearchDouban(ctx, cfg, q, mediaType)
+			doubanItems, doubanHit, doubanErr = p.searchDoubanWithHit(ctx, cfg, q, mediaType)
 		}()
 	}
 	wg.Wait()
@@ -220,6 +228,7 @@ func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query s
 
 	if src == "tmdb" {
 		resp.Items = tmdbItems
+		resp.CacheHit = tmdbErr == nil && tmdbHit
 		return resp, nil
 	}
 	if src == "douban" || !runTMDB {
@@ -227,6 +236,7 @@ func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query s
 			resp.Warnings = append(resp.Warnings, "当前使用豆瓣免密钥直连检索；配置 TMDB API Key 后可解锁双源融合与精确分集标题。")
 		}
 		resp.Items = doubanItems
+		resp.CacheHit = doubanErr == nil && doubanHit
 		return resp, nil
 	}
 
@@ -260,6 +270,7 @@ func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query s
 		merged = merged[:24]
 	}
 	resp.Items = merged
+	resp.CacheHit = (!runTMDB || (tmdbErr == nil && tmdbHit)) && (!runDouban || (doubanErr == nil && doubanHit))
 	return resp, nil
 }
 
@@ -290,37 +301,101 @@ func (p *Provider) Trending(ctx context.Context, cfg model.MetadataConfig, sourc
 			resp.Warnings = append(resp.Warnings, "配置 TMDB API Key 后即可查看 TMDB 全球趋势榜单。")
 			return resp, nil
 		}
-		items, err := p.TrendingTMDB(ctx, cfg, mediaType)
+		items, hit, err := p.trendingTMDBWithHit(ctx, cfg, mediaType)
 		if err != nil {
 			resp.Warnings = append(resp.Warnings, err.Error())
 			return resp, nil
 		}
 		resp.Items = items
+		resp.CacheHit = hit
 		return resp, nil
 	}
 
 	if !doubanReady {
 		return resp, nil
 	}
-	items, err := p.TrendingDouban(ctx, cfg, mediaType, tag)
+	items, hit, err := p.trendingDoubanWithHit(ctx, cfg, mediaType, tag)
 	if err != nil {
 		resp.Warnings = append(resp.Warnings, err.Error())
 		return resp, nil
 	}
 	resp.Items = items
+	resp.CacheHit = hit
 	return resp, nil
 }
 
 // HydrateDetail enriches a candidate item with full TMDB seasons/episodes and Douban Chinese metadata/rating.
 func (p *Provider) HydrateDetail(ctx context.Context, cfg model.MetadataConfig, seed model.CatalogSeriesItem) (model.CatalogSeriesItem, error) {
+	item, _, err := p.hydrateDetailWithHit(ctx, cfg, seed)
+	return item, err
+}
+
+func (p *Provider) hydrateDetailWithHit(ctx context.Context, cfg model.MetadataConfig, seed model.CatalogSeriesItem) (model.CatalogSeriesItem, bool, error) {
 	tmdbReady := cfg.TmdbEnabled && strings.TrimSpace(cfg.TmdbAPIKey) != ""
 	doubanReady := cfg.DoubanEnabled
+	cleanDoubanID := strings.TrimSpace(seed.DoubanID)
+	cleanImdbID := strings.TrimSpace(seed.ImdbID)
 
+	if seed.TmdbID > 0 || cleanDoubanID != "" || cleanImdbID != "" {
+		cacheKey := fmt.Sprintf(
+			"hydrate:%s:%s:tmdb=%t(%s,%s):db=%t(%s,%s):mt=%s:tid=%d:did=%s:iid=%s",
+			cfg.PreferSource,
+			cfg.TmdbLanguage,
+			tmdbReady,
+			cfg.TmdbBaseURL,
+			cfg.TmdbImageBaseURL,
+			doubanReady,
+			cfg.DoubanBaseURL,
+			cfg.DoubanMobileURL,
+			strings.ToLower(strings.TrimSpace(seed.MediaType)),
+			seed.TmdbID,
+			cleanDoubanID,
+			cleanImdbID,
+		)
+		label := strings.TrimSpace(seed.Title)
+		if label == "" {
+			if seed.TmdbID > 0 {
+				label = fmt.Sprintf("TMDB #%d", seed.TmdbID)
+			} else if cleanDoubanID != "" {
+				label = "豆瓣 #" + cleanDoubanID
+			} else {
+				label = "IMDb " + cleanImdbID
+			}
+		}
+		item, hit, err := cachedFetch(ctx, p, cfg, cacheKey, dataFetchMeta{
+			Category: "hydrate",
+			Source:   string(cfg.PreferSource),
+			Label:    label,
+		}, cacheDetailTTL(cfg), p.detailFlights, func(runCtx context.Context) (model.CatalogSeriesItem, error) {
+			hydrated, fetched, hErr := p.hydrateDetailUncached(runCtx, cfg, seed, tmdbReady, doubanReady)
+			if hErr != nil {
+				return model.CatalogSeriesItem{}, hErr
+			}
+			if !fetched {
+				return model.CatalogSeriesItem{}, errHydrateUnfetched
+			}
+			return hydrated, nil
+		})
+		if err != nil {
+			if errors.Is(err, errHydrateUnfetched) {
+				return seed, false, nil
+			}
+			return model.CatalogSeriesItem{}, false, err
+		}
+		return item, hit, nil
+	}
+
+	hydrated, _, err := p.hydrateDetailUncached(ctx, cfg, seed, tmdbReady, doubanReady)
+	return hydrated, false, err
+}
+
+func (p *Provider) hydrateDetailUncached(ctx context.Context, cfg model.MetadataConfig, seed model.CatalogSeriesItem, tmdbReady bool, doubanReady bool) (model.CatalogSeriesItem, bool, error) {
 	var (
-		doubanDetail model.CatalogSeriesItem
-		hasDouban    bool
-		tmdbDetail   model.CatalogSeriesItem
-		hasTMDB      bool
+		doubanDetail  model.CatalogSeriesItem
+		hasDouban     bool
+		doubanFetched bool
+		tmdbDetail    model.CatalogSeriesItem
+		hasTMDB       bool
 	)
 
 	// Step 1: Hydrate Douban detail if DoubanID is present
@@ -328,6 +403,7 @@ func (p *Provider) HydrateDetail(ctx context.Context, cfg model.MetadataConfig, 
 		if d, err := p.GetDoubanDetail(ctx, cfg, seed.DoubanID); err == nil && d.Title != "" {
 			doubanDetail = d
 			hasDouban = true
+			doubanFetched = true
 			if seed.ImdbID == "" && d.ImdbID != "" {
 				seed.ImdbID = d.ImdbID
 			}
@@ -407,6 +483,7 @@ func (p *Provider) HydrateDetail(ctx context.Context, cfg model.MetadataConfig, 
 						doubanDetail = cand
 					}
 					hasDouban = true
+					doubanFetched = true
 					break
 				}
 			}
@@ -415,12 +492,12 @@ func (p *Provider) HydrateDetail(ctx context.Context, cfg model.MetadataConfig, 
 
 	switch {
 	case hasTMDB && hasDouban:
-		return MergeMetadataItems(tmdbDetail, doubanDetail, cfg.PreferSource), nil
+		return MergeMetadataItems(tmdbDetail, doubanDetail, cfg.PreferSource), true, nil
 	case hasTMDB:
-		return tmdbDetail, nil
+		return tmdbDetail, true, nil
 	case hasDouban:
-		return doubanDetail, nil
+		return doubanDetail, doubanFetched, nil
 	default:
-		return seed, nil
+		return seed, false, nil
 	}
 }

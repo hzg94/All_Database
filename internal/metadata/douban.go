@@ -149,9 +149,14 @@ func mapDoubanSuggestItem(item doubanSuggestItem) (model.CatalogSeriesItem, bool
 }
 
 func (p *Provider) SearchDouban(ctx context.Context, cfg model.MetadataConfig, query string, mediaType string) ([]model.CatalogSeriesItem, error) {
+	items, _, err := p.searchDoubanWithHit(ctx, cfg, query, mediaType)
+	return items, err
+}
+
+func (p *Provider) searchDoubanWithHit(ctx context.Context, cfg model.MetadataConfig, query string, mediaType string) ([]model.CatalogSeriesItem, bool, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
-		return []model.CatalogSeriesItem{}, nil
+		return []model.CatalogSeriesItem{}, false, nil
 	}
 
 	mType := strings.ToLower(strings.TrimSpace(mediaType))
@@ -159,110 +164,111 @@ func (p *Provider) SearchDouban(ctx context.Context, cfg model.MetadataConfig, q
 		mType = "all"
 	}
 
-	cacheKey := fmt.Sprintf("douban:search:%s:%s", mType, strings.ToLower(q))
-	if cached, ok := p.getCached(cacheKey); ok {
-		return cached.([]model.CatalogSeriesItem), nil
-	}
+	cacheKey := fmt.Sprintf("douban:search:%s:%s:%s:%s", cfg.DoubanBaseURL, cfg.DoubanMobileURL, mType, strings.ToLower(q))
+	return cachedFetch(ctx, p, cfg, cacheKey, dataFetchMeta{
+		Category: "search",
+		Source:   "douban",
+		Label:    "豆瓣检索 · " + q,
+	}, cacheSearchTTL(cfg), p.listFlights, func(runCtx context.Context) ([]model.CatalogSeriesItem, error) {
+		client := buildHTTPClient(cfg, 10*time.Second)
 
-	client := buildHTTPClient(cfg, 10*time.Second)
+		var (
+			mobileItems  []model.CatalogSeriesItem
+			suggestItems []model.CatalogSeriesItem
+			mobileErr    error
+			suggestErr   error
+			wg           sync.WaitGroup
+		)
 
-	var (
-		mobileItems  []model.CatalogSeriesItem
-		suggestItems []model.CatalogSeriesItem
-		mobileErr    error
-		suggestErr   error
-		wg           sync.WaitGroup
-	)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			mobileItems, mobileErr = p.searchDoubanMobile(runCtx, client, cfg, q)
+		}()
+		go func() {
+			defer wg.Done()
+			suggestItems, suggestErr = p.searchDoubanSuggest(runCtx, client, cfg, q)
+		}()
+		wg.Wait()
 
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		mobileItems, mobileErr = p.searchDoubanMobile(ctx, client, cfg, q)
-	}()
-	go func() {
-		defer wg.Done()
-		suggestItems, suggestErr = p.searchDoubanSuggest(ctx, client, cfg, q)
-	}()
-	wg.Wait()
-
-	if len(mobileItems) == 0 && len(suggestItems) == 0 {
-		if suggestErr != nil {
-			return nil, suggestErr
-		}
-		if mobileErr != nil {
-			return nil, mobileErr
-		}
-		return []model.CatalogSeriesItem{}, nil
-	}
-
-	byID := make(map[string]model.CatalogSeriesItem)
-	orderedIDs := make([]string, 0, len(mobileItems)+len(suggestItems))
-
-	addOrMerge := func(it model.CatalogSeriesItem) {
-		if it.DoubanID == "" {
-			return
-		}
-		if existing, ok := byID[it.DoubanID]; ok {
-			if existing.DoubanRating == 0 && it.DoubanRating > 0 {
-				existing.DoubanRating = it.DoubanRating
-				existing.Rating = it.DoubanRating
+		if len(mobileItems) == 0 && len(suggestItems) == 0 {
+			if suggestErr != nil {
+				return nil, suggestErr
 			}
-			if existing.PosterURL == "" && it.PosterURL != "" {
-				existing.PosterURL = it.PosterURL
+			if mobileErr != nil {
+				return nil, mobileErr
 			}
-			if (existing.OriginalTitle == "" || existing.OriginalTitle == existing.Title) && it.OriginalTitle != "" {
-				existing.OriginalTitle = it.OriginalTitle
-			}
-			if it.EpisodesPerSeason > existing.EpisodesPerSeason && it.MediaType == "tv" {
-				existing.EpisodesPerSeason = it.EpisodesPerSeason
-				existing.MediaType = "tv"
-			}
-			if len(it.Genres) > len(existing.Genres) {
-				existing.Genres = it.Genres
-			}
-			if len(it.Overview) > len(existing.Overview) && !strings.HasPrefix(it.Overview, "豆瓣词条 #") {
-				existing.Overview = it.Overview
-			}
-			byID[it.DoubanID] = existing
-			return
+			return []model.CatalogSeriesItem{}, nil
 		}
-		byID[it.DoubanID] = it
-		orderedIDs = append(orderedIDs, it.DoubanID)
-	}
 
-	for _, it := range mobileItems {
-		addOrMerge(it)
-	}
-	for _, it := range suggestItems {
-		addOrMerge(it)
-	}
+		byID := make(map[string]model.CatalogSeriesItem)
+		orderedIDs := make([]string, 0, len(mobileItems)+len(suggestItems))
 
-	out := make([]model.CatalogSeriesItem, 0, len(orderedIDs))
-	for _, id := range orderedIDs {
-		it := byID[id]
-		if mType == "tv" && it.MediaType == "movie" {
-			continue
+		addOrMerge := func(it model.CatalogSeriesItem) {
+			if it.DoubanID == "" {
+				return
+			}
+			if existing, ok := byID[it.DoubanID]; ok {
+				if existing.DoubanRating == 0 && it.DoubanRating > 0 {
+					existing.DoubanRating = it.DoubanRating
+					existing.Rating = it.DoubanRating
+				}
+				if existing.PosterURL == "" && it.PosterURL != "" {
+					existing.PosterURL = it.PosterURL
+				}
+				if (existing.OriginalTitle == "" || existing.OriginalTitle == existing.Title) && it.OriginalTitle != "" {
+					existing.OriginalTitle = it.OriginalTitle
+				}
+				if it.EpisodesPerSeason > existing.EpisodesPerSeason && it.MediaType == "tv" {
+					existing.EpisodesPerSeason = it.EpisodesPerSeason
+					existing.MediaType = "tv"
+				}
+				if len(it.Genres) > len(existing.Genres) {
+					existing.Genres = it.Genres
+				}
+				if len(it.Overview) > len(existing.Overview) && !strings.HasPrefix(it.Overview, "豆瓣词条 #") {
+					existing.Overview = it.Overview
+				}
+				byID[it.DoubanID] = existing
+				return
+			}
+			byID[it.DoubanID] = it
+			orderedIDs = append(orderedIDs, it.DoubanID)
 		}
-		if mType == "movie" && it.MediaType == "tv" {
-			continue
-		}
-		out = append(out, it)
-		if len(out) >= 20 {
-			break
-		}
-	}
 
-	if len(out) == 0 && len(orderedIDs) > 0 {
+		for _, it := range mobileItems {
+			addOrMerge(it)
+		}
+		for _, it := range suggestItems {
+			addOrMerge(it)
+		}
+
+		out := make([]model.CatalogSeriesItem, 0, len(orderedIDs))
 		for _, id := range orderedIDs {
-			out = append(out, byID[id])
-			if len(out) >= 15 {
+			it := byID[id]
+			if mType == "tv" && it.MediaType == "movie" {
+				continue
+			}
+			if mType == "movie" && it.MediaType == "tv" {
+				continue
+			}
+			out = append(out, it)
+			if len(out) >= 20 {
 				break
 			}
 		}
-	}
 
-	p.setCached(cacheKey, out, 10*time.Minute)
-	return out, nil
+		if len(out) == 0 && len(orderedIDs) > 0 {
+			for _, id := range orderedIDs {
+				out = append(out, byID[id])
+				if len(out) >= 15 {
+					break
+				}
+			}
+		}
+
+		return out, nil
+	})
 }
 
 func (p *Provider) searchDoubanSuggest(ctx context.Context, client *http.Client, cfg model.MetadataConfig, query string) ([]model.CatalogSeriesItem, error) {

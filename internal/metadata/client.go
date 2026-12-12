@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -25,70 +26,56 @@ const (
 	mobileBrowserUA  = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 )
 
-type cacheEntry struct {
-	value     any
-	expiresAt time.Time
+// ImageFetchResult holds fetched image bytes along with HTTP/cache metadata.
+type ImageFetchResult struct {
+	Data        []byte
+	ContentType string
+	ETag        string
+	CacheStatus string // "HIT-MEM" | "HIT-DISK" | "MISS" | "BYPASS"
 }
 
-type imageCacheEntry struct {
-	data        []byte
-	contentType string
-	expiresAt   time.Time
-}
-
-// Provider manages TMDB and Douban metadata retrieval, hybrid fusion, TTL caching, and anti-hotlink image proxying.
+// Provider manages TMDB and Douban metadata retrieval, hybrid fusion, two-tier (L1 memory + L2 disk) TTL caching, and anti-hotlink image proxying.
 type Provider struct {
-	mu       sync.RWMutex
-	cache    map[string]cacheEntry
-	imgMu    sync.RWMutex
-	imgCache map[string]imageCacheEntry
+	cacheDir      string
+	cacheMu       sync.Mutex
+	cfg           model.MetadataConfig
+	generation    uint64
+	memData       *lruCache[memDataEntry]
+	memImages     *lruCache[memImageEntry]
+	diskIndex     map[string]*diskRecord
+	hits          int64
+	memoryHits    int64
+	diskHits      int64
+	misses        int64
+	lastWarmedAt  time.Time
+	lastPrunedAt  time.Time
+	lastClearedAt time.Time
+
+	listFlights   *flightGroup[[]model.CatalogSeriesItem]
+	detailFlights *flightGroup[model.CatalogSeriesItem]
+	imageFlights  *flightGroup[ImageFetchResult]
 }
 
+// NewProvider creates an in-memory-only metadata Provider (suitable for ephemeral runs and unit tests).
 func NewProvider() *Provider {
-	return &Provider{
-		cache:    make(map[string]cacheEntry),
-		imgCache: make(map[string]imageCacheEntry),
-	}
+	return NewProviderWithCacheDir("")
 }
 
-func (p *Provider) ClearCache() {
-	p.mu.Lock()
-	p.cache = make(map[string]cacheEntry)
-	p.mu.Unlock()
-
-	p.imgMu.Lock()
-	p.imgCache = make(map[string]imageCacheEntry)
-	p.imgMu.Unlock()
-}
-
-func (p *Provider) getCached(key string) (any, bool) {
-	p.mu.RLock()
-	entry, ok := p.cache[key]
-	p.mu.RUnlock()
-	if !ok || time.Now().After(entry.expiresAt) {
-		return nil, false
+// NewProviderWithCacheDir creates a metadata Provider backed by L1 LRU memory cache and L2 persistent disk cache under cacheDir.
+func NewProviderWithCacheDir(cacheDir string) *Provider {
+	p := &Provider{
+		cacheDir:      strings.TrimSpace(cacheDir),
+		memData:       newLRUCache[memDataEntry](maxMemoryDataEntries, 0),
+		memImages:     newLRUCache[memImageEntry](maxMemoryImageEntries, maxMemoryImageBytes),
+		diskIndex:     make(map[string]*diskRecord),
+		listFlights:   newFlightGroup[[]model.CatalogSeriesItem](),
+		detailFlights: newFlightGroup[model.CatalogSeriesItem](),
+		imageFlights:  newFlightGroup[ImageFetchResult](),
 	}
-	return entry.value, true
-}
-
-func (p *Provider) setCached(key string, val any, ttl time.Duration) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.cache) > 400 {
-		now := time.Now()
-		for k, v := range p.cache {
-			if now.After(v.expiresAt) {
-				delete(p.cache, k)
-			}
-		}
-		if len(p.cache) > 400 {
-			p.cache = make(map[string]cacheEntry)
-		}
+	if p.cacheDir != "" {
+		p.initDiskCache()
 	}
-	p.cache[key] = cacheEntry{
-		value:     val,
-		expiresAt: time.Now().Add(ttl),
-	}
+	return p
 }
 
 var (
@@ -163,70 +150,140 @@ func IsAllowedImageURL(rawURL string, cfg model.MetadataConfig) bool {
 
 // FetchImage downloads and caches a poster/still image with anti-hotlink Referer headers.
 func (p *Provider) FetchImage(ctx context.Context, cfg model.MetadataConfig, targetURL string) ([]byte, string, error) {
+	res, err := p.FetchImageEx(ctx, cfg, targetURL)
+	if err != nil {
+		return nil, "", err
+	}
+	return res.Data, res.ContentType, nil
+}
+
+// FetchImageEx downloads and caches a poster/still image via L1 memory -> L2 disk -> singleflight HTTP fetch.
+func (p *Provider) FetchImageEx(ctx context.Context, cfg model.MetadataConfig, targetURL string) (ImageFetchResult, error) {
 	cleanURL := strings.TrimSpace(targetURL)
 	if !IsAllowedImageURL(cleanURL, cfg) {
-		return nil, "", ErrImageDisallowed
+		return ImageFetchResult{}, ErrImageDisallowed
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ImageFetchResult{}, ctx.Err()
 	}
 
-	p.imgMu.RLock()
-	cached, ok := p.imgCache[cleanURL]
-	p.imgMu.RUnlock()
-	if ok && time.Now().Before(cached.expiresAt) {
-		return cached.data, cached.contentType, nil
+	enabled := IsCacheEnabled(cfg)
+	bypass := shouldBypassCache(ctx)
+
+	if enabled && !bypass {
+		if cached, ok := p.getCachedImage(cleanURL); ok {
+			p.cacheMu.Lock()
+			p.hits++
+			p.memoryHits++
+			p.cacheMu.Unlock()
+			return ImageFetchResult{
+				Data:        bytes.Clone(cached.data),
+				ContentType: cached.contentType,
+				ETag:        cached.etag,
+				CacheStatus: "HIT-MEM",
+			}, nil
+		}
+
+		if diskEntry, ok := p.getDiskImage(cleanURL); ok {
+			now := time.Now()
+			p.cacheMu.Lock()
+			if int64(len(diskEntry.data)) <= maxSingleMemoryImageBytes {
+				p.memImages.set(cleanURL, memImageEntry{
+					key:         cleanURL,
+					data:        bytes.Clone(diskEntry.data),
+					contentType: diskEntry.contentType,
+					etag:        diskEntry.etag,
+					createdAt:   diskEntry.createdAt,
+					expiresAt:   diskEntry.expiresAt,
+				}, int64(len(diskEntry.data)), diskEntry.expiresAt, now)
+			}
+			p.hits++
+			p.diskHits++
+			p.cacheMu.Unlock()
+			return ImageFetchResult{
+				Data:        bytes.Clone(diskEntry.data),
+				ContentType: diskEntry.contentType,
+				ETag:        diskEntry.etag,
+				CacheStatus: "HIT-DISK",
+			}, nil
+		}
 	}
 
-	client := buildHTTPClient(cfg, 12*time.Second)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cleanURL, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("User-Agent", defaultBrowserUA)
-	req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+	p.cacheMu.Lock()
+	p.misses++
+	gen := p.generation
+	p.cacheMu.Unlock()
 
-	lowerURL := strings.ToLower(cleanURL)
-	if strings.Contains(lowerURL, "doubanio.com") || strings.Contains(lowerURL, "douban.com") {
-		req.Header.Set("Referer", "https://movie.douban.com/")
+	sfKey := cleanURL
+	if bypass {
+		sfKey = "bypass:" + cleanURL
 	}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("上游图片响应状态异常 (%d)", resp.StatusCode)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, "", err
-	}
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = http.DetectContentType(data)
-	}
-
-	p.imgMu.Lock()
-	if len(p.imgCache) > 120 {
-		now := time.Now()
-		for k, v := range p.imgCache {
-			if now.After(v.expiresAt) {
-				delete(p.imgCache, k)
+	res, err := p.imageFlights.do(ctx, sfKey, func(runCtx context.Context) (ImageFetchResult, error) {
+		if enabled && !bypass {
+			if cached, ok := p.getCachedImage(cleanURL); ok {
+				return ImageFetchResult{
+					Data:        bytes.Clone(cached.data),
+					ContentType: cached.contentType,
+					ETag:        cached.etag,
+					CacheStatus: "HIT-MEM",
+				}, nil
 			}
 		}
-		if len(p.imgCache) > 120 {
-			p.imgCache = make(map[string]imageCacheEntry)
-		}
-	}
-	p.imgCache[cleanURL] = imageCacheEntry{
-		data:        data,
-		contentType: contentType,
-		expiresAt:   time.Now().Add(30 * time.Minute),
-	}
-	p.imgMu.Unlock()
 
-	return data, contentType, nil
+		client := buildHTTPClient(cfg, 12*time.Second)
+		req, err := http.NewRequestWithContext(runCtx, http.MethodGet, cleanURL, nil)
+		if err != nil {
+			return ImageFetchResult{}, err
+		}
+		req.Header.Set("User-Agent", defaultBrowserUA)
+		req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+
+		lowerURL := strings.ToLower(cleanURL)
+		if strings.Contains(lowerURL, "doubanio.com") || strings.Contains(lowerURL, "douban.com") {
+			req.Header.Set("Referer", "https://movie.douban.com/")
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return ImageFetchResult{}, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return ImageFetchResult{}, fmt.Errorf("上游图片响应状态异常 (%d)", resp.StatusCode)
+		}
+
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		if err != nil {
+			return ImageFetchResult{}, err
+		}
+		contentType := resp.Header.Get("Content-Type")
+		if contentType == "" {
+			contentType = http.DetectContentType(data)
+		}
+		etag := computeETag(data)
+
+		if enabled {
+			p.storeCachedImage(cfg, gen, cleanURL, data, contentType, etag, cacheImageTTL(cfg))
+		}
+
+		status := "MISS"
+		if bypass || !enabled {
+			status = "BYPASS"
+		}
+		return ImageFetchResult{
+			Data:        data,
+			ContentType: contentType,
+			ETag:        etag,
+			CacheStatus: status,
+		}, nil
+	})
+	if err != nil {
+		return ImageFetchResult{}, err
+	}
+	res.Data = bytes.Clone(res.Data)
+	return res, nil
 }
 
 func pickAccentHue(seriesType model.SeriesType, genres []string) string {

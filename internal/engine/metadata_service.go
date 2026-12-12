@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"jumai/internal/metadata"
@@ -53,15 +54,259 @@ func (s *Service) GetMetadataDetail(ctx context.Context, source, mediaType strin
 }
 
 func (s *Service) ProxyMetadataImage(ctx context.Context, rawURL string) ([]byte, string, error) {
-	cfg := s.getMetadataConfigSnapshot()
-	data, ct, err := s.meta.FetchImage(ctx, cfg, rawURL)
+	res, err := s.ProxyMetadataImageEx(ctx, rawURL)
 	if err != nil {
-		if errors.Is(err, metadata.ErrImageDisallowed) {
-			return nil, "", fmt.Errorf("%w: %s", ErrValidation, err.Error())
-		}
 		return nil, "", err
 	}
-	return data, ct, nil
+	return res.Data, res.ContentType, nil
+}
+
+func (s *Service) ProxyMetadataImageEx(ctx context.Context, rawURL string) (metadata.ImageFetchResult, error) {
+	cfg := s.getMetadataConfigSnapshot()
+	res, err := s.meta.FetchImageEx(ctx, cfg, rawURL)
+	if err != nil {
+		if errors.Is(err, metadata.ErrImageDisallowed) {
+			return metadata.ImageFetchResult{}, fmt.Errorf("%w: %s", ErrValidation, err.Error())
+		}
+		return metadata.ImageFetchResult{}, err
+	}
+	return res, nil
+}
+
+func (s *Service) GetMetadataCacheStats(includeEntries bool) model.MetadataCacheStats {
+	cfg := s.getMetadataConfigSnapshot()
+	return s.meta.CacheStats(cfg, includeEntries)
+}
+
+func (s *Service) ClearMetadataCache(scope string) (model.MetadataCacheClearResult, error) {
+	norm := strings.ToLower(strings.TrimSpace(scope))
+	if norm == "" {
+		norm = "all"
+	}
+	switch norm {
+	case "all", "data", "images":
+	default:
+		return model.MetadataCacheClearResult{}, fmt.Errorf("%w: 不支持的缓存清理范围 %q", ErrValidation, scope)
+	}
+
+	removed, freed := s.meta.ClearCacheScope(norm)
+	cfg := s.getMetadataConfigSnapshot()
+	stats := s.meta.CacheStats(cfg, true)
+
+	label := "全部元数据与海报缓存"
+	switch norm {
+	case "data":
+		label = "元数据检索与详情缓存"
+	case "images":
+		label = "海报与剧照图片缓存"
+	}
+	msg := fmt.Sprintf("已清理%s（共移除 %d 个条目，释放 %s）", label, removed, formatCacheBytes(freed))
+
+	s.broadcastState("workspace_updated", map[string]any{"metadataCacheUpdated": true})
+	return model.MetadataCacheClearResult{
+		Scope:          norm,
+		RemovedEntries: removed,
+		FreedBytes:     freed,
+		Message:        msg,
+		Stats:          stats,
+	}, nil
+}
+
+func (s *Service) PruneMetadataCache() model.MetadataCachePruneResult {
+	cfg := s.getMetadataConfigSnapshot()
+	expRemoved, capEvicted, freed := s.meta.PruneCache(cfg)
+	stats := s.meta.CacheStats(cfg, true)
+
+	var msg string
+	if expRemoved == 0 && capEvicted == 0 {
+		msg = "缓存状态健康，暂无过期或超额条目需要清理"
+	} else {
+		msg = fmt.Sprintf("已清理 %d 个过期条目、%d 个超额淘汰条目，共释放 %s", expRemoved, capEvicted, formatCacheBytes(freed))
+	}
+
+	s.broadcastState("workspace_updated", map[string]any{"metadataCacheUpdated": true})
+	return model.MetadataCachePruneResult{
+		RemovedExpired: expRemoved,
+		EvictedForCap:  capEvicted,
+		FreedBytes:     freed,
+		Message:        msg,
+		Stats:          stats,
+	}
+}
+
+func (s *Service) WarmMetadataCache(ctx context.Context, includeStills bool) (model.MetadataCacheWarmResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	started := time.Now()
+
+	s.mu.RLock()
+	cfg := store.NormalizeMetadataConfig(s.state.Workspace.Metadata)
+	seriesSnap := make([]model.Series, len(s.state.Workspace.Series))
+	copy(seriesSnap, s.state.Workspace.Series)
+	s.mu.RUnlock()
+
+	if !metadata.IsCacheEnabled(cfg) {
+		return model.MetadataCacheWarmResult{}, fmt.Errorf("%w: 请先在「系统设置 → 影视元数据」中开启元数据缓存功能", ErrValidation)
+	}
+
+	tmdbReady := cfg.TmdbEnabled && strings.TrimSpace(cfg.TmdbAPIKey) != ""
+	doubanReady := cfg.DoubanEnabled
+
+	type warmMetaTarget struct {
+		seed model.CatalogSeriesItem
+	}
+	var metaTargets []warmMetaTarget
+	imgURLSet := make(map[string]bool)
+	addImageURL := func(raw string) {
+		clean := strings.TrimSpace(raw)
+		if clean == "" || imgURLSet[clean] {
+			return
+		}
+		if metadata.IsAllowedImageURL(clean, cfg) {
+			imgURLSet[clean] = true
+		}
+	}
+
+	for _, ser := range seriesSnap {
+		if (ser.TmdbID > 0 && tmdbReady) || (strings.TrimSpace(ser.DoubanID) != "" && doubanReady) {
+			metaTargets = append(metaTargets, warmMetaTarget{
+				seed: model.CatalogSeriesItem{
+					Source:        ser.Source,
+					MediaType:     ser.MediaType,
+					Title:         ser.Title,
+					OriginalTitle: ser.OriginalTitle,
+					Year:          ser.Year,
+					TmdbID:        ser.TmdbID,
+					DoubanID:      ser.DoubanID,
+					ImdbID:        ser.ImdbID,
+				},
+			})
+		}
+		addImageURL(ser.PosterURL)
+		addImageURL(ser.BackdropURL)
+		for _, sea := range ser.Seasons {
+			addImageURL(sea.PosterURL)
+			if includeStills {
+				for _, ep := range sea.Episodes {
+					addImageURL(ep.StillURL)
+				}
+			}
+		}
+	}
+
+	var (
+		mu         sync.Mutex
+		metaWarmed int
+		imgWarmed  int
+		failCnt    int
+	)
+
+	// Step 1: Warm hydrated metadata entries concurrently (and collect any newly discovered image URLs)
+	if len(metaTargets) > 0 {
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for _, tgt := range metaTargets {
+			if ctx.Err() != nil {
+				break
+			}
+			wg.Add(1)
+			go func(seed model.CatalogSeriesItem) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+
+				hydrated, err := s.meta.HydrateDetail(reqCtx, cfg, seed)
+				mu.Lock()
+				if err != nil || hydrated.Title == "" {
+					failCnt++
+				} else {
+					metaWarmed++
+					addImageURL(hydrated.PosterURL)
+					addImageURL(hydrated.BackdropURL)
+					for _, sea := range hydrated.Seasons {
+						addImageURL(sea.PosterURL)
+						if includeStills {
+							for _, ep := range sea.Episodes {
+								addImageURL(ep.StillURL)
+							}
+						}
+					}
+				}
+				mu.Unlock()
+			}(tgt.seed)
+		}
+		wg.Wait()
+	}
+
+	// Step 2: Warm poster/backdrop/season images concurrently
+	imgURLs := make([]string, 0, len(imgURLSet))
+	for u := range imgURLSet {
+		imgURLs = append(imgURLs, u)
+	}
+	if len(imgURLs) > 0 {
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for _, u := range imgURLs {
+			if ctx.Err() != nil {
+				break
+			}
+			wg.Add(1)
+			go func(targetURL string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+
+				_, _, err := s.meta.FetchImage(reqCtx, cfg, targetURL)
+				mu.Lock()
+				if err != nil {
+					failCnt++
+				} else {
+					imgWarmed++
+				}
+				mu.Unlock()
+			}(u)
+		}
+		wg.Wait()
+	}
+
+	s.meta.MarkWarmed(time.Now())
+	stats := s.meta.CacheStats(cfg, true)
+	durMs := int(time.Since(started).Milliseconds())
+	msg := fmt.Sprintf("缓存预热完成：同步 %d 部剧集元数据、缓存 %d 张海报/背景图（耗时 %d ms）", metaWarmed, imgWarmed, durMs)
+	if failCnt > 0 {
+		msg += fmt.Sprintf("，%d 项拉取失败", failCnt)
+	}
+
+	s.broadcastState("workspace_updated", map[string]any{"metadataCacheUpdated": true})
+	return model.MetadataCacheWarmResult{
+		TotalSeries:    len(seriesSnap),
+		MetadataWarmed: metaWarmed,
+		ImagesWarmed:   imgWarmed,
+		FailedCount:    failCnt,
+		DurationMs:     durMs,
+		Message:        msg,
+		Stats:          stats,
+	}, nil
+}
+
+func formatCacheBytes(b int64) string {
+	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.2f GB", float64(b)/(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%.2f MB", float64(b)/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(b)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
 }
 
 func (s *Service) UpdateMetadataConfig(cfg model.MetadataConfig) (model.MetadataConfig, error) {
@@ -116,8 +361,21 @@ func (s *Service) UpdateMetadataConfig(cfg model.MetadataConfig) (model.Metadata
 		normalized.DoubanLastCheckedAt = ""
 	}
 
+	providerChanged := prev.TmdbEnabled != normalized.TmdbEnabled ||
+		prev.TmdbAPIKey != normalized.TmdbAPIKey ||
+		prev.TmdbBaseURL != normalized.TmdbBaseURL ||
+		prev.TmdbImageBaseURL != normalized.TmdbImageBaseURL ||
+		prev.TmdbLanguage != normalized.TmdbLanguage ||
+		prev.DoubanEnabled != normalized.DoubanEnabled ||
+		prev.DoubanBaseURL != normalized.DoubanBaseURL ||
+		prev.DoubanMobileURL != normalized.DoubanMobileURL ||
+		prev.PreferSource != normalized.PreferSource
+
 	s.state.Workspace.Metadata = normalized
-	s.meta.ClearCache()
+	if providerChanged {
+		s.meta.ClearDataCache()
+	}
+	s.meta.ApplyConfig(normalized)
 
 	if err := s.persistLocked(); err != nil {
 		return model.MetadataConfig{}, err

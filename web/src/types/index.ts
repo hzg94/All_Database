@@ -51,12 +51,87 @@ export interface MetadataConfig {
   preferSource: MetadataSource;
   enableImageProxy: boolean;
   httpProxy?: string;
+  cacheEnabled?: boolean;
+  cacheTtlHours?: number;
+  imageCacheTtlDays?: number;
+  cacheMaxSizeMb?: number;
+}
+
+export interface MetadataCacheEntryInfo {
+  key: string;
+  kind: 'data' | 'image' | string;
+  category: string;
+  source: string;
+  label: string;
+  sizeBytes: number;
+  createdAt: string;
+  expiresAt: string;
+  lastAccess: string;
+  inMemory: boolean;
+  expired: boolean;
+}
+
+export interface MetadataCacheStats {
+  enabled: boolean;
+  persistent: boolean;
+  cacheDir?: string;
+  ttlHours: number;
+  imageTtlDays: number;
+  maxSizeMb: number;
+  dataEntries: number;
+  imageEntries: number;
+  memoryDataEntries: number;
+  memoryImageEntries: number;
+  memoryImageBytes: number;
+  dataSizeBytes: number;
+  imageSizeBytes: number;
+  totalSizeBytes: number;
+  expiredEntries: number;
+  tmdbDataEntries: number;
+  doubanDataEntries: number;
+  hybridDataEntries: number;
+  hits: number;
+  memoryHits: number;
+  diskHits: number;
+  misses: number;
+  hitRatePercent: number;
+  lastWarmedAt?: string;
+  lastPrunedAt?: string;
+  lastClearedAt?: string;
+  recentEntries?: MetadataCacheEntryInfo[];
+}
+
+export interface MetadataCacheClearResult {
+  scope: 'all' | 'data' | 'images' | string;
+  removedEntries: number;
+  freedBytes: number;
+  message: string;
+  stats: MetadataCacheStats;
+}
+
+export interface MetadataCachePruneResult {
+  removedExpired: number;
+  evictedForCap: number;
+  freedBytes: number;
+  message: string;
+  stats: MetadataCacheStats;
+}
+
+export interface MetadataCacheWarmResult {
+  totalSeries: number;
+  metadataWarmed: number;
+  imagesWarmed: number;
+  failedCount: number;
+  durationMs: number;
+  message: string;
+  stats: MetadataCacheStats;
 }
 
 export interface MetadataSearchResponse {
   query?: string;
   source: MetadataSource | string;
   items: CatalogSeriesItem[];
+  cacheHit?: boolean;
   warnings?: string[];
 }
 
@@ -502,6 +577,7 @@ export interface SystemStatus {
   serverTime: string;
   healthChecks: HealthCheckItem[];
   scheduledTasks: ScheduledTaskInfo[];
+  metadataCache?: MetadataCacheStats;
 }
 
 export type UserRole = 'admin' | 'curator' | 'viewer';
