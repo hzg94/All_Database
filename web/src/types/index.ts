@@ -290,6 +290,9 @@ export interface MediaNamingConfig {
   seasonFolderFormat: string;
   replaceIllegalCharacters: boolean;
   createEmptySeriesFolders: boolean;
+  autoCleanFolders?: boolean;
+  cleanMaxDepth?: number;
+  cleanArchiveDir?: string;
 }
 
 export interface AutomationConfig {
@@ -848,6 +851,46 @@ export interface RenameExecutionResult {
   skippedCount: number;
   errors?: string[];
   items: RenameExecutionItem[];
+}
+
+export type FolderCleanupActionType = 'remove' | 'archive';
+
+export interface FolderCleanupRequest {
+  paths?: string[];
+  maxDepth?: number;
+  archiveDir?: string;
+  dryRun: boolean;
+  itemPaths?: string[];
+}
+
+export interface FolderCleanupItem {
+  path: string;
+  relPath: string;
+  scanRoot: string;
+  depth: number;
+  action: FolderCleanupActionType;
+  targetPath?: string;
+  otherFilesCount?: number;
+  sampleFiles?: string[];
+  totalSizeBytes?: number;
+  executed?: boolean;
+  skipped?: boolean;
+  error?: string;
+}
+
+export interface FolderCleanupResult {
+  scannedRoots: string[];
+  scannedDirs: number;
+  maxDepth: number;
+  archiveDir: string;
+  dryRun: boolean;
+  removedDirs: number;
+  archivedDirs: number;
+  archivedFiles: number;
+  skippedDirs: number;
+  reclaimedBytes: number;
+  warnings?: string[];
+  items: FolderCleanupItem[];
 }
 
 export type AIProviderType = 'openai' | 'anthropic' | 'gemini';

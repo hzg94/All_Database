@@ -211,6 +211,29 @@ func ConvertEpisodeAirSlot(series model.Series, ep model.Episode, targetTZ strin
 		return EpisodeAirSlot{}, false
 	}
 
+	if strings.EqualFold(strings.TrimSpace(series.MediaType), "movie") {
+		targetLoc, canonicalTargetTZ, tzErr := ResolveTimezoneLocation(targetTZ)
+		if tzErr != nil || targetLoc == nil {
+			targetLoc = time.FixedZone("Asia/Shanghai", 8*3600)
+			canonicalTargetTZ = "Asia/Shanghai"
+		}
+		runtime := series.RuntimeMinutes
+		if runtime <= 0 {
+			runtime = 115
+		}
+		movieStart := time.Date(parsedDate.Year(), parsedDate.Month(), parsedDate.Day(), 0, 0, 0, 0, targetLoc)
+		return EpisodeAirSlot{
+			LocalDateISO: cleanDate,
+			LocalTimeHM:  "00:00",
+			OriginTZ:     canonicalTargetTZ,
+			OriginTimeHM: "00:00",
+			TargetTZ:     canonicalTargetTZ,
+			StartTime:    movieStart,
+			EndTime:      movieStart.Add(time.Duration(runtime) * time.Minute),
+			DayShift:     0,
+		}, true
+	}
+
 	originTZ, hour, minute := ResolveSeriesOriginBroadcastSlot(series)
 	originLoc, canonicalOriginTZ, err := ResolveTimezoneLocation(originTZ)
 	if err != nil {

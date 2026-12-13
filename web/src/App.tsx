@@ -38,6 +38,7 @@ import { AIScanModal } from './components/AIScanModal';
 import { BackgroundScanBadge } from './components/BackgroundScanBadge';
 import { PosterPickerModal } from './components/PosterPickerModal';
 import { RenamePreviewModal } from './components/RenamePreviewModal';
+import { FolderCleanupModal } from './components/FolderCleanupModal';
 import { CalendarView } from './components/CalendarView';
 import { ActivityView } from './components/ActivityView';
 import { WantedView } from './components/WantedView';
@@ -143,6 +144,10 @@ function AppShell() {
     title: string;
     seriesIds?: string[];
     seasonNumber?: number;
+  } | null>(null);
+  const [folderCleanupTarget, setFolderCleanupTarget] = useState<{
+    title?: string;
+    paths?: string[];
   } | null>(null);
   const [aiScanTarget, setAiScanTarget] = useState<{
     initialPaths?: string[];
@@ -317,6 +322,7 @@ function AppShell() {
         setInteractiveSearchTarget(null);
         setPosterPickerSeriesId(null);
         setRenameModalTarget(null);
+        setFolderCleanupTarget(null);
         setMobileNavOpen(false);
         setNotifOpen(false);
       }
@@ -393,6 +399,7 @@ function AppShell() {
     setInteractiveSearchTarget(null);
     setManualBindTarget(null);
     setFileManagerTarget(null);
+    setFolderCleanupTarget(null);
     setAiScanTarget(null);
     setBackgroundScanJob(null);
     prevScanStateRef.current = null;
@@ -998,9 +1005,11 @@ function AppShell() {
                         series={ws.series}
                         apiKey={activeUser.apiKey}
                         canEdit={canEdit}
+                        enableImageProxy={ws.metadata?.enableImageProxy ?? true}
                         timezone={activeUser.timezone}
                         onChangeTimezone={handleChangeTimezone}
                         onSelectSeries={handleSelectSeries}
+                        onAutoSearchEpisode={handleAutoSearchEpisode}
                         onOpenInteractiveSearch={(s, ep) =>
                           setInteractiveSearchTarget({ series: s, episode: ep })
                         }
@@ -1280,6 +1289,18 @@ function AppShell() {
                                 })
                             : undefined
                         }
+                        onOpenFolderCleanup={
+                          canEdit
+                            ? (paths) =>
+                                setFolderCleanupTarget({
+                                  title:
+                                    paths && paths.length === 1
+                                      ? `自底向上清理多余目录 · ${paths[0]}`
+                                      : '全库自底向上自动清理多余与空文件夹',
+                                  paths,
+                                })
+                            : undefined
+                        }
                         onSaveAutomation={async (cfg) => {
                           const res = await api.updateAutomation(cfg);
                           setData(res.bootstrap);
@@ -1474,6 +1495,7 @@ function AppShell() {
               mode={fileManagerTarget.mode ?? 'manage'}
               rootFolders={ws.rootFolders}
               series={ws.series}
+              naming={ws.naming}
               initialPath={fileManagerTarget.initialPath}
               allowSelectExisting={fileManagerTarget.allowSelectExisting}
               selectPathOnly={fileManagerTarget.selectPathOnly}
@@ -1555,6 +1577,25 @@ function AppShell() {
                     ? `自动重命名完成：${parts.join('，')}`
                     : '文件命名均已符合当前规范'
                 );
+              }}
+            />
+          )}
+        </AnimatePresence>
+
+        <AnimatePresence>
+          {folderCleanupTarget && ws && (
+            <FolderCleanupModal
+              key={`folder-cleanup-${folderCleanupTarget.paths?.join(',') ?? 'all'}`}
+              title={folderCleanupTarget.title}
+              paths={folderCleanupTarget.paths}
+              defaultMaxDepth={ws.naming.cleanMaxDepth ?? 5}
+              defaultArchiveDir={ws.naming.cleanArchiveDir ?? 'archiver'}
+              onClose={() => setFolderCleanupTarget(null)}
+              onCompleted={({ summary, bootstrap }) => {
+                if (bootstrap) {
+                  setData(bootstrap);
+                }
+                notify(summary);
               }}
             />
           )}

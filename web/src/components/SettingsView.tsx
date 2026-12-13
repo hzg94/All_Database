@@ -7,6 +7,7 @@ import {
   Download,
   Eye,
   FolderGit2,
+  FolderMinus,
   FolderOpen,
   FolderPlus,
   FolderSearch,
@@ -91,6 +92,7 @@ interface SettingsViewProps {
   onDeleteRootFolder: (id: string) => Promise<void>;
   onSaveNaming: (naming: MediaNamingConfig) => Promise<void>;
   onOpenGlobalRenamePreview?: () => void;
+  onOpenFolderCleanup?: (paths?: string[]) => void;
   onSaveAutomation: (automation: AutomationConfig) => Promise<void>;
   onSaveMetadata?: (config: MetadataConfig) => Promise<void>;
   onTestMetadata?: (
@@ -156,6 +158,7 @@ export function SettingsView({
   onDeleteRootFolder,
   onSaveNaming,
   onOpenGlobalRenamePreview,
+  onOpenFolderCleanup,
   onSaveAutomation,
   onSaveMetadata,
   onTestMetadata,
@@ -1852,6 +1855,107 @@ export function SettingsView({
                     />
                     自动清理文件名非法字符 (: ? / * &lt; &gt;)
                   </label>
+
+                  {/* Bottom-Up Redundant & Empty Folder Auto-Cleanup Config (Max 5 Levels) */}
+                  <div className="rounded-2xl border border-amber-500/25 bg-amber-500/10 p-4 space-y-3.5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer flex-1 min-w-[220px]">
+                        <input
+                          type="checkbox"
+                          disabled={!isAdmin}
+                          checked={namingDraft.autoCleanFolders ?? false}
+                          onChange={(e) =>
+                            setNamingDraft({
+                              ...namingDraft,
+                              autoCleanFolders: e.target.checked,
+                            })
+                          }
+                          className="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white dark:bg-white/10 accent-amber-600"
+                        />
+                        <div>
+                          <p className="font-semibold text-slate-900">
+                            {tr(
+                              '后台定时自动清理多余与空文件夹（自底向上 · 最高 5 层）',
+                              'Auto-clean redundant & empty folders bottom-up (max 5 levels)'
+                            )}
+                          </p>
+                          <p className="mt-0.5 text-[11px] text-slate-500 leading-relaxed">
+                            {tr(
+                              '从最底层向上逐级扫描存储目录：没有视频但包含其他文件（字幕、NFO、海报等）的文件夹自动移入 archiver 目录下保留层级，什么都没有的空文件夹直接移除',
+                              'Scan bottom-up up to 5 levels: folders without videos that contain other files are moved under archiver, and completely empty folders are removed'
+                            )}
+                          </p>
+                        </div>
+                      </label>
+
+                      {canEdit && onOpenFolderCleanup && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenFolderCleanup()}
+                          className="glass-control inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-white dark:hover:bg-white/[0.08] shrink-0"
+                        >
+                          <FolderMinus className="h-3.5 w-3.5 text-amber-600" />
+                          预览并清理多余目录
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div className="text-xs space-y-1.5">
+                        <span className="text-slate-600">
+                          自底向上最高扫描层级（上限 5 层）
+                        </span>
+                        <div className="glass-control flex items-center justify-between gap-1 rounded-xl p-1">
+                          {[1, 2, 3, 4, 5].map((d) => {
+                            const curDepth = Math.min(
+                              5,
+                              Math.max(1, namingDraft.cleanMaxDepth ?? 5)
+                            );
+                            const active = curDepth === d;
+                            return (
+                              <button
+                                key={d}
+                                type="button"
+                                disabled={!isAdmin}
+                                onClick={() =>
+                                  setNamingDraft({
+                                    ...namingDraft,
+                                    cleanMaxDepth: d,
+                                  })
+                                }
+                                className={`flex-1 rounded-lg py-1 font-mono text-[11px] transition-colors ${
+                                  active
+                                    ? 'bg-amber-500/15 text-amber-900 font-semibold'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                {d} 层
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <label className="block text-xs space-y-1.5">
+                        <span className="text-slate-600">
+                          无视频非空目录归档位置（默认 archiver）
+                        </span>
+                        <input
+                          type="text"
+                          disabled={!isAdmin}
+                          value={namingDraft.cleanArchiveDir ?? 'archiver'}
+                          onChange={(e) =>
+                            setNamingDraft({
+                              ...namingDraft,
+                              cleanArchiveDir: e.target.value,
+                            })
+                          }
+                          placeholder="archiver"
+                          className="glass-control w-full rounded-xl px-3 py-1.5 font-mono text-xs text-slate-900"
+                        />
+                      </label>
+                    </div>
+                  </div>
                 </div>
 
                 {isAdmin && (
@@ -1883,6 +1987,18 @@ export function SettingsView({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {canEdit && onOpenFolderCleanup && rootFolders.length > 0 && (
+                      <motion.button
+                        type="button"
+                        whileHover={{ scale: 1.03 }}
+                        whileTap={{ scale: 0.96 }}
+                        onClick={() => onOpenFolderCleanup()}
+                        className="glass-control inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold text-amber-800 hover:bg-white dark:hover:bg-white/[0.08] whitespace-nowrap"
+                      >
+                        <FolderMinus className="h-3.5 w-3.5 text-amber-600" />
+                        清理多余目录
+                      </motion.button>
+                    )}
                     {canEdit && onOpenAIScan && rootFolders.length > 0 && (
                       <motion.button
                         type="button"
@@ -1999,6 +2115,16 @@ export function SettingsView({
                                     className="text-[11px] font-medium text-emerald-600 hover:text-emerald-700 transition-colors"
                                   >
                                     AI 扫描
+                                  </button>
+                                )}
+                                {canEdit && onOpenFolderCleanup && !rf.isSimulated && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenFolderCleanup([rf.path])}
+                                    title="自底向上扫描清理此根目录下的空文件夹与无视频冗余目录"
+                                    className="text-[11px] font-medium text-amber-700 hover:text-amber-800 transition-colors"
+                                  >
+                                    清理
                                   </button>
                                 )}
                                 {canEdit && onOpenFileManager && (

@@ -12,6 +12,8 @@ import type {
   DigestFlushOutcome,
   DownloadClient,
   FileSystemBrowsePayload,
+  FolderCleanupRequest,
+  FolderCleanupResult,
   HealthCheckReport,
   Indexer,
   IndexerQueryDiag,
@@ -1042,6 +1044,24 @@ export const api = {
       browse: FileSystemBrowsePayload;
       bootstrap?: BootstrapPayload;
     }>('/api/v3/filesystem/delete', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  cleanRedundantFolders: (
+    payload: FolderCleanupRequest & {
+      browsePath?: string;
+      includeFiles?: boolean;
+      showHidden?: boolean;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      result: FolderCleanupResult;
+      summary: string;
+      browse?: FileSystemBrowsePayload;
+      bootstrap?: BootstrapPayload;
+    }>('/api/v3/filesystem/clean-folders', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

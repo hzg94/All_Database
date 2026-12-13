@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -146,10 +147,10 @@ func (s *Service) TestMetadataProvider(ctx context.Context, target string, draft
 
 	normTarget := strings.ToLower(strings.TrimSpace(target))
 	var (
-		okT, okD     bool
-		msT, msD     int
-		msgT, msgD   string
-		ranT, ranD   bool
+		okT, okD   bool
+		msT, msD   int
+		msgT, msgD string
+		ranT, ranD bool
 	)
 	switch normTarget {
 	case "tmdb":
@@ -243,7 +244,12 @@ func buildSeasonsFromHydrated(
 			if rep.EpisodeNumber <= 0 {
 				continue
 			}
-			isFuture := rep.AirDate == "" || rep.AirDate > today
+			var isFuture bool
+			if rep.AirDate == "" {
+				isFuture = rep.Status != model.EpisodeMissing && rep.Status != model.EpisodeDownloaded
+			} else {
+				isFuture = rep.AirDate > today
+			}
 			var monitored bool
 			switch strategy {
 			case model.MonitorAll:
@@ -292,58 +298,115 @@ func buildSeasonsFromHydrated(
 	return seasons
 }
 
+type mergeMetadataOptions struct {
+	OverwriteTitle     bool
+	Rebind             bool
+	ReplaceExternalIDs bool
+	ActiveQueueEpIDs   map[string]bool
+}
+
+func episodeHasProtectedState(ep model.Episode, activeQueueEpIDs map[string]bool) bool {
+	if ep.Status == model.EpisodeDownloaded || ep.Status == model.EpisodeDownloading {
+		return true
+	}
+	if strings.TrimSpace(ep.FilePath) != "" {
+		return true
+	}
+	if len(activeQueueEpIDs) > 0 && activeQueueEpIDs[ep.ID] {
+		return true
+	}
+	return false
+}
+
 // mergeExternalMetadataIntoSeries non-destructively merges hydrated TMDB/Douban metadata and episodes into an existing Series.
 func mergeExternalMetadataIntoSeries(ser *model.Series, hydrated model.CatalogSeriesItem, today string, overwriteTitle bool) int {
+	return mergeExternalMetadataIntoSeriesWithOptions(ser, hydrated, today, mergeMetadataOptions{
+		OverwriteTitle: overwriteTitle,
+	})
+}
+
+func mergeExternalMetadataIntoSeriesWithOptions(
+	ser *model.Series,
+	hydrated model.CatalogSeriesItem,
+	today string,
+	opts mergeMetadataOptions,
+) int {
 	updated := 0
-	if overwriteTitle && strings.TrimSpace(hydrated.Title) != "" {
+	switchingWork := opts.ReplaceExternalIDs &&
+		((hydrated.TmdbID > 0 && ser.TmdbID != hydrated.TmdbID) ||
+			(strings.TrimSpace(hydrated.DoubanID) != "" && ser.DoubanID != strings.TrimSpace(hydrated.DoubanID)) ||
+			(hydrated.TmdbID == 0 && ser.TmdbID > 0) ||
+			(strings.TrimSpace(hydrated.DoubanID) == "" && ser.DoubanID != ""))
+
+	if (opts.OverwriteTitle || strings.TrimSpace(ser.Title) == "") && strings.TrimSpace(hydrated.Title) != "" {
 		ser.Title = strings.TrimSpace(hydrated.Title)
 	}
-	if strings.TrimSpace(hydrated.OriginalTitle) != "" && (overwriteTitle || ser.OriginalTitle == "" || ser.OriginalTitle == ser.Title) {
+	if strings.TrimSpace(hydrated.OriginalTitle) != "" && (opts.Rebind || opts.OverwriteTitle || ser.OriginalTitle == "" || ser.OriginalTitle == ser.Title) {
 		ser.OriginalTitle = strings.TrimSpace(hydrated.OriginalTitle)
 	}
-	if hydrated.Year > 0 && (overwriteTitle || ser.Year == 0) {
+	if hydrated.Year > 0 && (opts.Rebind || opts.OverwriteTitle || ser.Year == 0) {
 		ser.Year = hydrated.Year
 	}
 	if hydrated.MediaType != "" {
 		ser.MediaType = hydrated.MediaType
 	}
+	if hydrated.SeriesType != "" {
+		ser.SeriesType = hydrated.SeriesType
+	}
 	if hydrated.Source != "" {
 		ser.Source = hydrated.Source
 	}
-	if hydrated.TmdbID > 0 {
+
+	if opts.ReplaceExternalIDs {
 		ser.TmdbID = hydrated.TmdbID
+		ser.DoubanID = strings.TrimSpace(hydrated.DoubanID)
+		ser.ImdbID = strings.TrimSpace(hydrated.ImdbID)
+	} else {
+		if hydrated.TmdbID > 0 {
+			ser.TmdbID = hydrated.TmdbID
+		}
+		if hydrated.DoubanID != "" {
+			ser.DoubanID = hydrated.DoubanID
+		}
+		if hydrated.ImdbID != "" {
+			ser.ImdbID = hydrated.ImdbID
+		}
 	}
-	if hydrated.DoubanID != "" {
-		ser.DoubanID = hydrated.DoubanID
-	}
-	if hydrated.ImdbID != "" {
-		ser.ImdbID = hydrated.ImdbID
-	}
+
 	if hydrated.PosterURL != "" {
 		ser.PosterURL = hydrated.PosterURL
+	} else if switchingWork {
+		ser.PosterURL = ""
 	}
 	if hydrated.BackdropURL != "" {
 		ser.BackdropURL = hydrated.BackdropURL
+	} else if switchingWork {
+		ser.BackdropURL = ""
 	}
+
 	if hydrated.Rating > 0 {
 		ser.Rating = hydrated.Rating
+	} else if switchingWork {
+		ser.Rating = hydrated.DoubanRating
 	}
 	if hydrated.DoubanRating > 0 {
 		ser.DoubanRating = hydrated.DoubanRating
+	} else if switchingWork && strings.TrimSpace(hydrated.DoubanID) == "" {
+		ser.DoubanRating = 0
 	}
-	if hydrated.VoteCount > 0 {
+	if hydrated.VoteCount > 0 || switchingWork {
 		ser.VoteCount = hydrated.VoteCount
 	}
-	if len(hydrated.Cast) > 0 {
+	if len(hydrated.Cast) > 0 || switchingWork {
 		ser.Cast = hydrated.Cast
 	}
-	if len(hydrated.Directors) > 0 {
+	if len(hydrated.Directors) > 0 || switchingWork {
 		ser.Directors = hydrated.Directors
 	}
-	if hydrated.OriginCountry != "" {
+	if hydrated.OriginCountry != "" || switchingWork {
 		ser.OriginCountry = hydrated.OriginCountry
 	}
-	if hydrated.Network != "" && (overwriteTitle || ser.Network == "" || ser.Network == "Streaming" || strings.HasPrefix(ser.Network, "TMDB") || strings.HasPrefix(ser.Network, "豆瓣")) {
+	if hydrated.Network != "" && (opts.Rebind || opts.OverwriteTitle || ser.Network == "" || ser.Network == "Streaming" || strings.HasPrefix(ser.Network, "TMDB") || strings.HasPrefix(ser.Network, "豆瓣")) {
 		ser.Network = hydrated.Network
 	}
 	if hydrated.Status != "" {
@@ -359,9 +422,10 @@ func mergeExternalMetadataIntoSeries(ser *model.Series, hydrated model.CatalogSe
 		ser.Overview = strings.TrimSpace(hydrated.Overview)
 	}
 
-	// Only merge seasons/episodes when hydrated source comes from TMDB/Hybrid (real episode guide) or series currently has no seasons
-	hasRealSeasons := len(hydrated.Seasons) > 0 && (hydrated.TmdbID > 0 || len(ser.Seasons) == 0)
-	if !hasRealSeasons {
+	// Merge seasons/episodes when hydrated source comes from TMDB/Hybrid, when series currently has no seasons,
+	// or when the user explicitly re-matched metadata (e.g. fixing a 40-ep wrong match via TMDB or Douban).
+	shouldMergeSeasons := len(hydrated.Seasons) > 0 && (hydrated.TmdbID > 0 || len(ser.Seasons) == 0 || opts.Rebind)
+	if !shouldMergeSeasons {
 		return updated
 	}
 
@@ -370,25 +434,38 @@ func mergeExternalMetadataIntoSeries(ser *model.Series, hydrated model.CatalogSe
 		existingSeasonMap[ser.Seasons[i].SeasonNumber] = &ser.Seasons[i]
 	}
 
+	hydratedSeasonNums := make(map[int]bool, len(hydrated.Seasons))
 	for _, hs := range hydrated.Seasons {
 		if hs.SeasonNumber <= 0 || len(hs.Episodes) == 0 {
 			continue
 		}
+		hydratedSeasonNums[hs.SeasonNumber] = true
 		targetSeason, exists := existingSeasonMap[hs.SeasonNumber]
 		if !exists {
-			// Append brand-new season
 			newEps := make([]model.Episode, 0, len(hs.Episodes))
 			for _, hep := range hs.Episodes {
-				isFuture := hep.AirDate == "" || hep.AirDate > today
+				if hep.EpisodeNumber <= 0 {
+					continue
+				}
+				var isFuture bool
+				if hep.AirDate == "" {
+					isFuture = hep.Status != model.EpisodeMissing && hep.Status != model.EpisodeDownloaded
+				} else {
+					isFuture = hep.AirDate > today
+				}
 				st := model.EpisodeMissing
 				if isFuture {
 					st = model.EpisodeUpcoming
+				}
+				epTitle := strings.TrimSpace(hep.Title)
+				if epTitle == "" {
+					epTitle = fmt.Sprintf("第 %d 集", hep.EpisodeNumber)
 				}
 				newEps = append(newEps, model.Episode{
 					ID:            fmt.Sprintf("ep-%s-s%de%d", ser.ID, hs.SeasonNumber, hep.EpisodeNumber),
 					SeasonNumber:  hs.SeasonNumber,
 					EpisodeNumber: hep.EpisodeNumber,
-					Title:         hep.Title,
+					Title:         epTitle,
 					AirDate:       hep.AirDate,
 					Overview:      hep.Overview,
 					StillURL:      hep.StillURL,
@@ -398,6 +475,9 @@ func mergeExternalMetadataIntoSeries(ser *model.Series, hydrated model.CatalogSe
 				})
 				updated++
 			}
+			sort.Slice(newEps, func(a, b int) bool {
+				return newEps[a].EpisodeNumber < newEps[b].EpisodeNumber
+			})
 			ser.Seasons = append(ser.Seasons, model.Season{
 				SeasonNumber: hs.SeasonNumber,
 				Title:        hs.Title,
@@ -413,11 +493,14 @@ func mergeExternalMetadataIntoSeries(ser *model.Series, hydrated model.CatalogSe
 		if hs.Title != "" {
 			targetSeason.Title = hs.Title
 		}
-		if hs.Overview != "" {
+		if hs.Overview != "" || switchingWork {
 			targetSeason.Overview = hs.Overview
 		}
-		if hs.PosterURL != "" {
+		if hs.PosterURL != "" || switchingWork {
 			targetSeason.PosterURL = hs.PosterURL
+		}
+		if hs.AirDate != "" {
+			targetSeason.AirDate = hs.AirDate
 		}
 
 		epMap := make(map[int]*model.Episode, len(targetSeason.Episodes))
@@ -425,7 +508,12 @@ func mergeExternalMetadataIntoSeries(ser *model.Series, hydrated model.CatalogSe
 			epMap[targetSeason.Episodes[k].EpisodeNumber] = &targetSeason.Episodes[k]
 		}
 
+		hydratedEpNums := make(map[int]bool, len(hs.Episodes))
 		for _, hep := range hs.Episodes {
+			if hep.EpisodeNumber <= 0 {
+				continue
+			}
+			hydratedEpNums[hep.EpisodeNumber] = true
 			if existingEp, ok := epMap[hep.EpisodeNumber]; ok {
 				if hep.Title != "" && existingEp.Title != hep.Title {
 					existingEp.Title = hep.Title
@@ -435,30 +523,42 @@ func mergeExternalMetadataIntoSeries(ser *model.Series, hydrated model.CatalogSe
 					existingEp.AirDate = hep.AirDate
 					updated++
 				}
-				if hep.Overview != "" {
+				if hep.Overview != "" || switchingWork {
 					existingEp.Overview = hep.Overview
 				}
-				if hep.StillURL != "" {
+				if hep.StillURL != "" || switchingWork {
 					existingEp.StillURL = hep.StillURL
 				}
-				if hep.Rating > 0 {
+				if hep.Rating > 0 || switchingWork {
 					existingEp.Rating = hep.Rating
 				}
 				if existingEp.Status == model.EpisodeUpcoming && existingEp.AirDate != "" && existingEp.AirDate <= today {
 					existingEp.Status = model.EpisodeMissing
 					updated++
+				} else if existingEp.Status == model.EpisodeMissing && (existingEp.AirDate > today || (existingEp.AirDate == "" && hep.Status == model.EpisodeUpcoming)) && !episodeHasProtectedState(*existingEp, opts.ActiveQueueEpIDs) {
+					existingEp.Status = model.EpisodeUpcoming
+					updated++
 				}
 			} else {
-				isFuture := hep.AirDate == "" || hep.AirDate > today
+				var isFuture bool
+				if hep.AirDate == "" {
+					isFuture = hep.Status != model.EpisodeMissing && hep.Status != model.EpisodeDownloaded
+				} else {
+					isFuture = hep.AirDate > today
+				}
 				st := model.EpisodeMissing
 				if isFuture {
 					st = model.EpisodeUpcoming
+				}
+				epTitle := strings.TrimSpace(hep.Title)
+				if epTitle == "" {
+					epTitle = fmt.Sprintf("第 %d 集", hep.EpisodeNumber)
 				}
 				targetSeason.Episodes = append(targetSeason.Episodes, model.Episode{
 					ID:            fmt.Sprintf("ep-%s-s%de%d", ser.ID, hs.SeasonNumber, hep.EpisodeNumber),
 					SeasonNumber:  hs.SeasonNumber,
 					EpisodeNumber: hep.EpisodeNumber,
-					Title:         hep.Title,
+					Title:         epTitle,
 					AirDate:       hep.AirDate,
 					Overview:      hep.Overview,
 					StillURL:      hep.StillURL,
@@ -469,23 +569,73 @@ func mergeExternalMetadataIntoSeries(ser *model.Series, hydrated model.CatalogSe
 				updated++
 			}
 		}
+
+		// On explicit re-match, prune leftover unbound episode slots (e.g. E13..E40 from a wrong 40-ep match)
+		if opts.Rebind {
+			keptEps := make([]model.Episode, 0, len(targetSeason.Episodes))
+			for _, ep := range targetSeason.Episodes {
+				if hydratedEpNums[ep.EpisodeNumber] || episodeHasProtectedState(ep, opts.ActiveQueueEpIDs) {
+					keptEps = append(keptEps, ep)
+				} else {
+					updated++
+				}
+			}
+			targetSeason.Episodes = keptEps
+		}
+
+		sort.Slice(targetSeason.Episodes, func(a, b int) bool {
+			return targetSeason.Episodes[a].EpisodeNumber < targetSeason.Episodes[b].EpisodeNumber
+		})
 	}
+
+	// On explicit re-match, prune stale seasons not present in hydrated metadata unless they hold bound/downloading episodes
+	if opts.Rebind {
+		keptSeasons := make([]model.Season, 0, len(ser.Seasons))
+		for _, sea := range ser.Seasons {
+			if hydratedSeasonNums[sea.SeasonNumber] {
+				keptSeasons = append(keptSeasons, sea)
+				continue
+			}
+			var protectedEps []model.Episode
+			for _, ep := range sea.Episodes {
+				if episodeHasProtectedState(ep, opts.ActiveQueueEpIDs) {
+					protectedEps = append(protectedEps, ep)
+				} else {
+					updated++
+				}
+			}
+			if len(protectedEps) > 0 {
+				sea.Episodes = protectedEps
+				keptSeasons = append(keptSeasons, sea)
+			} else {
+				updated++
+			}
+		}
+		ser.Seasons = keptSeasons
+	}
+
+	sort.Slice(ser.Seasons, func(a, b int) bool {
+		return ser.Seasons[a].SeasonNumber < ser.Seasons[b].SeasonNumber
+	})
 
 	return updated
 }
 
 // MatchSeriesMetadata binds a library series to a TMDB/Douban entry and immediately syncs posters, ratings, cast, and episode guide.
 func (s *Service) MatchSeriesMetadata(ctx context.Context, seriesID string, match model.CatalogSeriesItem, overwriteTitle bool) (model.Series, int, error) {
+	explicitSelection := match.TmdbID > 0 || strings.TrimSpace(match.DoubanID) != ""
+
 	s.mu.RLock()
 	exists := false
 	for _, ser := range s.state.Workspace.Series {
 		if ser.ID == seriesID {
 			exists = true
-			if match.TmdbID == 0 && match.DoubanID == "" {
+			if !explicitSelection {
 				match.TmdbID = ser.TmdbID
 				match.DoubanID = ser.DoubanID
 				match.ImdbID = ser.ImdbID
 				match.MediaType = ser.MediaType
+				match.SeriesType = ser.SeriesType
 				match.Title = ser.Title
 				match.OriginalTitle = ser.OriginalTitle
 				match.Year = ser.Year
@@ -508,20 +658,39 @@ func (s *Service) MatchSeriesMetadata(ctx context.Context, seriesID string, matc
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	today := FormatTodayISO(time.Now())
-	nowLabel := FormatLocalTimestamp(time.Now())
+	loc, _ := s.primaryLocationLocked()
+	nowInTZ := time.Now().In(loc)
+	today := FormatTodayISO(nowInTZ)
+	nowLabel := FormatLocalTimestamp(nowInTZ)
+
+	activeQueueEpIDs := make(map[string]bool, len(s.state.Workspace.Queue))
+	for _, q := range s.state.Workspace.Queue {
+		if q.SeriesID == seriesID && q.EpisodeID != "" {
+			activeQueueEpIDs[q.EpisodeID] = true
+		}
+	}
 
 	for i := range s.state.Workspace.Series {
 		if s.state.Workspace.Series[i].ID != seriesID {
 			continue
 		}
 		ser := &s.state.Workspace.Series[i]
-		updated := mergeExternalMetadataIntoSeries(ser, hydrated, today, overwriteTitle)
+		updated := mergeExternalMetadataIntoSeriesWithOptions(ser, hydrated, today, mergeMetadataOptions{
+			OverwriteTitle:     overwriteTitle,
+			Rebind:             true,
+			ReplaceExternalIDs: explicitSelection,
+			ActiveQueueEpIDs:   activeQueueEpIDs,
+		})
+		normalizeSeriesSlices(ser)
 		ser.LastRefreshedAt = nowLabel
+		if ser.Monitored && updated > 0 {
+			s.bumpRssLibraryMonitorVersionLocked()
+		}
 		if s.state.Workspace.Naming.RenameEpisodes && s.state.Workspace.Naming.AutoRenameOnUpdate {
 			rRes := s.executeRenameLocked(map[string]bool{seriesID: true}, nil, nil, s.state.Workspace.Naming.AutoRenameOnScan, false, "元数据匹配自动重命名")
 			updated += rRes.RenamedCount + rRes.ImportedCount
 		}
+		s.ensureEmptySeriesFoldersLocked(map[string]bool{seriesID: true})
 		if err := s.persistLocked(); err != nil {
 			return model.Series{}, 0, err
 		}

@@ -49,10 +49,12 @@ import {
   type ManualBindCandidate,
   type ManualBindItemInput,
   type ManualBindMode,
+  type MediaNamingConfig,
   type QualityTier,
   type RootFolder,
   type Series,
 } from '@/types';
+import { FolderCleanupModal } from './FolderCleanupModal';
 import { GlassSelect } from './GlassSelect';
 
 export type FileManagerMode = 'manage' | 'pick';
@@ -61,6 +63,7 @@ export interface FileManagerModalProps {
   mode?: FileManagerMode;
   rootFolders: RootFolder[];
   series?: Series[];
+  naming?: MediaNamingConfig;
   initialPath?: string;
   allowSelectExisting?: boolean;
   selectPathOnly?: boolean;
@@ -162,6 +165,7 @@ export function FileManagerModal({
   mode = 'manage',
   rootFolders,
   series = [],
+  naming,
   initialPath = '',
   allowSelectExisting = false,
   selectPathOnly = false,
@@ -244,6 +248,7 @@ export function FileManagerModal({
   const [virtualTotalGB, setVirtualTotalGB] = useState(8000);
   const [submittingMount, setSubmittingMount] = useState(false);
   const [unmountingId, setUnmountingId] = useState<string | null>(null);
+  const [cleanupOpen, setCleanupOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
@@ -391,6 +396,7 @@ export function FileManagerModal({
   // Intercept Escape so closing active drawers/inputs doesn't close parent modals underneath
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (cleanupOpen) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -419,6 +425,7 @@ export function FileManagerModal({
   }, [
     activePane,
     browse,
+    cleanupOpen,
     confirmDeletePaths,
     creatingFolder,
     editingAddress,
@@ -1426,8 +1433,22 @@ export function FileManagerModal({
                     </AnimatePresence>
                   </div>
 
-                  {/* Action Buttons: AI Scan, Mount Toggle & New Folder */}
+                  {/* Action Buttons: Clean Redundant Folders, AI Scan, Mount Toggle & New Folder */}
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {canEdit && !isPicker && browse?.exists && !browse.isSimulated && (
+                      <motion.button
+                        type="button"
+                        whileHover={{ scale: 1.02 }}
+                        whileTap={{ scale: 0.96 }}
+                        disabled={initialLoading || !currentPath}
+                        onClick={() => setCleanupOpen(true)}
+                        title="从最底层向上（最高 5 层）扫描当前目录：无视频但有其他文件的文件夹移入 archiver 下，空文件夹直接移除"
+                        className="glass-control inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-white dark:hover:bg-white/[0.08] transition-colors disabled:opacity-40"
+                      >
+                        <FolderMinus className="h-3.5 w-3.5 text-amber-600" />
+                        <span className="hidden xl:inline">清理多余目录</span>
+                      </motion.button>
+                    )}
                     {canEdit && !isPicker && onOpenAIScanPath && (
                       <motion.button
                         type="button"
@@ -3202,6 +3223,31 @@ export function FileManagerModal({
           </div>
         </div>
       </motion.div>
+
+      <AnimatePresence>
+        {cleanupOpen && (
+          <FolderCleanupModal
+            key={`fm-cleanup-${currentPath}`}
+            title={`清理多余与空文件夹 · ${currentPath}`}
+            paths={[currentPath]}
+            defaultMaxDepth={naming?.cleanMaxDepth ?? 5}
+            defaultArchiveDir={naming?.cleanArchiveDir ?? 'archiver'}
+            onClose={() => setCleanupOpen(false)}
+            onCompleted={({ summary, bootstrap }) => {
+              if (bootstrap) {
+                onBootstrapUpdated?.(bootstrap);
+              }
+              flashBanner(summary);
+              onNotify?.(summary);
+              void loadDirectory(currentPath, {
+                files: includeFiles,
+                hidden: showHidden,
+                historyAction: 'replace',
+              });
+            }}
+          />
+        )}
+      </AnimatePresence>
     </motion.div>
   );
 }

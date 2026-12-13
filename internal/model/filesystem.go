@@ -124,3 +124,52 @@ type ManualBindResponse struct {
 	Mode       ManualBindMode         `json:"mode"`
 	Results    []ManualBindItemResult `json:"results"`
 }
+
+// FolderCleanupActionType specifies the bottom-up cleanup action for a video-free folder.
+type FolderCleanupActionType string
+
+const (
+	FolderCleanupRemove  FolderCleanupActionType = "remove"  // 空文件夹直接移除
+	FolderCleanupArchive FolderCleanupActionType = "archive" // 无视频但包含其他文件，移动到 archiver 下
+)
+
+// FolderCleanupRequest is sent to POST /api/v3/filesystem/clean-folders.
+type FolderCleanupRequest struct {
+	Paths      []string `json:"paths,omitempty"`      // 扫描根目录列表；为空则扫描全部本地已挂载媒体库根目录
+	MaxDepth   int      `json:"maxDepth,omitempty"`   // 最高扫描层级（1~5，默认 5）
+	ArchiveDir string   `json:"archiveDir,omitempty"` // 归档目录名称或绝对路径（默认 "archiver"）
+	DryRun     bool     `json:"dryRun,omitempty"`     // true 仅预览，false 执行物理移动/移除
+	ItemPaths  []string `json:"itemPaths,omitempty"`  // 可选：仅执行预览列表中勾选的指定文件夹路径
+}
+
+// FolderCleanupItem describes a single redundant or empty folder discovered during bottom-up scanning.
+type FolderCleanupItem struct {
+	Path            string                  `json:"path"`
+	RelPath         string                  `json:"relPath"`
+	ScanRoot        string                  `json:"scanRoot"`
+	Depth           int                     `json:"depth"`
+	Action          FolderCleanupActionType `json:"action"` // "remove" | "archive"
+	TargetPath      string                  `json:"targetPath,omitempty"`
+	OtherFilesCount int                     `json:"otherFilesCount"`
+	SampleFiles     []string                `json:"sampleFiles,omitempty"`
+	TotalSizeBytes  int64                   `json:"totalSizeBytes,omitempty"`
+	Executed        bool                    `json:"executed,omitempty"`
+	Skipped         bool                    `json:"skipped,omitempty"`
+	Error           string                  `json:"error,omitempty"`
+}
+
+// FolderCleanupResult summarizes a bottom-up folder cleanup preview or execution run.
+type FolderCleanupResult struct {
+	ScannedRoots   []string            `json:"scannedRoots"`
+	MaxDepth       int                 `json:"maxDepth"`
+	ArchiveDir     string              `json:"archiveDir"`
+	DryRun         bool                `json:"dryRun"`
+	ScannedDirs    int                 `json:"scannedDirs"`
+	RemovedDirs    int                 `json:"removedDirs"`
+	ArchivedDirs   int                 `json:"archivedDirs"`
+	ArchivedFiles  int                 `json:"archivedFiles"`
+	ReclaimedBytes int64               `json:"reclaimedBytes,omitempty"`
+	SkippedDirs    int                 `json:"skippedDirs,omitempty"`
+	Warnings       []string            `json:"warnings,omitempty"`
+	Items          []FolderCleanupItem `json:"items"`
+}

@@ -36,6 +36,14 @@ func CanonicalScheduledTasks() []model.ScheduledTaskInfo {
 			LastResult:      "等待首次执行",
 		},
 		{
+			ID:              "task-clean-folders",
+			Name:            "多余与空文件夹自底向上自动清理",
+			Description:     "从最底层向上扫描存储目录（最高 5 层）：无视频但含其他文件的目录自动移入 archiver 下，完全空白的目录直接移除",
+			IntervalMinutes: 60,
+			LastRunAt:       "尚未运行",
+			LastResult:      "等待首次执行",
+		},
+		{
 			ID:              "task-refresh-series",
 			Name:            "剧集排期与磁盘扫描",
 			Description:     "同步剧集播出日期状态（即将播出 → 缺失）并更新媒体根目录可用容量",
@@ -427,6 +435,7 @@ func (s *Service) DueScheduledTasks(now time.Time, minuteUnit time.Duration) []s
 
 	aiAutoEligible := aiCfg.Enabled && aiCfg.AutoScanOnSchedule && hasRoots && ai.ValidateConfig(aiCfg, true) == nil
 	renameAutoEligible := naming.RenameEpisodes && naming.AutoRenameOnScan
+	cleanAutoEligible := naming.AutoCleanFolders && hasRoots
 
 	s.schedMu.Lock()
 	s.ensureSchedulerStateLocked()
@@ -442,6 +451,10 @@ func (s *Service) DueScheduledTasks(now time.Time, minuteUnit time.Duration) []s
 			}
 		case "task-auto-rename":
 			if !renameAutoEligible {
+				continue
+			}
+		case "task-clean-folders":
+			if !cleanAutoEligible {
 				continue
 			}
 		}
@@ -484,6 +497,9 @@ func (s *Service) RunScheduledTaskAuto(ctx context.Context, taskID string) {
 
 	case "task-auto-rename":
 		s.runScheduledAutoRename()
+
+	case "task-clean-folders":
+		s.runScheduledCleanFolders()
 
 	case "task-refresh-series":
 		_, _ = s.RunScheduledTask("task-refresh-series")
@@ -542,6 +558,57 @@ func (s *Service) runScheduledAutoRename() {
 		"result":      result,
 		"autoRenamed": res.RenamedCount + res.ImportedCount,
 	})
+}
+
+func (s *Service) runCleanFoldersTask(taskID, trigger string) (string, error) {
+	s.setScheduledTaskRunning(taskID, true)
+	defer s.setScheduledTaskRunning(taskID, false)
+
+	res, err := s.cleanRedundantFoldersInternal(model.FolderCleanupRequest{
+		DryRun: false,
+	}, trigger)
+	now := time.Now()
+	nowLabel := FormatLocalTimestamp(now)
+	if err != nil {
+		s.recordScheduledTaskRun(taskID, now)
+		return "", err
+	}
+
+	summary := FormatFolderCleanupSummary(res)
+	s.mu.Lock()
+	for i := range s.state.Workspace.ScheduledTasks {
+		if s.state.Workspace.ScheduledTasks[i].ID == taskID {
+			s.state.Workspace.ScheduledTasks[i].LastRunAt = nowLabel
+			s.state.Workspace.ScheduledTasks[i].LastResult = summary
+			s.state.Workspace.ScheduledTasks[i].Running = false
+			break
+		}
+	}
+	if err := s.persistLocked(); err != nil {
+		s.mu.Unlock()
+		return "", err
+	}
+	s.mu.Unlock()
+
+	s.recordScheduledTaskRun(taskID, now)
+	s.broadcastState("workspace_updated", map[string]any{
+		"task":         taskID,
+		"result":       summary,
+		"removedDirs":  res.RemovedDirs,
+		"archivedDirs": res.ArchivedDirs,
+	})
+	return summary, nil
+}
+
+func (s *Service) runScheduledCleanFolders() {
+	s.mu.RLock()
+	naming, _ := NormalizeNamingConfig(s.state.Workspace.Naming, false)
+	s.mu.RUnlock()
+	if !naming.AutoCleanFolders {
+		s.recordScheduledTaskRun("task-clean-folders", time.Now())
+		return
+	}
+	_, _ = s.runCleanFoldersTask("task-clean-folders", "scheduled")
 }
 
 func (s *Service) runScheduledNotificationDigest(now time.Time) {

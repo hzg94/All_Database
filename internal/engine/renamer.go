@@ -72,6 +72,12 @@ func NormalizeNamingConfig(cfg model.MediaNamingConfig, isStartupMigration bool)
 		cfg.AnimeEpisodeFormat = model.DefaultEpisodeFormat
 		cfg.DailyEpisodeFormat = model.DefaultEpisodeFormat
 		cfg.SeasonFolderFormat = model.DefaultSeasonFolderFormat
+		cfg.CleanMaxDepth = NormalizeFolderCleanMaxDepth(cfg.CleanMaxDepth)
+		if arch, err := NormalizeFolderCleanArchiveDir(cfg.CleanArchiveDir); err == nil {
+			cfg.CleanArchiveDir = arch
+		} else {
+			cfg.CleanArchiveDir = model.DefaultFolderCleanArchiveDir
+		}
 		return cfg, true
 	}
 
@@ -98,6 +104,24 @@ func NormalizeNamingConfig(cfg model.MediaNamingConfig, isStartupMigration bool)
 			cfg.AutoRenameOnUpdate = true
 			cfg.AutoRenameOnScan = true
 			cfg.RenameSidecarFiles = true
+		}
+	}
+
+	normDepth := NormalizeFolderCleanMaxDepth(cfg.CleanMaxDepth)
+	if cfg.CleanMaxDepth != normDepth {
+		cfg.CleanMaxDepth = normDepth
+		if !isStartupMigration {
+			changed = true
+		}
+	}
+	normArchive, archErr := NormalizeFolderCleanArchiveDir(cfg.CleanArchiveDir)
+	if archErr != nil {
+		normArchive = model.DefaultFolderCleanArchiveDir
+	}
+	if cfg.CleanArchiveDir != normArchive {
+		cfg.CleanArchiveDir = normArchive
+		if !isStartupMigration {
+			changed = true
 		}
 	}
 

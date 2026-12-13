@@ -1291,7 +1291,7 @@ func resolveAnchoredInPlaceSeriesDir(ser model.Series, cleanRoot string) string 
 // whenever MediaNamingConfig.CreateEmptySeriesFolders is enabled.
 func (s *Service) ensureEmptySeriesFoldersLocked(seriesIDSet map[string]bool) int {
 	naming, _ := NormalizeNamingConfig(s.state.Workspace.Naming, false)
-	if !naming.CreateEmptySeriesFolders {
+	if !naming.CreateEmptySeriesFolders || naming.AutoCleanFolders {
 		return 0
 	}
 

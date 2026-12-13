@@ -1416,6 +1416,36 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, resp)
 	}))
 
+	s.mux.HandleFunc("POST /api/v3/filesystem/clean-folders", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			model.FolderCleanupRequest
+			BrowsePath   string `json:"browsePath"`
+			IncludeFiles bool   `json:"includeFiles"`
+			ShowHidden   bool   `json:"showHidden"`
+		}
+		if err := decodeOptionalJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		res, err := s.svc.CleanRedundantFolders(req.FolderCleanupRequest)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		resp := map[string]any{
+			"ok":      true,
+			"result":  res,
+			"summary": engine.FormatFolderCleanupSummary(res),
+		}
+		if browseDir := strings.TrimSpace(req.BrowsePath); browseDir != "" {
+			resp["browse"] = s.svc.BrowseFileSystem(browseDir, req.IncludeFiles, req.ShowHidden)
+		}
+		if !req.DryRun {
+			resp["bootstrap"] = s.svc.GetBootstrapPayload()
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
 	s.mux.HandleFunc("POST /api/v3/settings/root-folders", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Path            string  `json:"path"`

@@ -31,6 +31,38 @@ func normalizeMatchTitle(s string) string {
 	return titleNormalizeRegex.ReplaceAllString(clean, "")
 }
 
+// IsAnimeCatalogItem reports whether a catalog item is categorized as animation/anime.
+func IsAnimeCatalogItem(it model.CatalogSeriesItem) bool {
+	if it.SeriesType == model.SeriesAnime {
+		return true
+	}
+	for _, g := range it.Genres {
+		if strings.Contains(g, "动画") || strings.EqualFold(strings.TrimSpace(g), "Animation") {
+			return true
+		}
+	}
+	return false
+}
+
+// HasDefinitiveGenreInfo reports whether a catalog item carries real genre/type classification
+// (as opposed to a minimal Douban subject_suggest placeholder that lacks genre fields).
+func HasDefinitiveGenreInfo(it model.CatalogSeriesItem) bool {
+	if IsAnimeCatalogItem(it) {
+		return true
+	}
+	if it.TmdbID > 0 || it.Source == model.MetadataSourceTMDB || it.Source == model.MetadataSourceHybrid {
+		return true
+	}
+	if strings.HasPrefix(strings.TrimSpace(it.Overview), "豆瓣词条 #") {
+		return false
+	}
+	return len(it.Genres) > 0
+}
+
+func hasExplicitLaterSeasonTitle(it model.CatalogSeriesItem) bool {
+	return doubanSeasonNameRegex.MatchString(it.Title) && parseDoubanSeasonNumber(it.Title) > 1
+}
+
 func titlesMatch(a, b model.CatalogSeriesItem) bool {
 	if a.ImdbID != "" && b.ImdbID != "" && strings.EqualFold(a.ImdbID, b.ImdbID) {
 		return true
@@ -38,8 +70,19 @@ func titlesMatch(a, b model.CatalogSeriesItem) bool {
 	if a.MediaType != "" && b.MediaType != "" && a.MediaType != b.MediaType {
 		return false
 	}
-	if a.Year > 0 && b.Year > 0 && int(math.Abs(float64(a.Year-b.Year))) > 1 {
+	if HasDefinitiveGenreInfo(a) && HasDefinitiveGenreInfo(b) && IsAnimeCatalogItem(a) != IsAnimeCatalogItem(b) {
 		return false
+	}
+	if a.Year > 0 && b.Year > 0 {
+		diff := int(math.Abs(float64(a.Year - b.Year)))
+		if diff > 1 {
+			// Allow Douban per-season entries (e.g. "全职高手 第二季", 2020) to match TMDB multi-season entries anchored at Season 1's premiere year (e.g. 2017)
+			aLaterSeasonOfB := hasExplicitLaterSeasonTitle(a) && b.Year < a.Year && diff <= 15
+			bLaterSeasonOfA := hasExplicitLaterSeasonTitle(b) && a.Year < b.Year && diff <= 15
+			if !aLaterSeasonOfB && !bLaterSeasonOfA {
+				return false
+			}
+		}
 	}
 	keysA := []string{normalizeMatchTitle(a.Title), normalizeMatchTitle(a.OriginalTitle)}
 	keysB := []string{normalizeMatchTitle(b.Title), normalizeMatchTitle(b.OriginalTitle)}
@@ -55,6 +98,7 @@ func titlesMatch(a, b model.CatalogSeriesItem) bool {
 	}
 	return false
 }
+
 
 // MergeMetadataItems fuses a TMDB item and a Douban item into a single enriched hybrid item.
 func MergeMetadataItems(tmdbItem, doubanItem model.CatalogSeriesItem, preferSource model.MetadataSource) model.CatalogSeriesItem {

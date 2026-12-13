@@ -272,3 +272,315 @@ func TestMetadataAPIEndToEnd(t *testing.T) {
 		t.Fatalf("expected 400 Bad Request for non-allowlisted image proxy target, got %d", recImgBlocked.Code)
 	}
 }
+
+func TestRematchPrunesStaleEpisodesAndIsolatesAnimeVsLiveAction(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	recSetup := doReq(t, srv, http.MethodPost, "/api/v3/auth/setup", "", "", map[string]any{
+		"username":        "qzadmin",
+		"displayName":     "管理员",
+		"email":           "qz@jumai.local",
+		"password":        "jumai2026",
+		"confirmPassword": "jumai2026",
+	})
+	if recSetup.Code != http.StatusOK {
+		t.Fatalf("owner setup failed: %s", recSetup.Body.String())
+	}
+	var auth struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(recSetup.Body).Decode(&auth)
+
+	const (
+		tmdbBase   = "https://mock-tmdb.test"
+		doubanBase = "https://mock-douban.test"
+		imgBase    = "https://mock-img.test"
+	)
+
+	makeEpisodes := func(count int, prefix string, airDate string) []map[string]any {
+		out := make([]map[string]any, 0, count)
+		for i := 1; i <= count; i++ {
+			out = append(out, map[string]any{
+				"episode_number": i,
+				"season_number":  1,
+				"name":           prefix + " 第" + jsonNumberString(i) + "集",
+				"air_date":       airDate,
+			})
+		}
+		return out
+	}
+
+	metadata.SetCustomTransport(mockMetaTransport(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		host := strings.ToLower(r.URL.Hostname())
+		rec.Header().Set("Content-Type", "application/json; charset=utf-8")
+
+		switch host {
+		case "mock-tmdb.test":
+			switch r.URL.Path {
+			case "/search/tv", "/search/multi":
+				// Deliberately return the 2019 40-episode live-action drama FIRST, and the 2017 12-episode anime SECOND
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"results": []map[string]any{
+						{
+							"id":             91438,
+							"media_type":     "tv",
+							"name":           "全职高手",
+							"original_name":  "全职高手",
+							"first_air_date": "2019-07-24",
+							"genre_ids":      []int{18, 10759},
+							"origin_country": []string{"CN"},
+							"vote_average":   7.4,
+						},
+						{
+							"id":             71225,
+							"media_type":     "tv",
+							"name":           "全职高手",
+							"original_name":  "全职高手",
+							"first_air_date": "2017-04-07",
+							"genre_ids":      []int{16, 10759},
+							"origin_country": []string{"CN"},
+							"vote_average":   8.2,
+						},
+					},
+				})
+			case "/tv/91438":
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"id":                 91438,
+					"name":               "全职高手",
+					"original_name":      "The King's Avatar",
+					"first_air_date":     "2019-07-24",
+					"status":             "Ended",
+					"number_of_seasons":  1,
+					"number_of_episodes": 40,
+					"origin_country":     []string{"CN"},
+					"genres":             []map[string]any{{"id": 18, "name": "剧情"}},
+					"external_ids":       map[string]any{"imdb_id": "tt10675790"},
+					"seasons":            []map[string]any{{"season_number": 1, "name": "第 1 季", "episode_count": 40, "air_date": "2019-07-24"}},
+				})
+			case "/tv/91438/season/1":
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"season_number": 1,
+					"name":          "第 1 季",
+					"episodes":      makeEpisodes(40, "真人剧", "2019-07-24"),
+				})
+			case "/tv/71225":
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"id":                 71225,
+					"name":               "全职高手",
+					"original_name":      "全职高手",
+					"first_air_date":     "2017-04-07",
+					"status":             "Returning Series",
+					"number_of_seasons":  1,
+					"number_of_episodes": 12,
+					"origin_country":     []string{"CN"},
+					"genres":             []map[string]any{{"id": 16, "name": "动画"}},
+					"external_ids":       map[string]any{"imdb_id": "tt6859260"},
+					"seasons":            []map[string]any{{"season_number": 1, "name": "第 1 季", "episode_count": 12, "air_date": "2017-04-07"}},
+				})
+			case "/tv/71225/season/1":
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"season_number": 1,
+					"name":          "第 1 季",
+					"episodes":      makeEpisodes(12, "动画", "2017-04-07"),
+				})
+			default:
+				http.NotFound(rec, r)
+			}
+			return rec.Result(), nil
+
+		case "mock-douban.test":
+			switch r.URL.Path {
+			case "/search":
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"subjects": map[string]any{
+						"items": []map[string]any{
+							{
+								"target_id":   "27195020",
+								"target_type": "tv",
+								"target": map[string]any{
+									"id":            "27195020",
+									"title":         "全职高手",
+									"year":          "2019",
+									"card_subtitle": "2019 / 中国大陆 / 剧情 / 杨洋 江疏影",
+									"rating":        map[string]any{"value": 7.3, "count": 180000},
+								},
+							},
+							{
+								"target_id":   "30246519",
+								"target_type": "tv",
+								"target": map[string]any{
+									"id":            "30246519",
+									"title":         "全职高手 第二季",
+									"year":          "2020",
+									"card_subtitle": "2020 / 中国大陆 / 动画 / 张杰",
+									"rating":        map[string]any{"value": 7.8, "count": 65000},
+								},
+							},
+						},
+					},
+				})
+			case "/j/subject_suggest":
+				_ = json.NewEncoder(rec).Encode([]map[string]any{})
+			case "/tv/26877106":
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"id":             "26877106",
+					"title":          "全职高手 第一季",
+					"original_title": "全职高手",
+					"year":           "2017",
+					"type":           "tv",
+					"intro":          "网游荣耀中被誉为教科书级别的顶尖高手叶修重返巅峰。",
+					"episodes_count": 12,
+					"genres":         []string{"动画", "剧情"},
+					"countries":      []string{"中国大陆"},
+					"rating":         map[string]any{"value": 8.3, "count": 160000},
+				})
+			default:
+				http.NotFound(rec, r)
+			}
+			return rec.Result(), nil
+		}
+
+		http.NotFound(rec, r)
+		return rec.Result(), nil
+	}))
+	t.Cleanup(func() { metadata.SetCustomTransport(nil) })
+
+	metaCfg := model.MetadataConfig{
+		PreferSource:     model.MetadataSourceHybrid,
+		TmdbEnabled:      true,
+		TmdbAPIKey:       "demo-tmdb-key",
+		TmdbBaseURL:      tmdbBase,
+		TmdbImageBaseURL: imgBase,
+		TmdbLanguage:     "zh-CN",
+		DoubanEnabled:    true,
+		DoubanBaseURL:    doubanBase,
+		DoubanMobileURL:  doubanBase,
+		EnableImageProxy: true,
+	}
+	if rec := doReq(t, srv, http.MethodPut, "/api/v3/settings/metadata", auth.Token, "", metaCfg); rec.Code != http.StatusOK {
+		t.Fatalf("save metadata config failed: %s", rec.Body.String())
+	}
+
+	// 1. Verify Hybrid Search never cross-fuses 2020 Anime Season 2 (Douban #30246519) onto 2019 Live-Action (TMDB #91438)
+	recSearch := doReq(t, srv, http.MethodGet, "/api/v3/metadata/search?q="+url.QueryEscape("全职高手")+"&source=hybrid&mediaType=tv", auth.Token, "", nil)
+	if recSearch.Code != http.StatusOK {
+		t.Fatalf("hybrid search failed: %s", recSearch.Body.String())
+	}
+	var searchOut struct {
+		Result struct {
+			Items []model.CatalogSeriesItem `json:"items"`
+		} `json:"result"`
+	}
+	_ = json.NewDecoder(recSearch.Body).Decode(&searchOut)
+	for _, it := range searchOut.Result.Items {
+		if it.TmdbID == 91438 && it.DoubanID == "30246519" {
+			t.Fatalf("2019 live-action TMDB #91438 must NOT fuse with 2020 anime Douban #30246519: %+v", it)
+		}
+	}
+
+	// 2. Suppose series was initially added as the wrong 40-episode 2019 live-action drama (#91438)
+	recAddWrong := doReq(t, srv, http.MethodPost, "/api/v3/series", auth.Token, "", map[string]any{
+		"catalogItem": map[string]any{
+			"title":      "全职高手",
+			"mediaType":  "tv",
+			"seriesType": "standard",
+			"source":     "tmdb",
+			"tmdbId":     91438,
+			"doubanId":   "27195020",
+			"year":       2019,
+		},
+		"qualityProfileId": "qp-1080-web",
+		"rootFolder":       "/media/anime",
+		"monitorStrategy":  "all",
+	})
+	if recAddWrong.Code != http.StatusCreated {
+		t.Fatalf("add wrong 40-ep series failed (%d): %s", recAddWrong.Code, recAddWrong.Body.String())
+	}
+	var added struct {
+		CreatedSeries model.Series `json:"createdSeries"`
+	}
+	_ = json.NewDecoder(recAddWrong.Body).Decode(&added)
+	if len(added.CreatedSeries.Seasons) != 1 || len(added.CreatedSeries.Seasons[0].Episodes) != 40 {
+		t.Fatalf("expected 40 episodes on wrong live-action match, got %d", len(added.CreatedSeries.Seasons[0].Episodes))
+	}
+
+	// 3. Re-match to TMDB #71225 (12-episode anime) -> E13..E40 must be pruned back to 12 episodes, SeriesType -> anime, Year -> 2017
+	recRematch := doReq(t, srv, http.MethodPost, "/api/v3/series/"+added.CreatedSeries.ID+"/match-metadata", auth.Token, "", map[string]any{
+		"catalogItem": map[string]any{
+			"source":    "tmdb",
+			"mediaType": "tv",
+			"tmdbId":    71225,
+		},
+		"overwriteTitle": false,
+	})
+	if recRematch.Code != http.StatusOK {
+		t.Fatalf("rematch to anime failed (%d): %s", recRematch.Code, recRematch.Body.String())
+	}
+	var rematchResp struct {
+		Series model.Series `json:"series"`
+	}
+	_ = json.NewDecoder(recRematch.Body).Decode(&rematchResp)
+	fixed := rematchResp.Series
+	if len(fixed.Seasons) != 1 || len(fixed.Seasons[0].Episodes) != 12 {
+		t.Fatalf("expected episode count pruned from 40 back to 12 after rematch, got %d", len(fixed.Seasons[0].Episodes))
+	}
+	if fixed.SeriesType != model.SeriesAnime || fixed.Year != 2017 || fixed.TmdbID != 71225 {
+		t.Fatalf("expected anime/2017/tmdb=71225 after rematch, got type=%s year=%d tmdb=%d", fixed.SeriesType, fixed.Year, fixed.TmdbID)
+	}
+
+	// 4. Also verify Douban-only rematch (when TMDB API key is empty) prunes 40 episodes back to 12 and clears stale TmdbID
+	recAddWrong2 := doReq(t, srv, http.MethodPost, "/api/v3/series", auth.Token, "", map[string]any{
+		"catalogItem": map[string]any{
+			"title":      "全职高手",
+			"mediaType":  "tv",
+			"seriesType": "standard",
+			"source":     "tmdb",
+			"tmdbId":     91438,
+			"year":       2019,
+		},
+		"qualityProfileId": "qp-1080-web",
+		"rootFolder":       "/media/tv",
+		"monitorStrategy":  "all",
+	})
+	if recAddWrong2.Code != http.StatusCreated {
+		t.Fatalf("expected coexisting live-action + anime series allowed, got (%d): %s", recAddWrong2.Code, recAddWrong2.Body.String())
+	}
+	var added2 struct {
+		CreatedSeries model.Series `json:"createdSeries"`
+	}
+	_ = json.NewDecoder(recAddWrong2.Body).Decode(&added2)
+
+	doubanOnlyCfg := metaCfg
+	doubanOnlyCfg.TmdbAPIKey = ""
+	if rec := doReq(t, srv, http.MethodPut, "/api/v3/settings/metadata", auth.Token, "", doubanOnlyCfg); rec.Code != http.StatusOK {
+		t.Fatalf("switch to douban-only failed: %s", rec.Body.String())
+	}
+
+	recRematchDouban := doReq(t, srv, http.MethodPost, "/api/v3/series/"+added2.CreatedSeries.ID+"/match-metadata", auth.Token, "", map[string]any{
+		"catalogItem": map[string]any{
+			"source":   "douban",
+			"doubanId": "26877106",
+		},
+		"overwriteTitle": true,
+	})
+	if recRematchDouban.Code != http.StatusOK {
+		t.Fatalf("douban-only rematch failed (%d): %s", recRematchDouban.Code, recRematchDouban.Body.String())
+	}
+	var rematchDoubanResp struct {
+		Series model.Series `json:"series"`
+	}
+	_ = json.NewDecoder(recRematchDouban.Body).Decode(&rematchDoubanResp)
+	fixedDB := rematchDoubanResp.Series
+	if len(fixedDB.Seasons) != 1 || len(fixedDB.Seasons[0].Episodes) != 12 {
+		t.Fatalf("expected Douban-only rematch to prune 40 episodes back to 12, got %d", len(fixedDB.Seasons[0].Episodes))
+	}
+	if fixedDB.TmdbID != 0 || fixedDB.DoubanID != "26877106" || fixedDB.SeriesType != model.SeriesAnime {
+		t.Fatalf("expected stale TmdbID cleared and DoubanID=26877106 anime set, got tmdb=%d douban=%s type=%s", fixedDB.TmdbID, fixedDB.DoubanID, fixedDB.SeriesType)
+	}
+}
+
+func jsonNumberString(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}

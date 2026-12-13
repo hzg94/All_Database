@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"jumai/internal/ai"
+	"jumai/internal/metadata"
 	"jumai/internal/model"
 	"jumai/internal/security"
 	"jumai/internal/store"
@@ -433,9 +434,17 @@ func normalizeGroupTitleKey(s string) string {
 	return reNormalizeGroup.ReplaceAllString(clean, "")
 }
 
+func isConflictingAnimeSeriesType(a, b model.SeriesType, mediaType string) bool {
+	if strings.EqualFold(strings.TrimSpace(mediaType), "movie") || a == "" || b == "" {
+		return false
+	}
+	return (a == model.SeriesAnime) != (b == model.SeriesAnime)
+}
+
 func matchExistingSeriesForAI(
 	seriesList []model.Series,
 	title, origTitle, searchQuery, mediaType string,
+	seriesType model.SeriesType,
 	year int,
 	tmdbID int,
 	doubanID string,
@@ -463,6 +472,15 @@ func matchExistingSeriesForAI(
 	for i := range seriesList {
 		ser := &seriesList[i]
 		if mediaType != "" && ser.MediaType != "" && ser.MediaType != mediaType {
+			continue
+		}
+		if tmdbID > 0 && ser.TmdbID > 0 && ser.TmdbID != tmdbID {
+			continue
+		}
+		if doubanID != "" && ser.DoubanID != "" && ser.DoubanID != doubanID {
+			continue
+		}
+		if isConflictingAnimeSeriesType(seriesType, ser.SeriesType, mediaType) {
 			continue
 		}
 		if mediaType == "movie" && year > 0 && ser.Year > 0 && absInt(year-ser.Year) > 2 {
@@ -503,6 +521,33 @@ func scoreCatalogCandidateForAI(group model.AIScanWorkGroup, cand model.CatalogS
 		}
 	}
 
+	// Isolate anime vs live-action TV works sharing identical titles (e.g. 全职高手 2017 anime vs 2019 40-ep live-action drama)
+	if !strings.EqualFold(group.MediaType, "movie") && metadata.HasDefinitiveGenreInfo(cand) {
+		candIsAnime := metadata.IsAnimeCatalogItem(cand)
+		switch group.SeriesType {
+		case model.SeriesAnime:
+			if candIsAnime {
+				score += 45
+			} else {
+				score -= 80
+			}
+		case model.SeriesStandard, model.SeriesDaily:
+			if candIsAnime {
+				score -= 45
+			} else {
+				score += 15
+			}
+		}
+	}
+
+	hasLaterSeasonFile := false
+	for _, f := range group.Files {
+		if f.SeasonNumber >= 2 {
+			hasLaterSeasonFile = true
+			break
+		}
+	}
+
 	if group.Year > 0 && cand.Year > 0 {
 		diff := absInt(group.Year - cand.Year)
 		switch {
@@ -511,7 +556,10 @@ func scoreCatalogCandidateForAI(group model.AIScanWorkGroup, cand model.CatalogS
 		case diff == 1:
 			score += 18
 		case diff > 2:
-			score -= 30
+			// Avoid penalizing multi-season TV/anime whose TMDB premiere year is Season 1's air year while scanned files belong to Season 2+
+			if !(hasLaterSeasonFile && cand.Year < group.Year && diff <= 15) {
+				score -= 30
+			}
 		}
 	}
 
@@ -1265,6 +1313,7 @@ func (s *Service) ScanPathsWithAIStream(
 			grp.OriginalTitle,
 			grp.SearchQuery,
 			grp.MediaType,
+			grp.SeriesType,
 			grp.Year,
 			tmdbID,
 			doubanID,
@@ -1338,7 +1387,11 @@ func (s *Service) ScanPathsWithAIStream(
 		if normKeyTitle == "" {
 			normKeyTitle = normalizeGroupTitleKey(idRes.OriginalTitle)
 		}
-		baseKey := fmt.Sprintf("%s::%s", idRes.MediaType, normKeyTitle)
+		subKind := "std"
+		if idRes.MediaType != "movie" && idRes.SeriesType == model.SeriesAnime {
+			subKind = "anime"
+		}
+		baseKey := fmt.Sprintf("%s:%s::%s", idRes.MediaType, subKind, normKeyTitle)
 		targetKey := resolveCanonicalKey(baseKey)
 		if existingG, exists := groupMap[targetKey]; exists {
 			nfoSameExt := false
@@ -1993,7 +2046,7 @@ func buildFallbackCatalogFromAIGroup(g model.AIScanApplyGroup) model.CatalogSeri
 							SeasonNumber:  1,
 							EpisodeNumber: 1,
 							Title:         cat.Title + " (正片)",
-							AirDate:       fmt.Sprintf("%d-01-01", maxInt(1900, cat.Year)),
+							AirDate:       "",
 							Monitored:     true,
 							Status:        model.EpisodeMissing,
 						},
@@ -2109,6 +2162,7 @@ func (s *Service) ApplyAIScan(ctx context.Context, req model.AIScanApplyRequest)
 				cat.OriginalTitle,
 				cat.Title,
 				cat.MediaType,
+				cat.SeriesType,
 				cat.Year,
 				cat.TmdbID,
 				cat.DoubanID,
@@ -2143,7 +2197,7 @@ func (s *Service) ApplyAIScan(ctx context.Context, req model.AIScanApplyRequest)
 								SeasonNumber:  1,
 								EpisodeNumber: 1,
 								Title:         cat.Title + " (正片)",
-								AirDate:       fmt.Sprintf("%d-01-01", maxInt(1900, cat.Year)),
+								AirDate:       "",
 								Monitored:     true,
 								Status:        model.EpisodeMissing,
 							},
@@ -2326,6 +2380,15 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 		if cat.DoubanID != "" && existing.DoubanID == cat.DoubanID {
 			return existing, nil
 		}
+		if cat.TmdbID > 0 && existing.TmdbID > 0 && existing.TmdbID != cat.TmdbID {
+			continue
+		}
+		if cat.DoubanID != "" && existing.DoubanID != "" && existing.DoubanID != cat.DoubanID {
+			continue
+		}
+		if isConflictingAnimeSeriesType(cat.SeriesType, existing.SeriesType, cat.MediaType) {
+			continue
+		}
 		if strings.EqualFold(existing.Title, title) && (cat.MediaType == "" || existing.MediaType == "" || existing.MediaType == cat.MediaType) {
 			return existing, nil
 		}
@@ -2399,7 +2462,8 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 	}
 
 	seriesID := security.GenerateID("ser")
-	now := time.Now()
+	loc, _ := s.primaryLocationLocked()
+	now := time.Now().In(loc)
 	today := FormatTodayISO(now)
 
 	var seasons []model.Season
@@ -2420,7 +2484,7 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 					SeasonNumber:  sn,
 					EpisodeNumber: en,
 					Title:         epTitle,
-					AirDate:       today,
+					AirDate:       "",
 					Monitored:     input.MonitorStrategy != model.MonitorNone,
 					Status:        model.EpisodeMissing,
 				})

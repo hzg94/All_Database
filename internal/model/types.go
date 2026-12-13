@@ -286,9 +286,12 @@ type RootFolder struct {
 }
 
 const (
-	DefaultSeriesFolderFormat = "{Title Initial}/{Series Title}({Year})"
-	DefaultSeasonFolderFormat = "Season {season:00}"
-	DefaultEpisodeFormat      = "{Series Title}({Year}) - S{season:00}E{episode:00} - {Resolution}"
+	DefaultSeriesFolderFormat    = "{Title Initial}/{Series Title}({Year})"
+	DefaultSeasonFolderFormat    = "Season {season:00}"
+	DefaultEpisodeFormat         = "{Series Title}({Year}) - S{season:00}E{episode:00} - {Resolution}"
+	DefaultFolderCleanMaxDepth   = 5
+	MaxFolderCleanDepthLimit     = 5
+	DefaultFolderCleanArchiveDir = "archiver"
 )
 
 type MediaNamingConfig struct {
@@ -303,6 +306,9 @@ type MediaNamingConfig struct {
 	SeasonFolderFormat       string `json:"seasonFolderFormat"`
 	ReplaceIllegalCharacters bool   `json:"replaceIllegalCharacters"`
 	CreateEmptySeriesFolders bool   `json:"createEmptySeriesFolders"`
+	AutoCleanFolders         bool   `json:"autoCleanFolders"`
+	CleanMaxDepth            int    `json:"cleanMaxDepth,omitempty"`
+	CleanArchiveDir          string `json:"cleanArchiveDir,omitempty"`
 }
 
 type AutomationConfig struct {

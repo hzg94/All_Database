@@ -356,6 +356,30 @@ func TestHybridSearchAndHydrateDetail(t *testing.T) {
 	if len(frieren.Seasons) != 1 || len(frieren.Seasons[0].Episodes) != 28 {
 		t.Fatalf("expected 28 episodes from Douban detail, got %+v", frieren.Seasons)
 	}
+	for _, ep := range frieren.Seasons[0].Episodes {
+		if ep.AirDate != "" || ep.Status != model.EpisodeMissing {
+			t.Fatalf("expected undated 2023 episode to have empty AirDate and EpisodeMissing status, got airDate=%q status=%s", ep.AirDate, ep.Status)
+		}
+	}
+}
+
+func TestDoubanPubdateParsingAndDailyDramaSchedule(t *testing.T) {
+	got := extractDoubanFirstAirDate(
+		[]string{"2026-10(东京电影节)", "2026-10-4(日本)", "2026-10-12(中国台湾)"},
+		[]string{"日本"},
+	)
+	if got != "2026-10-04" {
+		t.Fatalf("extractDoubanFirstAirDate = %q, want 2026-10-04", got)
+	}
+
+	cnSeasons := buildDoubanFallbackSeasons("tv", "长安夜行录", 1, 40, "2026-11-01", 2026, []string{"中国大陆"}, model.SeriesStandard)
+	if len(cnSeasons) != 1 || len(cnSeasons[0].Episodes) != 40 {
+		t.Fatalf("expected 40 episodes preserved, got %+v", cnSeasons)
+	}
+	if cnSeasons[0].Episodes[0].AirDate != "2026-11-01" || cnSeasons[0].Episodes[1].AirDate != "2026-11-01" || cnSeasons[0].Episodes[2].AirDate != "2026-11-02" {
+		t.Fatalf("unexpected daily drama cadence: ep1=%s ep2=%s ep3=%s",
+			cnSeasons[0].Episodes[0].AirDate, cnSeasons[0].Episodes[1].AirDate, cnSeasons[0].Episodes[2].AirDate)
+	}
 }
 
 func TestAllowlistedImageProxy(t *testing.T) {

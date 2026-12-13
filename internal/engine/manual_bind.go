@@ -779,8 +779,8 @@ func (s *Service) manualBindFilesWithSource(req model.ManualBindRequest, sourceL
 		}
 	}
 
-	now := time.Now()
-	today := FormatTodayISO(now)
+	loc, _ := s.primaryLocationLocked()
+	now := time.Now().In(loc)
 	nowLabel := FormatLocalTimestamp(now)
 	results := make([]model.ManualBindItemResult, 0, len(plans))
 	boundEpisodeIDs := make(map[string]bool, len(plans))
@@ -860,12 +860,16 @@ func (s *Service) manualBindFilesWithSource(req model.ManualBindRequest, sourceL
 						break
 					}
 				}
+				inferredAirDate := ""
+				if m := reAirDateToken.FindStringSubmatch(filepath.Base(pl.cleanSrc)); len(m) == 4 {
+					inferredAirDate = fmt.Sprintf("%s-%s-%s", m[1], m[2], m[3])
+				}
 				newEp := model.Episode{
 					ID:            epID,
 					SeasonNumber:  sn,
 					EpisodeNumber: en,
 					Title:         epTitle,
-					AirDate:       today,
+					AirDate:       inferredAirDate,
 					Monitored:     ser.Seasons[targetSeasonIdx].Monitored,
 					Status:        model.EpisodeMissing,
 				}

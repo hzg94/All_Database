@@ -418,7 +418,7 @@ export interface EpisodeAirSlot {
 }
 
 export function convertEpisodeAirSlot(
-  series: Pick<Series, 'originCountry' | 'network' | 'seriesType' | 'runtimeMinutes'>,
+  series: Pick<Series, 'originCountry' | 'network' | 'seriesType' | 'runtimeMinutes' | 'mediaType'>,
   airDate: string | undefined | null,
   targetTimezone?: string | null
 ): EpisodeAirSlot | null {
@@ -432,8 +432,24 @@ export function convertEpisodeAirSlot(
   const day = Number(dStr);
   if (!year || !month || !day) return null;
 
-  const { originTimezone, hour, minute } = resolveSeriesOriginBroadcastSlot(series);
   const canonicalTarget = normalizeTimezone(targetTimezone);
+  if (series.mediaType === 'movie') {
+    const startInstant = wallTimeInZoneToUtcDate(year, month, day, 0, 0, canonicalTarget);
+    const runtime = series.runtimeMinutes && series.runtimeMinutes > 0 ? series.runtimeMinutes : 115;
+    return {
+      localDateIso: cleanDate,
+      localTime: '',
+      originDateIso: cleanDate,
+      originTimezone: canonicalTarget,
+      originTime: '00:00',
+      targetTimezone: canonicalTarget,
+      dayShift: 0,
+      startUtcMs: startInstant.getTime(),
+      endUtcMs: startInstant.getTime() + runtime * 60000,
+    };
+  }
+
+  const { originTimezone, hour, minute } = resolveSeriesOriginBroadcastSlot(series);
 
   const startInstant = wallTimeInZoneToUtcDate(year, month, day, hour, minute, originTimezone);
   const runtime =

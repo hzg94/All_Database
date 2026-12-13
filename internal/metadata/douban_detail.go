@@ -8,12 +8,15 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"jumai/internal/model"
 )
+
+var doubanFullDateRegex = regexp.MustCompile(`(\d{4})[-./](0?[1-9]|1[0-2])[-./](0?[1-9]|[12]\d|3[01])`)
 
 func (p *Provider) TrendingDouban(ctx context.Context, cfg model.MetadataConfig, mediaType string, tag string) ([]model.CatalogSeriesItem, error) {
 	mType := strings.ToLower(strings.TrimSpace(mediaType))
@@ -87,7 +90,7 @@ func (p *Provider) TrendingDouban(ctx context.Context, cfg model.MetadataConfig,
 			epsPerSeason = 1
 		} else if digits := takeLeadingDigits(sub.EpisodesInfo); digits != "" {
 			if n, err := strconv.Atoi(digits); err == nil && n > 0 {
-				epsPerSeason = minIntLocal(n, 36)
+				epsPerSeason = minIntLocal(n, 200)
 			}
 		}
 
@@ -275,12 +278,9 @@ func (p *Provider) GetDoubanDetail(ctx context.Context, cfg model.MetadataConfig
 		}
 
 		rating := math.Round(d.Rating.Value*10) / 10
-		firstAir := ""
-		if len(d.Pubdate) > 0 && len(d.Pubdate[0]) >= 10 {
-			firstAir = d.Pubdate[0][:10]
-		}
+		firstAir := extractDoubanFirstAirDate(d.Pubdate, d.Countries)
 
-		seasons := buildDoubanFallbackSeasons(mType, strings.TrimSpace(d.Title), parseDoubanSeasonNumber(d.Title), epsPerSeason, firstAir)
+		seasons := buildDoubanFallbackSeasons(mType, strings.TrimSpace(d.Title), parseDoubanSeasonNumber(d.Title), epsPerSeason, firstAir, year, d.Countries, sType)
 
 		item := model.CatalogSeriesItem{
 			CatalogID:         "douban-" + cleanID,
@@ -306,7 +306,7 @@ func (p *Provider) GetDoubanDetail(ctx context.Context, cfg model.MetadataConfig
 			Overview:          strings.TrimSpace(d.Intro),
 			AccentHue:         pickAccentHue(sType, genres),
 			SeasonsCount:      len(seasons),
-			EpisodesPerSeason: minIntLocal(epsPerSeason, 36),
+			EpisodesPerSeason: minIntLocal(epsPerSeason, 200),
 			Seasons:           seasons,
 		}
 		p.setCached(cacheKey, item, 25*time.Minute)
@@ -459,7 +459,8 @@ func (p *Provider) fetchDoubanSubjectLD(ctx context.Context, client *http.Client
 	if mType == "movie" {
 		epsCount = 1
 	}
-	seasons := buildDoubanFallbackSeasons(mType, title, parseDoubanSeasonNumber(title), epsCount, ld.DatePublished)
+	firstAir := extractDoubanFirstAirDate([]string{ld.DatePublished}, nil)
+	seasons := buildDoubanFallbackSeasons(mType, title, parseDoubanSeasonNumber(title), epsCount, firstAir, year, nil, sType)
 
 	return model.CatalogSeriesItem{
 		CatalogID:         "douban-" + cleanID,
@@ -488,25 +489,90 @@ func (p *Provider) fetchDoubanSubjectLD(ctx context.Context, client *http.Client
 	}, nil
 }
 
-func buildDoubanFallbackSeasons(mediaType string, title string, targetSeason int, epsCount int, firstAir string) []model.Season {
-	today := time.Now().Format("2006-01-02")
+func extractDoubanFirstAirDate(pubdates []string, countries []string) string {
+	var best string
+	var originMatched string
+	for _, raw := range pubdates {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		m := doubanFullDateRegex.FindStringSubmatch(trimmed)
+		if len(m) != 4 {
+			continue
+		}
+		y, _ := strconv.Atoi(m[1])
+		mo, _ := strconv.Atoi(m[2])
+		d, _ := strconv.Atoi(m[3])
+		iso := fmt.Sprintf("%04d-%02d-%02d", y, mo, d)
+		if _, err := time.Parse("2006-01-02", iso); err != nil {
+			continue
+		}
+		if best == "" || iso < best {
+			best = iso
+		}
+		if originMatched == "" && !strings.Contains(trimmed, "电影节") && !strings.Contains(trimmed, "影展") {
+			for _, c := range countries {
+				cClean := strings.TrimSpace(c)
+				if cClean != "" && strings.Contains(trimmed, cClean) {
+					originMatched = iso
+					break
+				}
+			}
+		}
+	}
+	if originMatched != "" {
+		return originMatched
+	}
+	return best
+}
+
+func isMainlandChinaDailyDrama(countries []string, seriesType model.SeriesType, epsCount int) bool {
+	if seriesType == model.SeriesAnime || epsCount < 16 {
+		return false
+	}
+	for _, c := range countries {
+		clean := strings.TrimSpace(c)
+		if clean == "中国大陆" || clean == "中国" || clean == "中國大陸" || strings.EqualFold(clean, "CN") || strings.EqualFold(clean, "CHN") {
+			return true
+		}
+	}
+	return false
+}
+
+func buildDoubanFallbackSeasons(
+	mediaType string,
+	title string,
+	targetSeason int,
+	epsCount int,
+	firstAir string,
+	year int,
+	countries []string,
+	seriesType model.SeriesType,
+) []model.Season {
+	now := time.Now()
+	today := now.Format("2006-01-02")
+	cleanFirstAir := extractDoubanFirstAirDate([]string{firstAir}, countries)
+
 	if mediaType == "movie" {
 		st := model.EpisodeMissing
-		if firstAir != "" && firstAir > today {
+		if cleanFirstAir != "" && cleanFirstAir > today {
+			st = model.EpisodeUpcoming
+		} else if cleanFirstAir == "" && year > now.Year() {
 			st = model.EpisodeUpcoming
 		}
 		return []model.Season{
 			{
 				SeasonNumber: 1,
 				Title:        "正片",
-				AirDate:      firstAir,
+				AirDate:      cleanFirstAir,
 				Monitored:    true,
 				Episodes: []model.Episode{
 					{
 						SeasonNumber:  1,
 						EpisodeNumber: 1,
 						Title:         title + " (正片)",
-						AirDate:       firstAir,
+						AirDate:       cleanFirstAir,
 						Monitored:     true,
 						Status:        st,
 					},
@@ -518,19 +584,38 @@ func buildDoubanFallbackSeasons(mediaType string, title string, targetSeason int
 	if targetSeason < 1 {
 		targetSeason = 1
 	}
-	cappedEps := minIntLocal(maxInt(1, epsCount), 36)
-	baseDate := time.Now().AddDate(0, 0, -cappedEps*7)
-	if firstAir != "" {
-		if parsed, err := time.Parse("2006-01-02", firstAir); err == nil {
+	cappedEps := minIntLocal(maxInt(1, epsCount), 200)
+
+	var baseDate time.Time
+	hasValidPremiere := false
+	if cleanFirstAir != "" {
+		if parsed, err := time.Parse("2006-01-02", cleanFirstAir); err == nil {
 			baseDate = parsed
+			hasValidPremiere = true
 		}
 	}
 
+	dailyDrama := isMainlandChinaDailyDrama(countries, seriesType, cappedEps)
 	eps := make([]model.Episode, 0, cappedEps)
 	for en := 1; en <= cappedEps; en++ {
-		air := baseDate.AddDate(0, 0, (en-1)*7).Format("2006-01-02")
+		air := ""
 		st := model.EpisodeMissing
-		if air > today {
+		if hasValidPremiere {
+			var offsetDays int
+			if dailyDrama {
+				if cappedEps >= 24 {
+					offsetDays = (en - 1) / 2
+				} else {
+					offsetDays = en - 1
+				}
+			} else {
+				offsetDays = (en - 1) * 7
+			}
+			air = baseDate.AddDate(0, 0, offsetDays).Format("2006-01-02")
+			if air > today {
+				st = model.EpisodeUpcoming
+			}
+		} else if year > now.Year() {
 			st = model.EpisodeUpcoming
 		}
 		eps = append(eps, model.Episode{
@@ -547,7 +632,7 @@ func buildDoubanFallbackSeasons(mediaType string, title string, targetSeason int
 		{
 			SeasonNumber: targetSeason,
 			Title:        fmt.Sprintf("第 %d 季", targetSeason),
-			AirDate:      firstAir,
+			AirDate:      cleanFirstAir,
 			Monitored:    true,
 			Episodes:     eps,
 		},

@@ -1467,3 +1467,215 @@ func TestAIScanAutoSkipAlreadyInLibrary(t *testing.T) {
 		t.Fatalf("expected 2 skipped feed entries in background job, got %d (feed=%+v)", skippedFeedEntries, doneBG.Feed)
 	}
 }
+
+func TestAIScanAnimeVsLiveActionAndRematchPreservesBoundFiles(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc, err := NewService(st, nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+
+	mediaRoot := t.TempDir()
+	if _, err := svc.AddRootFolder(mediaRoot, 0, 0); err != nil {
+		t.Fatalf("AddRootFolder failed: %v", err)
+	}
+
+	downloadsDir := t.TempDir()
+	ep1File := filepath.Join(downloadsDir, "[Gu漫] 全职高手 S01E01 1080p.mkv")
+	ep2File := filepath.Join(mediaRoot, "[Gu漫] 全职高手 S01E02 1080p.mkv")
+	for _, fp := range []string{ep1File, ep2File} {
+		if err := os.WriteFile(fp, []byte(strings.Repeat("qz-", 256)), 0o644); err != nil {
+			t.Fatalf("write file failed: %v", err)
+		}
+	}
+
+	makeEps := func(season, count int, prefix, airDate string) []map[string]any {
+		eps := make([]map[string]any, 0, count)
+		for i := 1; i <= count; i++ {
+			eps = append(eps, map[string]any{
+				"episode_number": i,
+				"season_number":  season,
+				"name":           fmt.Sprintf("%s 第%d集", prefix, i),
+				"air_date":       airDate,
+			})
+		}
+		return eps
+	}
+
+	metadata.SetCustomTransport(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/search/tv", "/search/multi":
+			// 2019 40-episode live-action returned FIRST, 2017 anime returned SECOND
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"id": 91438, "media_type": "tv", "name": "全职高手", "original_name": "The King's Avatar",
+						"first_air_date": "2019-07-24", "genre_ids": []int{18, 10759}, "origin_country": []string{"CN"},
+					},
+					{
+						"id": 71225, "media_type": "tv", "name": "全职高手", "original_name": "全职高手",
+						"first_air_date": "2017-04-07", "genre_ids": []int{16, 10759}, "origin_country": []string{"CN"},
+					},
+				},
+			})
+		case "/tv/91438":
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"id": 91438, "name": "全职高手", "original_name": "The King's Avatar",
+				"first_air_date": "2019-07-24", "genres": []map[string]any{{"id": 18, "name": "剧情"}},
+				"seasons": []map[string]any{{"season_number": 1, "name": "第 1 季", "episode_count": 40}},
+			})
+		case "/tv/91438/season/1":
+			_ = json.NewEncoder(rec).Encode(map[string]any{"season_number": 1, "episodes": makeEps(1, 40, "真人版", "2019-07-24")})
+		case "/tv/71225":
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"id": 71225, "name": "全职高手", "original_name": "全职高手",
+				"first_air_date": "2017-04-07", "genres": []map[string]any{{"id": 16, "name": "动画"}},
+				"seasons": []map[string]any{
+					{"season_number": 1, "name": "第 1 季", "episode_count": 12},
+					{"season_number": 2, "name": "第 2 季", "episode_count": 12},
+				},
+			})
+		case "/tv/71225/season/1":
+			_ = json.NewEncoder(rec).Encode(map[string]any{"season_number": 1, "episodes": makeEps(1, 12, "动画S1", "2017-04-07")})
+		case "/tv/71225/season/2":
+			_ = json.NewEncoder(rec).Encode(map[string]any{"season_number": 2, "episodes": makeEps(2, 12, "动画S2", "2020-09-25")})
+		default:
+			_ = json.NewEncoder(rec).Encode(map[string]any{})
+		}
+		return rec.Result(), nil
+	}))
+	t.Cleanup(func() { metadata.SetCustomTransport(nil) })
+
+	if _, err := svc.UpdateMetadataConfig(model.MetadataConfig{
+		TmdbEnabled:  true,
+		TmdbAPIKey:   "mock-key",
+		TmdbBaseURL:  "https://tmdb.test",
+		PreferSource: model.MetadataSourceTMDB,
+	}); err != nil {
+		t.Fatalf("UpdateMetadataConfig failed: %v", err)
+	}
+
+	// Part A: Suppose a 40-episode wrong match exists and S01E01 already has a bound local file
+	wrongSer, _, err := svc.AddSeries(AddSeriesInput{
+		CatalogItem: model.CatalogSeriesItem{
+			Title:      "全职高手",
+			TmdbID:     91438,
+			Year:       2019,
+			MediaType:  "tv",
+			SeriesType: model.SeriesStandard,
+			Source:     model.MetadataSourceTMDB,
+		},
+		RootFolder:      mediaRoot,
+		MonitorStrategy: model.MonitorAll,
+	})
+	if err != nil {
+		t.Fatalf("AddSeries wrong 40-ep failed: %v", err)
+	}
+	if len(wrongSer.Seasons) != 1 || len(wrongSer.Seasons[0].Episodes) != 40 {
+		t.Fatalf("expected 40 episodes before rematch, got %d", len(wrongSer.Seasons[0].Episodes))
+	}
+	if _, err := svc.ManualBindFiles(model.ManualBindRequest{
+		Mode: model.ManualBindInPlace,
+		Items: []model.ManualBindItemInput{
+			{FilePath: ep1File, SeriesID: wrongSer.ID, EpisodeID: wrongSer.Seasons[0].Episodes[0].ID},
+		},
+	}); err != nil {
+		t.Fatalf("ManualBindFiles failed: %v", err)
+	}
+
+	// Re-match to anime #71225 -> Season 1 shrinks from 40 to 12 episodes, Season 2 (12 eps) is added, and S01E01 keeps its bound file
+	fixedSer, _, err := svc.MatchSeriesMetadata(context.Background(), wrongSer.ID, model.CatalogSeriesItem{
+		Source:    model.MetadataSourceTMDB,
+		MediaType: "tv",
+		TmdbID:    71225,
+	}, false)
+	if err != nil {
+		t.Fatalf("MatchSeriesMetadata failed: %v", err)
+	}
+	if len(fixedSer.Seasons) != 2 || len(fixedSer.Seasons[0].Episodes) != 12 || len(fixedSer.Seasons[1].Episodes) != 12 {
+		t.Fatalf("expected S1=12 eps and S2=12 eps after rematch, got seasons=%+v", fixedSer.Seasons)
+	}
+	if fixedSer.Seasons[0].Episodes[0].Status != model.EpisodeDownloaded || fixedSer.Seasons[0].Episodes[0].FilePath != ep1File {
+		t.Fatalf("expected bound S01E01 file preserved after rematch, got %+v", fixedSer.Seasons[0].Episodes[0])
+	}
+
+	// Part B: Verify AI scan on Season 2 (2020) anime file scores anime #71225 above 2019 live-action #91438
+	ai.SetCustomTransport(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		raw, _ := json.Marshal(map[string]any{
+			"items": []map[string]any{
+				{
+					"idx": 0, "ignore": false, "mediaType": "tv", "seriesType": "anime",
+					"title": "全职高手", "originalTitle": "The King's Avatar", "searchQuery": "全职高手",
+					"year": 2020, "seasonNumber": 2, "episodeNumber": 1, "quality": "WEBDL-1080p", "confidence": "high",
+				},
+			},
+		})
+		_ = json.NewEncoder(rec).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(raw)}}},
+		})
+		return rec.Result(), nil
+	}))
+	t.Cleanup(func() { ai.SetCustomTransport(nil) })
+
+	if _, err := svc.UpdateAIConfig(model.AIConfig{
+		Enabled:           true,
+		Provider:          model.AIProviderOpenAI,
+		BaseURL:           "https://ai.test/v1",
+		APIKey:            "sk-test",
+		Model:             "gpt-4o-mini",
+		DefaultImportMode: model.ManualBindInPlace,
+	}); err != nil {
+		t.Fatalf("UpdateAIConfig failed: %v", err)
+	}
+
+	freshStore, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open fresh store failed: %v", err)
+	}
+	defer func() { _ = freshStore.Close() }()
+	freshSvc, err := NewService(freshStore, nil)
+	if err != nil {
+		t.Fatalf("NewService fresh failed: %v", err)
+	}
+	_, _ = freshSvc.UpdateMetadataConfig(model.MetadataConfig{
+		TmdbEnabled:  true,
+		TmdbAPIKey:   "mock-key",
+		TmdbBaseURL:  "https://tmdb.test",
+		PreferSource: model.MetadataSourceTMDB,
+	})
+	_, _ = freshSvc.UpdateAIConfig(model.AIConfig{
+		Enabled:           true,
+		Provider:          model.AIProviderOpenAI,
+		BaseURL:           "https://ai.test/v1",
+		APIKey:            "sk-test",
+		Model:             "gpt-4o-mini",
+		DefaultImportMode: model.ManualBindInPlace,
+	})
+	scanOnlyDir := t.TempDir()
+	s2Copy := filepath.Join(scanOnlyDir, "The.Kings.Avatar.2020.S02E01.1080p.mkv")
+	if err := os.WriteFile(s2Copy, []byte("vid"), 0o644); err != nil {
+		t.Fatalf("write s2Copy failed: %v", err)
+	}
+	prev, _, err := freshSvc.ScanPathsWithAI(context.Background(), model.AIScanRequest{
+		Paths:         []string{scanOnlyDir},
+		Recursive:     true,
+		SkipBound:     true,
+		MatchMetadata: true,
+		AutoImport:    false,
+	})
+	if err != nil {
+		t.Fatalf("ScanPathsWithAI failed: %v", err)
+	}
+	if len(prev.Groups) != 1 || prev.Groups[0].MatchedCatalogItem == nil || prev.Groups[0].MatchedCatalogItem.TmdbID != 71225 {
+		t.Fatalf("expected AI scan to select anime TMDB #71225 instead of 40-ep live-action #91438, got %+v", prev.Groups)
+	}
+}

@@ -153,6 +153,31 @@ func TestConvertEpisodeAirSlotCrossTimezone(t *testing.T) {
 	if !ok || jpToCN.LocalDateISO != "2026-12-09" || jpToCN.LocalTimeHM != "22:30" || jpToCN.DayShift != 0 {
 		t.Errorf("JP anime -> Asia/Shanghai = %+v, want 2026-12-09 22:30 shift=0", jpToCN)
 	}
+
+	// Feature movie release dates must remain anchored on their exact calendar release day without +1d prime-time shift
+	usMovie := model.Series{
+		ID:             "ser-mv",
+		Title:          "沙丘3",
+		OriginalTitle:  "Dune: Messiah",
+		MediaType:      "movie",
+		OriginCountry:  "US",
+		Network:        "Warner Bros.",
+		RuntimeMinutes: 155,
+		Monitored:      true,
+	}
+	mvEp := model.Episode{
+		ID:            "ep-mv-1",
+		SeasonNumber:  1,
+		EpisodeNumber: 1,
+		Title:         "正片",
+		AirDate:       "2026-12-18",
+		Monitored:     true,
+		Status:        model.EpisodeUpcoming,
+	}
+	mvSlot, ok := ConvertEpisodeAirSlot(usMovie, mvEp, "Asia/Shanghai")
+	if !ok || mvSlot.LocalDateISO != "2026-12-18" || mvSlot.DayShift != 0 {
+		t.Errorf("Movie release date -> Asia/Shanghai = %+v, want 2026-12-18 shift=0", mvSlot)
+	}
 }
 
 func TestBuildCalendarICSWithPrefs(t *testing.T) {

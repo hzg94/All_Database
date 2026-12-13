@@ -217,6 +217,9 @@ func (p *Provider) SearchDouban(ctx context.Context, cfg model.MetadataConfig, q
 				existing.EpisodesPerSeason = it.EpisodesPerSeason
 				existing.MediaType = "tv"
 			}
+			if existing.SeriesType != model.SeriesAnime && it.SeriesType == model.SeriesAnime {
+				existing.SeriesType = model.SeriesAnime
+			}
 			if len(it.Genres) > len(existing.Genres) {
 				existing.Genres = it.Genres
 			}

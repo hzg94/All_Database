@@ -44,6 +44,7 @@ type Service struct {
 	mu               sync.RWMutex
 	healthCheckMu    sync.Mutex
 	rssMu            sync.Mutex
+	cleanFoldersMu   sync.Mutex
 	schedMu          sync.Mutex
 	autoTaskInFlight map[string]bool
 	taskLastRun      map[string]time.Time
@@ -126,6 +127,40 @@ func NewService(st store.Store, hub *sse.Hub) (*Service, error) {
 				}
 			}
 		}
+		// Clean up legacy AI-scan / manual-bind fabricated same-day AirDate stamps (all episodes stamped with AddedAt)
+		ser := &loaded.Workspace.Series[i]
+		if ser.TmdbID == 0 && ser.AddedAt != "" && !strings.EqualFold(ser.MediaType, "movie") {
+			for j := range ser.Seasons {
+				eps := ser.Seasons[j].Episodes
+				if len(eps) >= 2 {
+					allSameAddedAt := true
+					for _, ep := range eps {
+						if ep.AirDate != ser.AddedAt {
+							allSameAddedAt = false
+							break
+						}
+					}
+					if allSameAddedAt {
+						for k := range ser.Seasons[j].Episodes {
+							ser.Seasons[j].Episodes[k].AirDate = ""
+						}
+						migrated = true
+					}
+				}
+			}
+		}
+		if ser.TmdbID == 0 && strings.EqualFold(ser.MediaType, "movie") && ser.Source == model.MetadataSourceLocal {
+			fakeJan1 := fmt.Sprintf("%d-01-01", ser.Year)
+			for j := range ser.Seasons {
+				for k := range ser.Seasons[j].Episodes {
+					ep := &ser.Seasons[j].Episodes[k]
+					if ep.AirDate == ser.AddedAt || (ser.Year > 0 && ep.AirDate == fakeJan1) {
+						ep.AirDate = ""
+						migrated = true
+					}
+				}
+			}
+		}
 	}
 
 	if MigrateLegacyFakeIndexers(&loaded.Workspace) {
@@ -161,8 +196,9 @@ func NewService(st store.Store, hub *sse.Hub) (*Service, error) {
 	}
 	loaded.Workspace.Metadata = store.NormalizeMetadataConfig(loaded.Workspace.Metadata)
 	loaded.Workspace.AI = store.NormalizeAIConfig(loaded.Workspace.AI)
-	if normNaming, namingChanged := NormalizeNamingConfig(loaded.Workspace.Naming, true); namingChanged {
-		loaded.Workspace.Naming = normNaming
+	normNaming, namingChanged := NormalizeNamingConfig(loaded.Workspace.Naming, true)
+	loaded.Workspace.Naming = normNaming
+	if namingChanged {
 		migrated = true
 	}
 	for i := range loaded.Accounts {
@@ -1403,7 +1439,16 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 			s.mu.Unlock()
 			return model.Series{}, 0, "", fmt.Errorf("%w: 《%s》(豆瓣 #%s) 已在剧集库中，无需重复添加", ErrValidation, existing.Title, cat.DoubanID)
 		}
-		if strings.EqualFold(existing.Title, title) {
+		if cat.TmdbID > 0 && existing.TmdbID > 0 && existing.TmdbID != cat.TmdbID {
+			continue
+		}
+		if cat.DoubanID != "" && existing.DoubanID != "" && existing.DoubanID != cat.DoubanID {
+			continue
+		}
+		if isConflictingAnimeSeriesType(cat.SeriesType, existing.SeriesType, cat.MediaType) {
+			continue
+		}
+		if strings.EqualFold(existing.Title, title) && (cat.MediaType == "" || existing.MediaType == "" || existing.MediaType == cat.MediaType) {
 			s.mu.Unlock()
 			return model.Series{}, 0, "", fmt.Errorf("%w: 《%s》已在剧集库中，无需重复添加", ErrValidation, title)
 		}
@@ -1471,7 +1516,8 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 	}
 
 	seriesID := security.GenerateID("ser")
-	now := time.Now()
+	loc, _ := s.primaryLocationLocked()
+	now := time.Now().In(loc)
 	today := FormatTodayISO(now)
 
 	var seasons []model.Season
@@ -1483,13 +1529,16 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 		for sn := 1; sn <= cat.SeasonsCount; sn++ {
 			eps := make([]model.Episode, 0, cat.EpisodesPerSeason)
 			for en := 1; en <= cat.EpisodesPerSeason; en++ {
-				isFuture := sn == cat.SeasonsCount && en == cat.EpisodesPerSeason && cat.Status == model.SeriesContinuing
-				var airDate string
-				if isFuture {
-					airDate = FormatTodayISO(now.AddDate(0, 0, 4))
-				} else {
-					offsetDays := (cat.EpisodesPerSeason - en + 1) * 7
-					airDate = FormatTodayISO(now.AddDate(0, 0, -offsetDays))
+				isPastYear := cat.Year > 0 && cat.Year < now.Year()
+				isFuture := !isPastYear && sn == cat.SeasonsCount && en == cat.EpisodesPerSeason && cat.Status == model.SeriesContinuing
+				airDate := ""
+				if !isPastYear && cat.Source != model.MetadataSourceDouban && cat.Source != model.MetadataSourceLocal {
+					if isFuture {
+						airDate = FormatTodayISO(now.AddDate(0, 0, 4))
+					} else {
+						offsetDays := (cat.EpisodesPerSeason - en + 1) * 7
+						airDate = FormatTodayISO(now.AddDate(0, 0, -offsetDays))
+					}
 				}
 				var monitored bool
 				switch input.MonitorStrategy {
@@ -4983,6 +5032,15 @@ func (s *Service) DeleteRootFolder(id string) error {
 }
 
 func (s *Service) UpdateNamingConfig(cfg model.MediaNamingConfig) (model.MediaNamingConfig, model.RenameExecutionResult, error) {
+	normArch, archErr := NormalizeFolderCleanArchiveDir(cfg.CleanArchiveDir)
+	if archErr != nil {
+		return model.MediaNamingConfig{}, model.RenameExecutionResult{}, archErr
+	}
+	if strings.HasPrefix(normArch, "/") && isProtectedSystemPath(normArch, s.store.Path()) {
+		return model.MediaNamingConfig{}, model.RenameExecutionResult{}, fmt.Errorf("%w: archiver 归档路径受系统保护，禁止写入 (%s)", ErrValidation, normArch)
+	}
+	cfg.CleanArchiveDir = normArch
+
 	s.mu.Lock()
 	normCfg, _ := NormalizeNamingConfig(cfg, false)
 	s.state.Workspace.Naming = normCfg
@@ -5056,6 +5114,10 @@ func (s *Service) RunScheduledTask(taskID string) (string, error) {
 
 	if taskID == "task-ai-scan" {
 		return s.runScheduledAIScanTask(taskID)
+	}
+
+	if taskID == "task-clean-folders" {
+		return s.runCleanFoldersTask(taskID, "task")
 	}
 
 	if taskID == "task-health-check" {
