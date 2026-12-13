@@ -9,24 +9,34 @@ import (
 
 const ReferenceToday = "2026-12-08"
 
+// BoolPtr returns a heap-allocated copy of a boolean value.
+func BoolPtr(v bool) *bool {
+	b := v
+	return &b
+}
+
 func DefaultMetadataConfig() model.MetadataConfig {
 	tmdbKey := strings.TrimSpace(os.Getenv("TMDB_API_KEY"))
 	if tmdbKey == "" {
 		tmdbKey = strings.TrimSpace(os.Getenv("TMDB_BEARER_TOKEN"))
 	}
 	return model.MetadataConfig{
-		TmdbEnabled:      true,
-		TmdbAPIKey:       tmdbKey,
-		TmdbBaseURL:      "https://api.themoviedb.org/3",
-		TmdbImageBaseURL: "https://image.tmdb.org/t/p/w500",
-		TmdbLanguage:     "zh-CN",
-		DoubanEnabled:    true,
-		DoubanBaseURL:    "https://movie.douban.com",
-		DoubanMobileURL:  "https://m.douban.com/rexxar/api/v2",
-		DoubanCookie:     strings.TrimSpace(os.Getenv("DOUBAN_COOKIE")),
-		PreferSource:     model.MetadataSourceHybrid,
-		EnableImageProxy: true,
-		HttpProxy:        strings.TrimSpace(os.Getenv("JUMAI_METADATA_PROXY")),
+		TmdbEnabled:       true,
+		TmdbAPIKey:        tmdbKey,
+		TmdbBaseURL:       "https://api.themoviedb.org/3",
+		TmdbImageBaseURL:  "https://image.tmdb.org/t/p/w500",
+		TmdbLanguage:      "zh-CN",
+		DoubanEnabled:     true,
+		DoubanBaseURL:     "https://movie.douban.com",
+		DoubanMobileURL:   "https://m.douban.com/rexxar/api/v2",
+		DoubanCookie:      strings.TrimSpace(os.Getenv("DOUBAN_COOKIE")),
+		PreferSource:      model.MetadataSourceHybrid,
+		EnableImageProxy:  true,
+		HttpProxy:         strings.TrimSpace(os.Getenv("JUMAI_METADATA_PROXY")),
+		CacheEnabled:      BoolPtr(true),
+		CacheTTLHours:     24,
+		ImageCacheTTLDays: 7,
+		CacheMaxSizeMB:    512,
 	}
 }
 
@@ -64,6 +74,28 @@ func NormalizeMetadataConfig(cfg model.MetadataConfig) model.MetadataConfig {
 	}
 	if strings.TrimSpace(cfg.HttpProxy) == "" && def.HttpProxy != "" {
 		cfg.HttpProxy = def.HttpProxy
+	}
+	if cfg.CacheEnabled == nil {
+		cfg.CacheEnabled = BoolPtr(true)
+	} else {
+		cfg.CacheEnabled = BoolPtr(*cfg.CacheEnabled)
+	}
+	if cfg.CacheTTLHours <= 0 {
+		cfg.CacheTTLHours = def.CacheTTLHours
+	} else if cfg.CacheTTLHours > 720 {
+		cfg.CacheTTLHours = 720
+	}
+	if cfg.ImageCacheTTLDays <= 0 {
+		cfg.ImageCacheTTLDays = def.ImageCacheTTLDays
+	} else if cfg.ImageCacheTTLDays > 365 {
+		cfg.ImageCacheTTLDays = 365
+	}
+	if cfg.CacheMaxSizeMB <= 0 {
+		cfg.CacheMaxSizeMB = def.CacheMaxSizeMB
+	} else if cfg.CacheMaxSizeMB < 32 {
+		cfg.CacheMaxSizeMB = 32
+	} else if cfg.CacheMaxSizeMB > 10240 {
+		cfg.CacheMaxSizeMB = 10240
 	}
 	return cfg
 }

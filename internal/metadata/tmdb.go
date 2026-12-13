@@ -318,9 +318,14 @@ func mapTMDBSearchEntry(e tmdbSearchEntry, fallbackMediaType string, cfg model.M
 }
 
 func (p *Provider) SearchTMDB(ctx context.Context, cfg model.MetadataConfig, query string, mediaType string) ([]model.CatalogSeriesItem, error) {
+	items, _, err := p.searchTMDBWithHit(ctx, cfg, query, mediaType)
+	return items, err
+}
+
+func (p *Provider) searchTMDBWithHit(ctx context.Context, cfg model.MetadataConfig, query string, mediaType string) ([]model.CatalogSeriesItem, bool, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
-		return []model.CatalogSeriesItem{}, nil
+		return []model.CatalogSeriesItem{}, false, nil
 	}
 
 	mType := strings.ToLower(strings.TrimSpace(mediaType))
@@ -328,123 +333,133 @@ func (p *Provider) SearchTMDB(ctx context.Context, cfg model.MetadataConfig, que
 		mType = "all"
 	}
 
-	cacheKey := fmt.Sprintf("tmdb:search:%s:%s:%s", cfg.TmdbLanguage, mType, strings.ToLower(q))
-	if cached, ok := p.getCached(cacheKey); ok {
-		return cached.([]model.CatalogSeriesItem), nil
-	}
+	cacheKey := fmt.Sprintf("tmdb:search:%s:%s:%s:%s:%s", cfg.TmdbBaseURL, cfg.TmdbImageBaseURL, cfg.TmdbLanguage, mType, strings.ToLower(q))
+	return cachedFetch(ctx, p, cfg, cacheKey, dataFetchMeta{
+		Category: "search",
+		Source:   "tmdb",
+		Label:    "TMDB 检索 · " + q,
+	}, cacheSearchTTL(cfg), p.listFlights, func(runCtx context.Context) ([]model.CatalogSeriesItem, error) {
+		client := buildHTTPClient(cfg, 10*time.Second)
 
-	client := buildHTTPClient(cfg, 10*time.Second)
-
-	endpoint := "/search/multi"
-	fallbackType := ""
-	if mType == "tv" {
-		endpoint = "/search/tv"
-		fallbackType = "tv"
-	} else if mType == "movie" {
-		endpoint = "/search/movie"
-		fallbackType = "movie"
-	}
-
-	params := url.Values{}
-	params.Set("query", q)
-	params.Set("include_adult", "false")
-	params.Set("page", "1")
-
-	var payload struct {
-		Results []tmdbSearchEntry `json:"results"`
-	}
-	if err := tmdbGetJSON(ctx, client, cfg, endpoint, params, &payload); err != nil {
-		return nil, err
-	}
-
-	items := make([]model.CatalogSeriesItem, 0, len(payload.Results))
-	for _, r := range payload.Results {
-		if item, ok := mapTMDBSearchEntry(r, fallbackType, cfg); ok {
-			items = append(items, item)
+		endpoint := "/search/multi"
+		fallbackType := ""
+		if mType == "tv" {
+			endpoint = "/search/tv"
+			fallbackType = "tv"
+		} else if mType == "movie" {
+			endpoint = "/search/movie"
+			fallbackType = "movie"
 		}
-		if len(items) >= 20 {
-			break
-		}
-	}
 
-	p.setCached(cacheKey, items, 10*time.Minute)
-	return items, nil
+		params := url.Values{}
+		params.Set("query", q)
+		params.Set("include_adult", "false")
+		params.Set("page", "1")
+
+		var payload struct {
+			Results []tmdbSearchEntry `json:"results"`
+		}
+		if err := tmdbGetJSON(runCtx, client, cfg, endpoint, params, &payload); err != nil {
+			return nil, err
+		}
+
+		items := make([]model.CatalogSeriesItem, 0, len(payload.Results))
+		for _, r := range payload.Results {
+			if item, ok := mapTMDBSearchEntry(r, fallbackType, cfg); ok {
+				items = append(items, item)
+			}
+			if len(items) >= 20 {
+				break
+			}
+		}
+		return items, nil
+	})
 }
 
 func (p *Provider) TrendingTMDB(ctx context.Context, cfg model.MetadataConfig, mediaType string) ([]model.CatalogSeriesItem, error) {
+	items, _, err := p.trendingTMDBWithHit(ctx, cfg, mediaType)
+	return items, err
+}
+
+func (p *Provider) trendingTMDBWithHit(ctx context.Context, cfg model.MetadataConfig, mediaType string) ([]model.CatalogSeriesItem, bool, error) {
 	mType := strings.ToLower(strings.TrimSpace(mediaType))
 	if mType != "tv" && mType != "movie" {
 		mType = "tv"
 	}
 
-	cacheKey := fmt.Sprintf("tmdb:trending:%s:%s", cfg.TmdbLanguage, mType)
-	if cached, ok := p.getCached(cacheKey); ok {
-		return cached.([]model.CatalogSeriesItem), nil
-	}
+	cacheKey := fmt.Sprintf("tmdb:trending:%s:%s:%s:%s", cfg.TmdbBaseURL, cfg.TmdbImageBaseURL, cfg.TmdbLanguage, mType)
+	return cachedFetch(ctx, p, cfg, cacheKey, dataFetchMeta{
+		Category: "trending",
+		Source:   "tmdb",
+		Label:    "TMDB 趋势 · " + mType,
+	}, cacheTrendingTTL(cfg), p.listFlights, func(runCtx context.Context) ([]model.CatalogSeriesItem, error) {
+		client := buildHTTPClient(cfg, 10*time.Second)
+		endpoint := fmt.Sprintf("/trending/%s/week", mType)
 
-	client := buildHTTPClient(cfg, 10*time.Second)
-	endpoint := fmt.Sprintf("/trending/%s/week", mType)
-
-	var payload struct {
-		Results []tmdbSearchEntry `json:"results"`
-	}
-	if err := tmdbGetJSON(ctx, client, cfg, endpoint, url.Values{}, &payload); err != nil {
-		return nil, err
-	}
-
-	items := make([]model.CatalogSeriesItem, 0, len(payload.Results))
-	for _, r := range payload.Results {
-		if item, ok := mapTMDBSearchEntry(r, mType, cfg); ok {
-			items = append(items, item)
+		var payload struct {
+			Results []tmdbSearchEntry `json:"results"`
 		}
-		if len(items) >= 18 {
-			break
+		if err := tmdbGetJSON(runCtx, client, cfg, endpoint, url.Values{}, &payload); err != nil {
+			return nil, err
 		}
-	}
 
-	p.setCached(cacheKey, items, 15*time.Minute)
-	return items, nil
+		items := make([]model.CatalogSeriesItem, 0, len(payload.Results))
+		for _, r := range payload.Results {
+			if item, ok := mapTMDBSearchEntry(r, mType, cfg); ok {
+				items = append(items, item)
+			}
+			if len(items) >= 18 {
+				break
+			}
+		}
+		return items, nil
+	})
 }
 
 func (p *Provider) FindTMDBByIMDb(ctx context.Context, cfg model.MetadataConfig, imdbID string) (model.CatalogSeriesItem, error) {
+	item, _, err := p.findTMDBByIMDbWithHit(ctx, cfg, imdbID)
+	return item, err
+}
+
+func (p *Provider) findTMDBByIMDbWithHit(ctx context.Context, cfg model.MetadataConfig, imdbID string) (model.CatalogSeriesItem, bool, error) {
 	cleanIMDb := strings.TrimSpace(imdbID)
 	if cleanIMDb == "" {
+		return model.CatalogSeriesItem{}, false, ErrMetadataNotFound
+	}
+
+	cacheKey := fmt.Sprintf("tmdb:imdb:%s:%s:%s:%s", cfg.TmdbBaseURL, cfg.TmdbImageBaseURL, cfg.TmdbLanguage, cleanIMDb)
+	return cachedFetch(ctx, p, cfg, cacheKey, dataFetchMeta{
+		Category: "imdb",
+		Source:   "tmdb",
+		Label:    "IMDb · " + cleanIMDb,
+	}, cacheDetailTTL(cfg), p.detailFlights, func(runCtx context.Context) (model.CatalogSeriesItem, error) {
+		client := buildHTTPClient(cfg, 10*time.Second)
+		params := url.Values{}
+		params.Set("external_source", "imdb_id")
+
+		var resp struct {
+			TVResults    []tmdbSearchEntry `json:"tv_results"`
+			MovieResults []tmdbSearchEntry `json:"movie_results"`
+		}
+		if err := tmdbGetJSON(runCtx, client, cfg, "/find/"+url.PathEscape(cleanIMDb), params, &resp); err != nil {
+			return model.CatalogSeriesItem{}, err
+		}
+
+		if len(resp.TVResults) > 0 {
+			if item, ok := mapTMDBSearchEntry(resp.TVResults[0], "tv", cfg); ok {
+				item.ImdbID = cleanIMDb
+				return item, nil
+			}
+		}
+		if len(resp.MovieResults) > 0 {
+			if item, ok := mapTMDBSearchEntry(resp.MovieResults[0], "movie", cfg); ok {
+				item.ImdbID = cleanIMDb
+				return item, nil
+			}
+		}
+
 		return model.CatalogSeriesItem{}, ErrMetadataNotFound
-	}
-
-	cacheKey := fmt.Sprintf("tmdb:imdb:%s:%s", cfg.TmdbLanguage, cleanIMDb)
-	if cached, ok := p.getCached(cacheKey); ok {
-		return cached.(model.CatalogSeriesItem), nil
-	}
-
-	client := buildHTTPClient(cfg, 10*time.Second)
-	params := url.Values{}
-	params.Set("external_source", "imdb_id")
-
-	var resp struct {
-		TVResults    []tmdbSearchEntry `json:"tv_results"`
-		MovieResults []tmdbSearchEntry `json:"movie_results"`
-	}
-	if err := tmdbGetJSON(ctx, client, cfg, "/find/"+url.PathEscape(cleanIMDb), params, &resp); err != nil {
-		return model.CatalogSeriesItem{}, err
-	}
-
-	if len(resp.TVResults) > 0 {
-		if item, ok := mapTMDBSearchEntry(resp.TVResults[0], "tv", cfg); ok {
-			item.ImdbID = cleanIMDb
-			p.setCached(cacheKey, item, 30*time.Minute)
-			return item, nil
-		}
-	}
-	if len(resp.MovieResults) > 0 {
-		if item, ok := mapTMDBSearchEntry(resp.MovieResults[0], "movie", cfg); ok {
-			item.ImdbID = cleanIMDb
-			p.setCached(cacheKey, item, 30*time.Minute)
-			return item, nil
-		}
-	}
-
-	return model.CatalogSeriesItem{}, ErrMetadataNotFound
+	})
 }
 
 func mapTMDBStatus(raw string, firstAirDate string) model.SeriesStatus {
@@ -463,44 +478,43 @@ func mapTMDBStatus(raw string, firstAirDate string) model.SeriesStatus {
 
 // GetTMDBDetail retrieves full series or movie metadata including cast, external IDs, and real episode schedules.
 func (p *Provider) GetTMDBDetail(ctx context.Context, cfg model.MetadataConfig, mediaType string, tmdbID int) (model.CatalogSeriesItem, error) {
+	item, _, err := p.getTMDBDetailWithHit(ctx, cfg, mediaType, tmdbID)
+	return item, err
+}
+
+func (p *Provider) getTMDBDetailWithHit(ctx context.Context, cfg model.MetadataConfig, mediaType string, tmdbID int) (model.CatalogSeriesItem, bool, error) {
 	if tmdbID <= 0 {
-		return model.CatalogSeriesItem{}, ErrMetadataNotFound
+		return model.CatalogSeriesItem{}, false, ErrMetadataNotFound
 	}
 	mType := strings.ToLower(strings.TrimSpace(mediaType))
 	if mType != "movie" {
 		mType = "tv"
 	}
 
-	cacheKey := fmt.Sprintf("tmdb:detail:%s:%s:%d", cfg.TmdbLanguage, mType, tmdbID)
-	if cached, ok := p.getCached(cacheKey); ok {
-		return cached.(model.CatalogSeriesItem), nil
-	}
+	cacheKey := fmt.Sprintf("tmdb:detail:%s:%s:%s:%s:%d", cfg.TmdbBaseURL, cfg.TmdbImageBaseURL, cfg.TmdbLanguage, mType, tmdbID)
+	return cachedFetch(ctx, p, cfg, cacheKey, dataFetchMeta{
+		Category: "detail",
+		Source:   "tmdb",
+		Label:    fmt.Sprintf("TMDB %s #%d", mType, tmdbID),
+	}, cacheDetailTTL(cfg), p.detailFlights, func(runCtx context.Context) (model.CatalogSeriesItem, error) {
+		client := buildHTTPClient(cfg, 12*time.Second)
 
-	client := buildHTTPClient(cfg, 12*time.Second)
+		if mType == "movie" {
+			return p.fetchTMDBMovieDetail(runCtx, client, cfg, tmdbID)
+		}
 
-	if mType == "movie" {
-		item, err := p.fetchTMDBMovieDetail(ctx, client, cfg, tmdbID)
+		item, err := p.fetchTMDBTVDetail(runCtx, client, cfg, tmdbID)
 		if err != nil {
+			// Fallback to movie if caller didn't know whether tmdbID was tv or movie
+			if errors.Is(err, ErrMetadataNotFound) && strings.TrimSpace(mediaType) == "" {
+				if mv, mvErr := p.fetchTMDBMovieDetail(runCtx, client, cfg, tmdbID); mvErr == nil {
+					return mv, nil
+				}
+			}
 			return model.CatalogSeriesItem{}, err
 		}
-		p.setCached(cacheKey, item, 20*time.Minute)
 		return item, nil
-	}
-
-	item, err := p.fetchTMDBTVDetail(ctx, client, cfg, tmdbID)
-	if err != nil {
-		// Fallback to movie if caller didn't know whether tmdbID was tv or movie
-		if errors.Is(err, ErrMetadataNotFound) && strings.TrimSpace(mediaType) == "" {
-			if mv, mvErr := p.fetchTMDBMovieDetail(ctx, client, cfg, tmdbID); mvErr == nil {
-				p.setCached(cacheKey, mv, 20*time.Minute)
-				return mv, nil
-			}
-		}
-		return model.CatalogSeriesItem{}, err
-	}
-
-	p.setCached(cacheKey, item, 20*time.Minute)
-	return item, nil
+	})
 }
 
 func (p *Provider) fetchTMDBTVDetail(ctx context.Context, client *http.Client, cfg model.MetadataConfig, tmdbID int) (model.CatalogSeriesItem, error) {
