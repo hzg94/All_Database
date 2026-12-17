@@ -384,9 +384,10 @@ export const api = {
       body: JSON.stringify({ code }),
     }),
 
-  disableTotp: () =>
+  disableTotp: (payload: { password?: string; code?: string }) =>
     request<{ ok: boolean; user: UserProfile }>('/api/v3/auth/totp/disable', {
       method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   rotateApiKey: () =>

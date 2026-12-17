@@ -15,6 +15,7 @@ import { useI18n } from '@/i18n/context';
 
 interface NotificationDrawerProps {
   notifications: NotificationItem[];
+  canManage?: boolean;
   onClose: () => void;
   onMarkAllRead: () => void;
   onClearAll: () => void;
@@ -24,6 +25,7 @@ interface NotificationDrawerProps {
 
 export function NotificationDrawer({
   notifications,
+  canManage = true,
   onClose,
   onMarkAllRead,
   onClearAll,
@@ -93,26 +95,28 @@ export function NotificationDrawer({
             <Send className="h-3.5 w-3.5" />
             {tr('测试推送', 'Send Test')}
           </button>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={onMarkAllRead}
-              disabled={notifications.length === 0}
-              className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 disabled:opacity-40"
-            >
-              <CheckCheck className="h-3.5 w-3.5" />
-              {tr('全部已读', 'Mark all read')}
-            </button>
-            <button
-              type="button"
-              onClick={onClearAll}
-              disabled={notifications.length === 0}
-              className="inline-flex items-center gap-1 text-slate-500 hover:text-rose-600 disabled:opacity-40"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              {tr('清空', 'Clear')}
-            </button>
-          </div>
+          {canManage && (
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={onMarkAllRead}
+                disabled={notifications.length === 0}
+                className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 disabled:opacity-40"
+              >
+                <CheckCheck className="h-3.5 w-3.5" />
+                {tr('全部已读', 'Mark all read')}
+              </button>
+              <button
+                type="button"
+                onClick={onClearAll}
+                disabled={notifications.length === 0}
+                className="inline-flex items-center gap-1 text-slate-500 hover:text-rose-600 disabled:opacity-40"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {tr('清空', 'Clear')}
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-slate-900/8">

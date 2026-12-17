@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -314,4 +315,233 @@ func TestBottomUpFolderCleanup_ProtectsActiveQueueAndPreventsEmptySeriesFolderCo
 		t.Fatalf("expected active download ContentPath directory to be protected, got %+v", res)
 	}
 	assertPathExists(t, filepath.Join(activeDlDir, "release.nfo"))
+}
+
+func TestProtectedCleanupScanRoot_MediaMountPolicy(t *testing.T) {
+	safeDB := filepath.Join(t.TempDir(), "jumai.db")
+
+	if !isProtectedSystemPath("/media", safeDB) {
+		t.Fatalf("expected isProtectedSystemPath to continue protecting /media for destructive file operations")
+	}
+
+	if !isProtectedCleanupScanRoot("/media", safeDB, map[string]bool{}, defaultAllowedCleanupMountRoots, isProtectedSystemPath) {
+		t.Fatalf("expected unmounted /media to remain protected from auto-cleanup")
+	}
+
+	mountedOnlyMedia := map[string]bool{"/media": true}
+	if isProtectedCleanupScanRoot("/media", safeDB, mountedOnlyMedia, defaultAllowedCleanupMountRoots, isProtectedSystemPath) {
+		t.Fatalf("expected mounted RootFolder /media to be allowed as cleanup scan root")
+	}
+
+	if !isProtectedCleanupScanRoot("/media", "/media/data/jumai.db", mountedOnlyMedia, defaultAllowedCleanupMountRoots, isProtectedSystemPath) {
+		t.Fatalf("expected /media overlapping database path to remain protected")
+	}
+
+	wd, err := os.Getwd()
+	if err == nil && wd != "" {
+		cleanWD := filepath.Clean(wd)
+		if !isProtectedCleanupScanRoot(cleanWD, safeDB, map[string]bool{cleanWD: true}, map[string]bool{cleanWD: true}, isProtectedSystemPath) {
+			t.Fatalf("expected process working directory %s to remain protected", cleanWD)
+		}
+	}
+
+	for _, otherProtected := range []string{"/", "/etc", "/usr", "/mnt", "/Volumes", "/home", "/Users"} {
+		if !isProtectedCleanupScanRoot(otherProtected, safeDB, map[string]bool{otherProtected: true}, defaultAllowedCleanupMountRoots, isProtectedSystemPath) {
+			t.Fatalf("expected system/mount path %s to remain strictly protected even if listed in mountedRoots", otherProtected)
+		}
+	}
+
+	for _, allowedSub := range []string{"/media/tv", "/mnt/nas/anime"} {
+		if isProtectedCleanupScanRoot(allowedSub, safeDB, map[string]bool{}, defaultAllowedCleanupMountRoots, isProtectedSystemPath) {
+			t.Fatalf("expected media subdirectory %s to be allowed as cleanup scan root", allowedSub)
+		}
+	}
+}
+
+func TestBottomUpFolderCleanup_MountedMediaRootAllowedWhileProtectedElsewhere(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc, err := NewService(st, sse.NewHub())
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Verify /media remains rejected when not mounted as a RootFolder, and /etc is always rejected.
+	if _, err := svc.CleanRedundantFolders(model.FolderCleanupRequest{Paths: []string{"/media"}, DryRun: true}); !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "未添加为媒体库根目录") {
+		t.Fatalf("expected ErrValidation prompting to mount /media as RootFolder first, got %v", err)
+	}
+	if _, err := svc.CleanRedundantFolders(model.FolderCleanupRequest{Paths: []string{"/etc"}, DryRun: true}); !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "受保护") {
+		t.Fatalf("expected ErrValidation protecting /etc, got %v", err)
+	}
+
+	// Destructive operations directly targeting /media must remain strictly forbidden.
+	naming := svc.GetBootstrapPayload().Workspace.Naming
+	naming.CleanArchiveDir = "/media"
+	if _, _, err := svc.UpdateNamingConfig(naming); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected UpdateNamingConfig to reject /media as archiveDir, got %v", err)
+	}
+	if _, _, err := svc.DeleteFileSystemEntries([]string{"/media"}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected DeleteFileSystemEntries to reject /media, got %v", err)
+	}
+	if _, _, err := svc.RenameFileSystemEntry("/media", "media2"); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected RenameFileSystemEntry to reject /media, got %v", err)
+	}
+
+	// Simulate /media on a real writable temp directory (since host /media may not exist or be writable on macOS/CI).
+	fakeMediaRoot := filepath.Join(t.TempDir(), "media")
+	mustMkdirAll(t, fakeMediaRoot)
+	fakeSysCheck := func(clean, db string) bool {
+		return clean == fakeMediaRoot || isProtectedSystemPath(clean, db)
+	}
+	fakeAllow := map[string]bool{fakeMediaRoot: true}
+
+	// Before adding fakeMediaRoot as a RootFolder, explicit cleanup must fail.
+	if _, err := svc.cleanRedundantFoldersWithPolicy(model.FolderCleanupRequest{
+		Paths:  []string{fakeMediaRoot},
+		DryRun: true,
+	}, "manual", fakeSysCheck, fakeAllow); !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "未添加为媒体库根目录") {
+		t.Fatalf("expected unmounted fakeMediaRoot to fail validation, got %v", err)
+	}
+
+	// Mount fakeMediaRoot (and a nested sub-library RootFolder) into workspace.
+	if _, err := svc.AddRootFolder(fakeMediaRoot, 0, 0); err != nil {
+		t.Fatalf("AddRootFolder(fakeMediaRoot): %v", err)
+	}
+	nestedTV := filepath.Join(fakeMediaRoot, "tv")
+	mustMkdirAll(t, nestedTV)
+	if _, err := svc.AddRootFolder(nestedTV, 0, 0); err != nil {
+		t.Fatalf("AddRootFolder(nestedTV): %v", err)
+	}
+
+	mustMkdirAll(t, filepath.Join(fakeMediaRoot, "EmptyTop"))
+	mustMkdirAll(t, filepath.Join(nestedTV, "EmptyNested"))
+	mustWriteFile(t, filepath.Join(fakeMediaRoot, "SubsOnly", "ep.srt"), "subtitle")
+	mustWriteFile(t, filepath.Join(fakeMediaRoot, "ShowA", "Season 01", "ep1.mkv"), "video")
+
+	// Explicit cleanup on mounted fakeMediaRoot must succeed and protect nested RootFolder `tv` itself.
+	resManual, err := svc.cleanRedundantFoldersWithPolicy(model.FolderCleanupRequest{
+		Paths:  []string{fakeMediaRoot},
+		DryRun: false,
+	}, "manual", fakeSysCheck, fakeAllow)
+	if err != nil {
+		t.Fatalf("expected mounted fakeMediaRoot manual cleanup to succeed, got %v", err)
+	}
+	if resManual.RemovedDirs != 2 || resManual.ArchivedDirs != 1 {
+		t.Fatalf("expected RemovedDirs=2 ArchivedDirs=1, got %+v", resManual)
+	}
+	assertPathExists(t, fakeMediaRoot)
+	assertPathExists(t, nestedTV)
+	assertPathNotExists(t, filepath.Join(fakeMediaRoot, "EmptyTop"))
+	assertPathNotExists(t, filepath.Join(nestedTV, "EmptyNested"))
+	assertPathExists(t, filepath.Join(fakeMediaRoot, "archiver", "SubsOnly", "ep.srt"))
+	assertPathExists(t, filepath.Join(fakeMediaRoot, "ShowA", "Season 01", "ep1.mkv"))
+
+	// Scheduled / global cleanup (empty req.Paths) must also scan mounted fakeMediaRoot instead of skipping it.
+	mustMkdirAll(t, filepath.Join(fakeMediaRoot, "ScheduledEmpty"))
+	resSched, err := svc.cleanRedundantFoldersWithPolicy(model.FolderCleanupRequest{
+		DryRun: false,
+	}, "scheduled", fakeSysCheck, fakeAllow)
+	if err != nil {
+		t.Fatalf("expected scheduled cleanup on mounted fakeMediaRoot to succeed, got %v", err)
+	}
+	if resSched.RemovedDirs != 1 {
+		t.Fatalf("expected scheduled cleanup to remove ScheduledEmpty (RemovedDirs=1), got %+v", resSched)
+	}
+	assertPathNotExists(t, filepath.Join(fakeMediaRoot, "ScheduledEmpty"))
+}
+
+func TestFolderCleanup_IncompleteDownloadsPartialBytesAndStoreCloseGuard(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	svc, err := NewService(st, sse.NewHub())
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	fakeMediaRoot := filepath.Join(t.TempDir(), "media")
+	mustMkdirAll(t, fakeMediaRoot)
+	fakeSysCheck := func(clean, db string) bool {
+		return clean == fakeMediaRoot || isProtectedSystemPath(clean, db)
+	}
+	fakeAllow := map[string]bool{fakeMediaRoot: true}
+
+	if _, err := svc.AddRootFolder(fakeMediaRoot, 0, 0); err != nil {
+		t.Fatalf("AddRootFolder: %v", err)
+	}
+
+	// 1. Active external downloader temp files (.!qB / .part) must protect their folder from archiving/removal
+	activeExternalDir := filepath.Join(fakeMediaRoot, "ExternalActiveTorrent")
+	mustWriteFile(t, filepath.Join(activeExternalDir, "Movie.2026.2160p.mkv.!qB"), "downloading-video-chunk")
+	mustWriteFile(t, filepath.Join(activeExternalDir, "release.nfo"), "nfo-metadata")
+
+	// 2. Partial selection archive: parent has 10-byte direct file + symlink to dir + unselected child with 200-byte file
+	partialParent := filepath.Join(fakeMediaRoot, "PartialArchiveShow")
+	partialChild := filepath.Join(partialParent, "UnselectedChild")
+	mustWriteFile(t, filepath.Join(partialParent, "readme.txt"), "0123456789")
+	mustWriteFile(t, filepath.Join(partialChild, "big.nfo"), strings.Repeat("X", 200))
+	symTargetDir := filepath.Join(t.TempDir(), "external-sym-dir")
+	mustMkdirAll(t, symTargetDir)
+	_ = os.Symlink(symTargetDir, filepath.Join(partialParent, "linked_dir"))
+
+	res, err := svc.cleanRedundantFoldersWithPolicy(model.FolderCleanupRequest{
+		Paths:     []string{fakeMediaRoot},
+		ItemPaths: []string{partialParent}, // Select ONLY parent, leaving UnselectedChild unselected
+		DryRun:    false,
+	}, "manual", fakeSysCheck, fakeAllow)
+	if err != nil {
+		t.Fatalf("cleanRedundantFoldersWithPolicy: %v", err)
+	}
+
+	// ExternalActiveTorrent must be completely untouched
+	assertPathExists(t, filepath.Join(activeExternalDir, "Movie.2026.2160p.mkv.!qB"))
+	assertPathExists(t, filepath.Join(activeExternalDir, "release.nfo"))
+	assertPathNotExists(t, filepath.Join(fakeMediaRoot, "archiver", "ExternalActiveTorrent"))
+
+	// PartialArchiveShow must archive direct readme.txt (10 bytes) + symlink, keeping UnselectedChild intact and accounting exact 10 bytes
+	assertPathExists(t, filepath.Join(partialChild, "big.nfo"))
+	assertPathExists(t, filepath.Join(fakeMediaRoot, "archiver", "PartialArchiveShow", "readme.txt"))
+	if res.ReclaimedBytes != 10 {
+		t.Fatalf("expected exact 10 ReclaimedBytes for direct moved file, got %d", res.ReclaimedBytes)
+	}
+
+	// 3. CreateEmptySeriesFolders must work when series RootFolder is a mounted /media-equivalent root
+	svc.mu.Lock()
+	defaultAllowedCleanupMountRoots[fakeMediaRoot] = true
+	svc.state.Workspace.Naming.AutoCleanFolders = false
+	svc.state.Workspace.Naming.CreateEmptySeriesFolders = true
+	svc.state.Workspace.Series = append(svc.state.Workspace.Series, model.Series{
+		ID:         "ser-media-root",
+		Title:      "挂载根目录建夹测试",
+		Year:       2026,
+		RootFolder: fakeMediaRoot,
+		Monitored:  true,
+		Seasons: []model.Season{
+			{SeasonNumber: 1, Monitored: true},
+		},
+	})
+	createdDirs := svc.ensureEmptySeriesFoldersLocked(nil)
+	delete(defaultAllowedCleanupMountRoots, fakeMediaRoot)
+	svc.mu.Unlock()
+	if createdDirs < 2 {
+		t.Fatalf("expected ensureEmptySeriesFoldersLocked to create series+season folders on mounted /media root, got %d", createdDirs)
+	}
+
+	// 4. Graceful Shutdown + closed Store guard must return store.ErrStoreClosed without crashing
+	svc.Shutdown(nil)
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+	if _, err := st.Load(); !errors.Is(err, store.ErrStoreClosed) {
+		t.Fatalf("expected store.ErrStoreClosed on Load after Close, got %v", err)
+	}
+	if err := st.Save(model.FullDatabaseState{}); !errors.Is(err, store.ErrStoreClosed) {
+		t.Fatalf("expected store.ErrStoreClosed on Save after Close, got %v", err)
+	}
 }

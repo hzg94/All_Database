@@ -156,6 +156,7 @@ function AppShell() {
   const [backgroundScanJob, setBackgroundScanJob] = useState<AIScanJob | null>(
     null
   );
+  const [sseConnected, setSseConnected] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const aiScanOpenRef = useRef(false);
@@ -302,10 +303,11 @@ function AppShell() {
     onQueueProgress: handleQueueProgress,
     onWorkspaceUpdated: refreshBootstrap,
     onAIScanProgress: syncBackgroundScanJob,
+    onConnectionChange: setSseConnected,
   });
 
   useEffect(() => {
-    if (!activeUser || backgroundScanJob?.status !== 'running') return;
+    if (!activeUser || backgroundScanJob?.status !== 'running' || sseConnected) return;
     const timer = window.setInterval(() => {
       api
         .getBackgroundAIScan()
@@ -315,7 +317,7 @@ function AppShell() {
         .catch(() => {});
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [activeUser, backgroundScanJob?.status, syncBackgroundScanJob]);
+  }, [activeUser, backgroundScanJob?.status, sseConnected, syncBackgroundScanJob]);
 
   useEffect(() => {
     if (!toast) return;
@@ -741,7 +743,7 @@ function AppShell() {
                         type="button"
                         onClick={() => setAddModalOpen(true)}
                         aria-label={tr('添加剧集', 'Add Series')}
-                        className="glass-cta inline-flex items-center gap-1.5 rounded-full px-3 py-2 sm:px-4 text-xs font-semibold text-white transition-all duration-150 whitespace-nowrap"
+                        className="glass-cta inline-flex items-center gap-1.5 rounded-full px-3 py-2 sm:px-4 text-xs font-semibold text-white transition-colors duration-150 whitespace-nowrap"
                       >
                         <Plus className="h-4 w-4" aria-hidden="true" />
                         <span className="hidden min-[390px]:inline">
@@ -1633,6 +1635,7 @@ function AppShell() {
             <NotificationDrawer
               key="notif-drawer"
               notifications={ws.notifications}
+              canManage={canEdit}
               onClose={() => setNotifOpen(false)}
               onMarkAllRead={async () => {
                 const res = await api.markAllNotificationsRead();

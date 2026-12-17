@@ -64,7 +64,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 		defer queueTicker.Stop()
 		defer checkTicker.Stop()
 
-		_, _, _ = s.svc.SyncDownloadQueue()
+		s.dispatchQueueSync(ctx)
 
 		if s.opts.StartupDelay > 0 {
 			timer := time.NewTimer(s.opts.StartupDelay)
@@ -84,7 +84,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-queueTicker.C:
-				_, _, _ = s.svc.SyncDownloadQueue()
+				s.dispatchQueueSync(ctx)
 			case <-checkTicker.C:
 				s.dispatchDueTasks(ctx)
 			case <-notifyCh:
@@ -97,6 +97,32 @@ func (s *Scheduler) Start(ctx context.Context) {
 // Wait blocks until the scheduler supervisor and all dispatched in-flight background tasks finish after ctx cancellation.
 func (s *Scheduler) Wait() {
 	s.wg.Wait()
+}
+
+const queueSyncTaskKey = "__queue_sync__"
+
+func (s *Scheduler) dispatchQueueSync(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.inFlight[queueSyncTaskKey] {
+		s.mu.Unlock()
+		return
+	}
+	s.inFlight[queueSyncTaskKey] = true
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.inFlight, queueSyncTaskKey)
+			s.mu.Unlock()
+			s.wg.Done()
+		}()
+		_, _, _ = s.svc.SyncDownloadQueue()
+	}()
 }
 
 func (s *Scheduler) dispatchDueTasks(ctx context.Context) {

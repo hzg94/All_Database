@@ -202,7 +202,8 @@ func extractNfoHint(videoPath, scanRoot string) (string, int, string) {
 		filepath.Join(dir, "tvshow.nfo"),
 	}
 	parentDir := filepath.Dir(dir)
-	if parentDir != dir && strings.HasPrefix(parentDir, filepath.Clean(scanRoot)) {
+	cleanScanRoot := filepath.Clean(scanRoot)
+	if parentDir != dir && (parentDir == cleanScanRoot || strings.HasPrefix(parentDir, cleanScanRoot+string(os.PathSeparator))) {
 		candidates = append(candidates, filepath.Join(parentDir, "tvshow.nfo"))
 	}
 

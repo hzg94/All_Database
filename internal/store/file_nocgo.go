@@ -12,8 +12,9 @@ import (
 )
 
 type FileStore struct {
-	mu   sync.Mutex
-	path string
+	mu     sync.Mutex
+	path   string
+	closed bool
 }
 
 // Open creates a pure-Go atomic JSON store when built with CGO_ENABLED=0.
@@ -44,12 +45,18 @@ func (f *FileStore) Path() string {
 }
 
 func (f *FileStore) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
 	return nil
 }
 
 func (f *FileStore) Load() (model.FullDatabaseState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return model.FullDatabaseState{}, ErrStoreClosed
+	}
 	raw, err := os.ReadFile(f.path)
 	if err != nil {
 		return model.FullDatabaseState{}, err
@@ -103,6 +110,9 @@ func (f *FileStore) Load() (model.FullDatabaseState, error) {
 func (f *FileStore) Save(state model.FullDatabaseState) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return ErrStoreClosed
+	}
 	raw, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err

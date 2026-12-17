@@ -77,8 +77,15 @@ func main() {
 	fmt.Printf("  存储引擎 : %s (%s)\n", st.EngineName(), st.Path())
 	fmt.Printf("============================================================\n")
 
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("HTTP 服务异常退出: %v", err)
+	serveErr := srv.ListenAndServe()
+	cancel()
+	sched.Wait()
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	svc.Shutdown(drainCtx)
+	drainCancel()
+	if serveErr != nil && serveErr != http.ErrServerClosed {
+		_ = st.Close()
+		log.Fatalf("HTTP 服务异常退出: %v", serveErr)
 	}
 }
 

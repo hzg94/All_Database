@@ -8,8 +8,19 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 )
+
+var sensitiveQueryParamPattern = regexp.MustCompile(`(?i)((?:[?&]|^)(?:apikey|api_key|passkey|token|access_token|auth_token|password|passwd|secret|key)=)([^&\s"']+)`)
+
+// ScrubSensitiveQueryParams masks credential query parameters in URLs and network error strings.
+func ScrubSensitiveQueryParams(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	return sensitiveQueryParamPattern.ReplaceAllString(raw, "${1}***")
+}
 
 const (
 	pbkdf2Iterations = 120000

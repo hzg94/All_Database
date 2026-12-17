@@ -239,6 +239,10 @@ export function UserCenterView({
   // Confirm drawers
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [confirmResetInstance, setConfirmResetInstance] = useState(false);
+  const [confirmDisableTotp, setConfirmDisableTotp] = useState(false);
+  const [disableTotpVerifyInput, setDisableTotpVerifyInput] = useState('');
+  const [disableTotpError, setDisableTotpError] = useState('');
+  const [disableTotpSubmitting, setDisableTotpSubmitting] = useState(false);
 
   useEffect(() => {
     if (isAdmin && tab === 'members') {
@@ -370,15 +374,31 @@ export function UserCenterView({
     }
   };
 
-  const handleDisableTotp = async () => {
+  const handleDisableTotp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = disableTotpVerifyInput.trim();
+    if (!raw) {
+      setDisableTotpError('请输入当前登录密码或 6 位动态口令以确认解绑');
+      return;
+    }
+    setDisableTotpSubmitting(true);
+    setDisableTotpError('');
     try {
-      const res = await api.disableTotp();
+      const res = await api.disableTotp({
+        password: disableTotpVerifyInput,
+        code: raw,
+      });
       onUserUpdated(res.user);
       setTotpSetup(null);
       setShowManualTotpSecret(false);
+      setConfirmDisableTotp(false);
+      setDisableTotpVerifyInput('');
       onNotify('已关闭两步动态口令验证');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '操作失败');
+      const msg = err instanceof Error ? err.message : '操作失败';
+      setDisableTotpError(msg);
+    } finally {
+      setDisableTotpSubmitting(false);
     }
   };
 
@@ -1043,7 +1063,7 @@ export function UserCenterView({
                           setMode(option.id);
                           onNotify(`已切换外观为「${option.title}」`);
                         }}
-                        className={`group rounded-2xl border p-4 text-left transition-all ${
+                        className={`group rounded-2xl border p-4 text-left transition-colors ${
                           selected
                             ? 'glass-nav-active ring-1 ring-sky-500/35'
                             : 'glass-control hover:border-sky-500/30'
@@ -1161,7 +1181,7 @@ export function UserCenterView({
                           setAccent(item.id);
                           onNotify(`已应用「${item.name}」主题配色`);
                         }}
-                        className={`flex flex-col justify-between gap-3.5 rounded-2xl border p-4 text-left transition-all ${
+                        className={`flex flex-col justify-between gap-3.5 rounded-2xl border p-4 text-left transition-colors ${
                           selected
                             ? 'glass-nav-active ring-1 ring-sky-500/35'
                             : 'glass-control hover:border-sky-500/30'
@@ -1325,10 +1345,14 @@ export function UserCenterView({
                       {user.twoFactorEnabled ? (
                         <button
                           type="button"
-                          onClick={handleDisableTotp}
+                          onClick={() => {
+                            setConfirmDisableTotp((v) => !v);
+                            setDisableTotpVerifyInput('');
+                            setDisableTotpError('');
+                          }}
                           className="glass-control rounded-full px-3.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/15 shrink-0"
                         >
-                          解绑两步验证
+                          {confirmDisableTotp ? '取消解绑' : '解绑两步验证'}
                         </button>
                       ) : totpSetup ? (
                         <button
@@ -1350,6 +1374,39 @@ export function UserCenterView({
                         </button>
                       )}
                     </div>
+
+                    {confirmDisableTotp && user.twoFactorEnabled && (
+                      <form
+                        onSubmit={handleDisableTotp}
+                        className="rounded-2xl border border-rose-200/90 bg-rose-50/70 dark:border-rose-500/30 dark:bg-rose-500/10 p-4 space-y-3 text-xs"
+                      >
+                        <p className="font-semibold text-slate-900">
+                          安全验证：请输入当前登录密码或 6 位实时动态口令确认解绑
+                        </p>
+                        {disableTotpError && (
+                          <p className="text-rose-600 dark:text-rose-300 font-medium">
+                            {disableTotpError}
+                          </p>
+                        )}
+                        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                          <input
+                            type="password"
+                            value={disableTotpVerifyInput}
+                            onChange={(e) => setDisableTotpVerifyInput(e.target.value)}
+                            placeholder="当前登录密码 或 6 位动态口令"
+                            autoComplete="current-password"
+                            className="glass-control flex-1 rounded-xl px-3.5 py-2 text-xs text-slate-900"
+                          />
+                          <button
+                            type="submit"
+                            disabled={disableTotpSubmitting}
+                            className="rounded-full bg-rose-600 hover:bg-rose-700 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white shrink-0"
+                          >
+                            {disableTotpSubmitting ? '验证中...' : '确认关闭 2FA'}
+                          </button>
+                        </div>
+                      </form>
+                    )}
 
                     {totpSetup && !user.twoFactorEnabled && (
                       <form

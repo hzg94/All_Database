@@ -1296,9 +1296,11 @@ func (s *Service) ensureEmptySeriesFoldersLocked(seriesIDSet map[string]bool) in
 	}
 
 	rootByPath := make(map[string]model.RootFolder, len(s.state.Workspace.RootFolders))
+	mountedSet := make(map[string]bool, len(s.state.Workspace.RootFolders))
 	for _, rf := range s.state.Workspace.RootFolders {
 		if clean := filepath.Clean(strings.TrimSpace(rf.Path)); clean != "" && strings.HasPrefix(clean, "/") {
 			rootByPath[clean] = rf
+			mountedSet[clean] = true
 		}
 	}
 
@@ -1314,7 +1316,7 @@ func (s *Service) ensureEmptySeriesFoldersLocked(seriesIDSet map[string]bool) in
 			continue
 		}
 		cleanRoot := filepath.Clean(rawRoot)
-		if cleanRoot == "/" || cleanRoot == "." || isProtectedSystemPath(cleanRoot, dbPath) {
+		if cleanRoot == "/" || cleanRoot == "." || isProtectedCleanupScanRoot(cleanRoot, dbPath, mountedSet, defaultAllowedCleanupMountRoots, isProtectedSystemPath) {
 			continue
 		}
 		if rf, mounted := rootByPath[cleanRoot]; mounted {

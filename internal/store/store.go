@@ -1,6 +1,12 @@
 package store
 
-import "jumai/internal/model"
+import (
+	"errors"
+
+	"jumai/internal/model"
+)
+
+var ErrStoreClosed = errors.New("storage engine is closed")
 
 // Store abstracts durable persistence of Jumai's full database state.
 type Store interface {

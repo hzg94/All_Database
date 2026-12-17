@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -48,14 +49,54 @@ func NewServer(svc *engine.Service, hub *sse.Hub, webDistDir, postersDir string)
 	return s
 }
 
+func isLoopbackEndpointHost(h string) bool {
+	clean := strings.ToLower(strings.TrimSpace(h))
+	if hostOnly, _, err := net.SplitHostPort(clean); err == nil {
+		clean = hostOnly
+	}
+	clean = strings.Trim(clean, "[]")
+	return clean == "localhost" || clean == "127.0.0.1" || clean == "::1"
+}
+
+func isAllowedCORSOrigin(origin, reqHost string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, strings.TrimSpace(reqHost)) {
+		return true
+	}
+	if isLoopbackEndpointHost(u.Host) && isLoopbackEndpointHost(reqHost) {
+		port := u.Port()
+		if port == "5173" || port == "4173" {
+			return true
+		}
+	}
+	if rawAllow := strings.TrimSpace(os.Getenv("JUMAI_CORS_ORIGINS")); rawAllow != "" {
+		trimmedOrigin := strings.TrimRight(strings.TrimSpace(origin), "/")
+		for _, item := range strings.Split(rawAllow, ",") {
+			cand := strings.TrimRight(strings.TrimSpace(item), "/")
+			if cand != "" && strings.EqualFold(cand, trimmedOrigin) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// CORS for Vite dev server (localhost:5173)
-	origin := r.Header.Get("Origin")
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin != "" {
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Api-Key")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		w.Header().Add("Vary", "Origin")
+		if isAllowedCORSOrigin(origin, r.Host) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Api-Key")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		} else if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 	}
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
@@ -224,6 +265,15 @@ func currentUser(r *http.Request) (*model.UserProfile, string) {
 	return u, th
 }
 
+func (s *Server) bootstrapForRequest(r *http.Request) engine.FullBootstrapPayload {
+	u, _ := currentUser(r)
+	role := model.RoleViewer
+	if u != nil && u.Role != "" {
+		role = u.Role
+	}
+	return s.svc.GetBootstrapPayloadForRole(role)
+}
+
 func setSessionCookie(w http.ResponseWriter, token string, remember bool) {
 	c := &http.Cookie{
 		Name:     sessionCookie,
@@ -328,7 +378,7 @@ func (s *Server) registerRoutes() {
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/auth/password", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
-		u, _ := currentUser(r)
+		u, th := currentUser(r)
 		var req struct {
 			CurrentPassword string `json:"currentPassword"`
 			NewPassword     string `json:"newPassword"`
@@ -338,7 +388,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		if err := s.svc.ChangePassword(u.ID, req.CurrentPassword, req.NewPassword, req.ConfirmPassword); err != nil {
+		if err := s.svc.ChangePassword(u.ID, req.CurrentPassword, req.NewPassword, req.ConfirmPassword, th); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -374,7 +424,15 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("POST /api/v3/auth/totp/disable", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
 		u, th := currentUser(r)
-		updated, err := s.svc.DisableTOTP(u.ID, th)
+		var req struct {
+			Password string `json:"password"`
+			Code     string `json:"code"`
+		}
+		if err := decodeOptionalJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		updated, err := s.svc.DisableTOTP(u.ID, th, req.Password, req.Code)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -528,15 +586,15 @@ func (s *Server) registerRoutes() {
 
 	// Bootstrap & Sonarr v3 Compatible Read Endpoints
 	s.mux.HandleFunc("GET /api/v3/bootstrap", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.svc.GetBootstrapPayload())
+		writeJSON(w, http.StatusOK, s.bootstrapForRequest(r))
 	}))
 
 	s.mux.HandleFunc("GET /api/v3/system/status", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.svc.GetBootstrapPayload().SystemStatus)
+		writeJSON(w, http.StatusOK, s.bootstrapForRequest(r).SystemStatus)
 	}))
 
 	s.mux.HandleFunc("GET /api/v3/series", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.svc.GetBootstrapPayload().Workspace.Series)
+		writeJSON(w, http.StatusOK, s.bootstrapForRequest(r).Workspace.Series)
 	}))
 
 	// Series Mutations (Curator+)
@@ -555,7 +613,7 @@ func (s *Server) registerRoutes() {
 			"ok":            true,
 			"createdSeries": created,
 			"queuedCount":   queued,
-			"bootstrap":     s.svc.GetBootstrapPayload(),
+			"bootstrap":     s.bootstrapForRequest(r),
 		}
 		if warning != "" {
 			resp["warning"] = warning
@@ -580,7 +638,7 @@ func (s *Server) registerRoutes() {
 			"deletedFiles":    stats.DeletedFiles,
 			"deletedSidecars": stats.DeletedSidecars,
 			"deletedDirs":     stats.DeletedDirs,
-			"bootstrap":       s.svc.GetBootstrapPayload(),
+			"bootstrap":       s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -598,7 +656,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"series":    ser,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -618,7 +676,7 @@ func (s *Server) registerRoutes() {
 			"deletedFiles":    stats.DeletedFiles,
 			"deletedSidecars": stats.DeletedSidecars,
 			"deletedDirs":     stats.DeletedDirs,
-			"bootstrap":       s.svc.GetBootstrapPayload(),
+			"bootstrap":       s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -627,7 +685,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/series/{id}/seasons/{season}/monitor", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
@@ -636,7 +694,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/series/{id}/seasons/{season}/search", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
@@ -649,7 +707,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":          true,
 			"queuedCount": cnt,
-			"bootstrap":   s.svc.GetBootstrapPayload(),
+			"bootstrap":   s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -658,7 +716,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("DELETE /api/v3/series/{id}/episodes/{episodeId}/file", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
@@ -672,7 +730,7 @@ func (s *Server) registerRoutes() {
 			"deletedFiles":    stats.DeletedFiles,
 			"deletedSidecars": stats.DeletedSidecars,
 			"deletedDirs":     stats.DeletedDirs,
-			"bootstrap":       s.svc.GetBootstrapPayload(),
+			"bootstrap":       s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -706,7 +764,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"result":    res,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -719,7 +777,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":              true,
 			"updatedEpisodes": updated,
-			"bootstrap":       s.svc.GetBootstrapPayload(),
+			"bootstrap":       s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -741,7 +799,7 @@ func (s *Server) registerRoutes() {
 			"ok":              true,
 			"series":          ser,
 			"updatedEpisodes": updated,
-			"bootstrap":       s.svc.GetBootstrapPayload(),
+			"bootstrap":       s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -854,7 +912,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"result":    res,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -863,7 +921,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"result":    res,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -883,7 +941,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"result":    res,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -923,7 +981,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"queueItem": q,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -945,7 +1003,7 @@ func (s *Server) registerRoutes() {
 			"ok":           true,
 			"grabbed":      grabbed,
 			"releaseTitle": title,
-			"bootstrap":    s.svc.GetBootstrapPayload(),
+			"bootstrap":    s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -958,7 +1016,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":          true,
 			"queuedCount": cnt,
-			"bootstrap":   s.svc.GetBootstrapPayload(),
+			"bootstrap":   s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -971,7 +1029,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":          true,
 			"queuedCount": cnt,
-			"bootstrap":   s.svc.GetBootstrapPayload(),
+			"bootstrap":   s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -984,12 +1042,12 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":          true,
 			"queuedCount": cnt,
-			"bootstrap":   s.svc.GetBootstrapPayload(),
+			"bootstrap":   s.bootstrapForRequest(r),
 		})
 	}))
 
 	// Queue, History & Blocklist
-	s.mux.HandleFunc("POST /api/v3/queue/sync", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
+	s.mux.HandleFunc("POST /api/v3/queue/sync", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
 		synced, imported, err := s.svc.SyncDownloadQueue()
 		if err != nil {
 			writeError(w, err)
@@ -999,7 +1057,7 @@ func (s *Server) registerRoutes() {
 			"ok":            true,
 			"syncedCount":   synced,
 			"importedCount": imported,
-			"bootstrap":     s.svc.GetBootstrapPayload(),
+			"bootstrap":     s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1008,7 +1066,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/queue/{id}/import", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
@@ -1031,7 +1089,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("DELETE /api/v3/queue/{id}", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
@@ -1059,7 +1117,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("DELETE /api/v3/history", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
@@ -1067,7 +1125,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/blocklist", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
@@ -1085,7 +1143,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("DELETE /api/v3/blocklist/{id}", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
@@ -1093,7 +1151,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("DELETE /api/v3/blocklist", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
@@ -1101,7 +1159,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	// System Settings CRUD (Admin)
@@ -1116,7 +1174,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "profile": saved, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "profile": saved, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("DELETE /api/v3/settings/quality-profiles/{id}", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
@@ -1124,7 +1182,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/settings/indexers", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
@@ -1138,7 +1196,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "indexer": saved, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "indexer": saved, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("DELETE /api/v3/settings/indexers/{id}", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
@@ -1146,7 +1204,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/settings/indexers/test", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
@@ -1179,7 +1237,7 @@ func (s *Server) registerRoutes() {
 			"ok":          true,
 			"onlineCount": onlineCount,
 			"totalCount":  totalCount,
-			"bootstrap":   s.svc.GetBootstrapPayload(),
+			"bootstrap":   s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1241,7 +1299,7 @@ func (s *Server) registerRoutes() {
 			"onlineCount":  onlineCount,
 			"totalCount":   len(outcomes),
 			"outcomes":     outcomes,
-			"bootstrap":    s.svc.GetBootstrapPayload(),
+			"bootstrap":    s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1256,7 +1314,7 @@ func (s *Server) registerRoutes() {
 			"ok":          diag.OK,
 			"releases":    releases,
 			"diagnostic":  diag,
-			"bootstrap":   s.svc.GetBootstrapPayload(),
+			"bootstrap":   s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1272,7 +1330,7 @@ func (s *Server) registerRoutes() {
 			"detail":       detail,
 			"resolvedUrl":  resolvedURL,
 			"capabilities": caps,
-			"bootstrap":    s.svc.GetBootstrapPayload(),
+			"bootstrap":    s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1287,7 +1345,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "client": saved, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "client": saved, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("DELETE /api/v3/settings/download-clients/{id}", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
@@ -1295,7 +1353,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/settings/download-clients/test-config", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
@@ -1328,7 +1386,7 @@ func (s *Server) registerRoutes() {
 			"latencyMs":     ms,
 			"serverVersion": ver,
 			"detail":        detail,
-			"bootstrap":     s.svc.GetBootstrapPayload(),
+			"bootstrap":     s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1376,7 +1434,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"result":    res,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1439,7 +1497,7 @@ func (s *Server) registerRoutes() {
 			"browse":      s.svc.BrowseFileSystem(browseDir, req.IncludeFiles, req.ShowHidden),
 		}
 		if wsChanged {
-			resp["bootstrap"] = s.svc.GetBootstrapPayload()
+			resp["bootstrap"] = s.bootstrapForRequest(r)
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}))
@@ -1468,7 +1526,7 @@ func (s *Server) registerRoutes() {
 			"browse":           s.svc.BrowseFileSystem(req.DestDir, req.IncludeFiles, req.ShowHidden),
 		}
 		if wsChanged {
-			resp["bootstrap"] = s.svc.GetBootstrapPayload()
+			resp["bootstrap"] = s.bootstrapForRequest(r)
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}))
@@ -1499,7 +1557,7 @@ func (s *Server) registerRoutes() {
 			"browse":       s.svc.BrowseFileSystem(browseDir, req.IncludeFiles, req.ShowHidden),
 		}
 		if wsChanged {
-			resp["bootstrap"] = s.svc.GetBootstrapPayload()
+			resp["bootstrap"] = s.bootstrapForRequest(r)
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}))
@@ -1529,7 +1587,7 @@ func (s *Server) registerRoutes() {
 			resp["browse"] = s.svc.BrowseFileSystem(browseDir, req.IncludeFiles, req.ShowHidden)
 		}
 		if !req.DryRun {
-			resp["bootstrap"] = s.svc.GetBootstrapPayload()
+			resp["bootstrap"] = s.bootstrapForRequest(r)
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}))
@@ -1556,7 +1614,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rootFolder": rf, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rootFolder": rf, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("DELETE /api/v3/settings/root-folders/{id}", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
@@ -1564,7 +1622,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("GET /api/v3/rename", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
@@ -1610,7 +1668,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"result":    res,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1629,7 +1687,7 @@ func (s *Server) registerRoutes() {
 			"ok":           true,
 			"naming":       saved,
 			"renameResult": renameRes,
-			"bootstrap":    s.svc.GetBootstrapPayload(),
+			"bootstrap":    s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1643,7 +1701,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("PUT /api/v3/settings/metadata", s.requireRole(model.RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
@@ -1660,7 +1718,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"metadata":  saved,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1696,7 +1754,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"ai":        saved,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1732,7 +1790,7 @@ func (s *Server) registerRoutes() {
 		}
 		if applyRes != nil {
 			resp["applyResult"] = applyRes
-			resp["bootstrap"] = s.svc.GetBootstrapPayload()
+			resp["bootstrap"] = s.bootstrapForRequest(r)
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}))
@@ -1805,7 +1863,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"result":    res,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1874,7 +1932,7 @@ func (s *Server) registerRoutes() {
 			"ok":        true,
 			"result":    report.Summary,
 			"report":    report,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1890,7 +1948,7 @@ func (s *Server) registerRoutes() {
 				"ok":        true,
 				"result":    report.Summary,
 				"report":    report,
-				"bootstrap": s.svc.GetBootstrapPayload(),
+				"bootstrap": s.bootstrapForRequest(r),
 			})
 			return
 		}
@@ -1912,7 +1970,7 @@ func (s *Server) registerRoutes() {
 				"ok":        true,
 				"result":    result,
 				"rssReport": report,
-				"bootstrap": s.svc.GetBootstrapPayload(),
+				"bootstrap": s.bootstrapForRequest(r),
 			})
 			return
 		}
@@ -1924,7 +1982,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"result":    result,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1945,7 +2003,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"task":      task,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -1969,18 +2027,18 @@ func (s *Server) registerRoutes() {
 			"ok":        true,
 			"result":    result,
 			"rssReport": report,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
-	s.mux.HandleFunc("POST /api/v3/notifications/read-all", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
+	s.mux.HandleFunc("POST /api/v3/notifications/read-all", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
 		_ = s.svc.MarkAllNotificationsRead()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
-	s.mux.HandleFunc("DELETE /api/v3/notifications", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
+	s.mux.HandleFunc("DELETE /api/v3/notifications", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
 		_ = s.svc.ClearNotifications()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("POST /api/v3/notifications/test", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {
@@ -1998,7 +2056,7 @@ func (s *Server) registerRoutes() {
 			"ok":        true,
 			"item":      item,
 			"webhook":   wh,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		}
 		if updatedUser != nil {
 			resp["user"] = updatedUser
@@ -2040,7 +2098,7 @@ func (s *Server) registerRoutes() {
 			"ok":        !outcome.Webhook.Attempted || outcome.Webhook.OK,
 			"digest":    outcome,
 			"user":      updatedUser,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 	}))
 
@@ -2059,7 +2117,7 @@ func (s *Server) registerRoutes() {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.svc.GetBootstrapPayload()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bootstrap": s.bootstrapForRequest(r)})
 	}))
 
 	s.mux.HandleFunc("GET /api/v3/feed/calendar.ics", s.requireRole(model.RoleViewer, func(w http.ResponseWriter, r *http.Request) {

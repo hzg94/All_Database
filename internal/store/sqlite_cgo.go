@@ -83,6 +83,9 @@ func (s *SQLiteStore) Close() error {
 }
 
 func (s *SQLiteStore) execSQL(sqlStr string) error {
+	if s.db == nil {
+		return ErrStoreClosed
+	}
 	cSQL := C.CString(sqlStr)
 	defer C.free(unsafe.Pointer(cSQL))
 	var errMsg *C.char
@@ -133,6 +136,9 @@ CREATE INDEX IF NOT EXISTS idx_kv_bucket_ord ON kv_records(bucket, ord);
 }
 
 func (s *SQLiteStore) hasBucket(bucket string) (bool, error) {
+	if s.db == nil {
+		return false, ErrStoreClosed
+	}
 	cSQL := C.CString("SELECT COUNT(1) FROM kv_records WHERE bucket = ?1;")
 	defer C.free(unsafe.Pointer(cSQL))
 
@@ -156,6 +162,9 @@ func (s *SQLiteStore) hasBucket(bucket string) (bool, error) {
 func (s *SQLiteStore) Load() (model.FullDatabaseState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return model.FullDatabaseState{}, ErrStoreClosed
+	}
 
 	cSQL := C.CString("SELECT bucket, data FROM kv_records ORDER BY bucket, ord ASC;")
 	defer C.free(unsafe.Pointer(cSQL))
@@ -277,6 +286,9 @@ func (s *SQLiteStore) Save(state model.FullDatabaseState) error {
 }
 
 func (s *SQLiteStore) saveUnlocked(state model.FullDatabaseState) error {
+	if s.db == nil {
+		return ErrStoreClosed
+	}
 	if err := s.execSQL("BEGIN IMMEDIATE TRANSACTION;"); err != nil {
 		return err
 	}

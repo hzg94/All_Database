@@ -69,6 +69,24 @@ func isIgnorableOSJunkFile(name string) bool {
 		strings.HasPrefix(lower, "._")
 }
 
+var incompleteDownloadExts = map[string]bool{
+	".!qb":        true,
+	".part":       true,
+	".aria2":      true,
+	".bc!":        true,
+	".crdownload": true,
+	".ut!":        true,
+	".partial":    true,
+}
+
+func isIncompleteDownloadTempFile(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || isIgnorableOSJunkFile(lower) {
+		return false
+	}
+	return incompleteDownloadExts[filepath.Ext(lower)]
+}
+
 func isRealVideoFileForCleanup(name string) bool {
 	if isIgnorableOSJunkFile(name) {
 		return false
@@ -272,6 +290,10 @@ func inspectSubtreeBeyondMaxDepth(startSubdir, baseNodeDir string) (videos int, 
 		if isIgnorableOSJunkFile(name) {
 			return nil
 		}
+		if isIncompleteDownloadTempFile(name) {
+			hasProtected = true
+			return nil
+		}
 		if isRealVideoFileForCleanup(name) {
 			videos++
 			return nil
@@ -389,6 +411,10 @@ func buildCleanupDirTree(
 				continue
 			}
 			if isIgnorableOSJunkFile(name) {
+				continue
+			}
+			if isIncompleteDownloadTempFile(name) {
+				node.protected = true
 				continue
 			}
 			if isRealVideoFileForCleanup(name) {
@@ -617,7 +643,7 @@ func verifyDirStillVideoFreeOnDisk(dirPath string, allowSubdirs bool) (hasVideo 
 			if isIgnorableOSJunkFile(de.Name()) {
 				continue
 			}
-			if isRealVideoFileForCleanup(de.Name()) {
+			if isRealVideoFileForCleanup(de.Name()) || isIncompleteDownloadTempFile(de.Name()) {
 				return true, hasSubdirs, hasOtherFiles, nil
 			}
 			hasOtherFiles = true
@@ -646,7 +672,7 @@ func verifyDirStillVideoFreeOnDisk(dirPath string, allowSubdirs bool) (hasVideo 
 		if isIgnorableOSJunkFile(d.Name()) {
 			return nil
 		}
-		if isRealVideoFileForCleanup(d.Name()) {
+		if isRealVideoFileForCleanup(d.Name()) || isIncompleteDownloadTempFile(d.Name()) {
 			hasVideo = true
 			return filepath.SkipAll
 		}
@@ -654,6 +680,49 @@ func verifyDirStillVideoFreeOnDisk(dirPath string, allowSubdirs bool) (hasVideo 
 		return nil
 	})
 	return hasVideo, hasSubdirs, hasOtherFiles, walkErr
+}
+
+var defaultAllowedCleanupMountRoots = map[string]bool{
+	"/media": true,
+}
+
+func overlapsRuntimeOrDBPath(cleanTarget, dbPath string) bool {
+	if cleanTarget == "" || cleanTarget == "." || cleanTarget == "/" {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && cleanTarget == filepath.Clean(home) {
+		return true
+	}
+	if wd, err := os.Getwd(); err == nil && wd != "" && cleanTarget == filepath.Clean(wd) {
+		return true
+	}
+	if strings.TrimSpace(dbPath) != "" {
+		cleanDB := filepath.Clean(dbPath)
+		if cleanTarget == cleanDB || strings.HasPrefix(cleanDB, cleanTarget+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isProtectedCleanupScanRoot checks whether cleanTarget is forbidden as a top-level cleanup scan root.
+// Configured library RootFolders at `/media` (common in Docker setups mounting `./media:/media`) are
+// allowed as depth-0 scan roots provided they do not overlap with the runtime directory or database path.
+func isProtectedCleanupScanRoot(
+	cleanTarget, dbPath string,
+	mountedRoots, allowedMountRoots map[string]bool,
+	systemPathCheck func(string, string) bool,
+) bool {
+	if systemPathCheck == nil {
+		systemPathCheck = isProtectedSystemPath
+	}
+	if !systemPathCheck(cleanTarget, dbPath) {
+		return false
+	}
+	if allowedMountRoots[cleanTarget] && mountedRoots[cleanTarget] && !overlapsRuntimeOrDBPath(cleanTarget, dbPath) {
+		return false
+	}
+	return true
 }
 
 // CleanRedundantFolders scans target root folders from bottom up (maximum 5 levels deep):
@@ -664,6 +733,18 @@ func (s *Service) CleanRedundantFolders(req model.FolderCleanupRequest) (model.F
 }
 
 func (s *Service) cleanRedundantFoldersInternal(req model.FolderCleanupRequest, trigger string) (model.FolderCleanupResult, error) {
+	return s.cleanRedundantFoldersWithPolicy(req, trigger, isProtectedSystemPath, defaultAllowedCleanupMountRoots)
+}
+
+func (s *Service) cleanRedundantFoldersWithPolicy(
+	req model.FolderCleanupRequest,
+	trigger string,
+	systemPathCheck func(string, string) bool,
+	allowedMountRoots map[string]bool,
+) (model.FolderCleanupResult, error) {
+	if systemPathCheck == nil {
+		systemPathCheck = isProtectedSystemPath
+	}
 	s.cleanFoldersMu.Lock()
 	defer s.cleanFoldersMu.Unlock()
 
@@ -687,7 +768,7 @@ func (s *Service) cleanRedundantFoldersInternal(req model.FolderCleanupRequest, 
 	if err != nil {
 		return model.FolderCleanupResult{}, err
 	}
-	if strings.HasPrefix(archiveDir, "/") && isProtectedSystemPath(archiveDir, protect.dbPath) {
+	if strings.HasPrefix(archiveDir, "/") && systemPathCheck(archiveDir, protect.dbPath) {
 		return model.FolderCleanupResult{}, fmt.Errorf("%w: archiver 归档路径受系统保护，禁止写入 (%s)", ErrValidation, archiveDir)
 	}
 
@@ -705,7 +786,10 @@ func (s *Service) cleanRedundantFoldersInternal(req model.FolderCleanupRequest, 
 				return model.FolderCleanupResult{}, fmt.Errorf("%w: 扫描目录必须为以 / 开头的绝对路径 (%s)", ErrValidation, trimmed)
 			}
 			clean := filepath.Clean(trimmed)
-			if isProtectedSystemPath(clean, protect.dbPath) {
+			if isProtectedCleanupScanRoot(clean, protect.dbPath, protect.mountedRoots, allowedMountRoots, systemPathCheck) {
+				if allowedMountRoots[clean] && !protect.mountedRoots[clean] && !overlapsRuntimeOrDBPath(clean, protect.dbPath) {
+					return model.FolderCleanupResult{}, fmt.Errorf("%w: %s 为系统挂载根目录，未添加为媒体库根目录前禁止执行自动清理；请先将其挂载为媒体库根目录或选择其下子目录", ErrValidation, clean)
+				}
 				return model.FolderCleanupResult{}, fmt.Errorf("%w: 该系统或应用核心目录受保护，禁止执行自动清理 (%s)", ErrValidation, clean)
 			}
 			info, sErr := os.Stat(clean)
@@ -735,7 +819,7 @@ func (s *Service) cleanRedundantFoldersInternal(req model.FolderCleanupRequest, 
 				continue
 			}
 			clean := filepath.Clean(raw)
-			if isProtectedSystemPath(clean, protect.dbPath) {
+			if isProtectedCleanupScanRoot(clean, protect.dbPath, protect.mountedRoots, allowedMountRoots, systemPathCheck) {
 				continue
 			}
 			info, sErr := os.Stat(clean)
@@ -896,19 +980,34 @@ func (s *Service) cleanRedundantFoldersInternal(req model.FolderCleanupRequest, 
 			if !allowSubdirs && hasSubdirs {
 				// A child subdirectory was intentionally left unselected by user: move only direct non-video files
 				movedDirect := 0
+				var movedBytes int64
 				if entries, rErr := os.ReadDir(cleanPath); rErr == nil {
 					if mkErr := os.MkdirAll(it.TargetPath, 0o755); mkErr == nil {
 						for _, de := range entries {
-							if de.IsDir() || isIgnorableOSJunkFile(de.Name()) || isRealVideoFileForCleanup(de.Name()) {
+							if isIgnorableOSJunkFile(de.Name()) || isRealVideoFileForCleanup(de.Name()) || isIncompleteDownloadTempFile(de.Name()) {
 								continue
 							}
 							srcF := filepath.Join(cleanPath, de.Name())
+							st, lErr := os.Lstat(srcF)
+							if lErr != nil || st.IsDir() {
+								continue
+							}
 							dstF := filepath.Join(it.TargetPath, de.Name())
 							if _, eErr := os.Lstat(dstF); eErr == nil {
 								dstF = nextArchivedCollisionPath(it.TargetPath, de.Name())
 							}
+							if st.Mode()&os.ModeSymlink != 0 {
+								if linkTarget, rlErr := os.Readlink(srcF); rlErr == nil {
+									if symErr := os.Symlink(linkTarget, dstF); symErr == nil {
+										_ = os.Remove(srcF)
+										movedDirect++
+									}
+								}
+								continue
+							}
 							if mErr := moveSingleFileSafe(srcF, dstF); mErr == nil {
 								movedDirect++
+								movedBytes += st.Size()
 							}
 						}
 					}
@@ -917,7 +1016,7 @@ func (s *Service) cleanRedundantFoldersInternal(req model.FolderCleanupRequest, 
 					it.Executed = true
 					res.ArchivedDirs++
 					res.ArchivedFiles += movedDirect
-					res.ReclaimedBytes += it.TotalSizeBytes
+					res.ReclaimedBytes += movedBytes
 				} else {
 					it.Skipped = true
 					res.SkippedDirs++

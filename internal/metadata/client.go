@@ -232,6 +232,15 @@ func (p *Provider) FetchImageEx(ctx context.Context, cfg model.MetadataConfig, t
 		}
 
 		client := buildHTTPClient(cfg, 12*time.Second)
+		client.CheckRedirect = func(redirectReq *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("上游图片重定向次数过多")
+			}
+			if !IsAllowedImageURL(redirectReq.URL.String(), cfg) {
+				return ErrImageDisallowed
+			}
+			return nil
+		}
 		req, err := http.NewRequestWithContext(runCtx, http.MethodGet, cleanURL, nil)
 		if err != nil {
 			return ImageFetchResult{}, err

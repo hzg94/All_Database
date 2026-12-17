@@ -58,6 +58,9 @@ type Service struct {
 	aiScanCancel     context.CancelFunc
 	aiScanStopID     string
 	aiScanDoneCh     chan struct{}
+	loginGuardMu     sync.Mutex
+	loginFailures    map[string]loginFailureRecord
+	usedTotpCodes    map[string]usedTotpRecord
 	store            store.Store
 	hub              *sse.Hub
 	meta             *metadata.Provider
@@ -233,6 +236,8 @@ func NewService(st store.Store, hub *sse.Hub) (*Service, error) {
 		autoTaskInFlight: make(map[string]bool),
 		taskLastRun:      make(map[string]time.Time),
 		schedNotify:      make(chan struct{}, 1),
+		loginFailures:    make(map[string]loginFailureRecord),
+		usedTotpCodes:    make(map[string]usedTotpRecord),
 		store:            st,
 		hub:              hub,
 		meta:             metaProv,
@@ -245,6 +250,115 @@ func NewService(st store.Store, hub *sse.Hub) (*Service, error) {
 		_ = svc.persistLocked()
 	}
 	return svc, nil
+}
+
+type loginFailureRecord struct {
+	count        int
+	windowStart  time.Time
+	lockedUntil  time.Time
+}
+
+type usedTotpRecord struct {
+	code      string
+	expiresAt time.Time
+}
+
+const (
+	maxLoginFailuresBeforeCooldown = 5
+	loginFailureWindow             = 5 * time.Minute
+	loginCooldownDuration          = 60 * time.Second
+	totpReplayWindow               = 90 * time.Second
+)
+
+func (s *Service) checkLoginCooldown(key string, now time.Time) error {
+	s.loginGuardMu.Lock()
+	defer s.loginGuardMu.Unlock()
+	rec, ok := s.loginFailures[key]
+	if !ok {
+		return nil
+	}
+	if !rec.lockedUntil.IsZero() && now.Before(rec.lockedUntil) {
+		waitSec := int(math.Ceil(rec.lockedUntil.Sub(now).Seconds()))
+		if waitSec < 1 {
+			waitSec = 1
+		}
+		return fmt.Errorf("%w: 登录尝试过于频繁，请 %d 秒后再试", ErrUnauthorized, waitSec)
+	}
+	return nil
+}
+
+func (s *Service) recordLoginFailure(key string, now time.Time) {
+	s.loginGuardMu.Lock()
+	defer s.loginGuardMu.Unlock()
+	rec, ok := s.loginFailures[key]
+	if !ok || now.Sub(rec.windowStart) > loginFailureWindow || (!rec.lockedUntil.IsZero() && !now.Before(rec.lockedUntil)) {
+		rec = loginFailureRecord{
+			count:       1,
+			windowStart: now,
+		}
+	} else {
+		rec.count++
+		if rec.count >= maxLoginFailuresBeforeCooldown {
+			rec.lockedUntil = now.Add(loginCooldownDuration)
+		}
+	}
+	s.loginFailures[key] = rec
+}
+
+func (s *Service) clearLoginFailures(key string) {
+	s.loginGuardMu.Lock()
+	delete(s.loginFailures, key)
+	s.loginGuardMu.Unlock()
+}
+
+func (s *Service) consumeLoginTOTP(userID, rawCode string, now time.Time) bool {
+	cleanCode := strings.ReplaceAll(strings.TrimSpace(rawCode), " ", "")
+	s.loginGuardMu.Lock()
+	defer s.loginGuardMu.Unlock()
+	if prev, ok := s.usedTotpCodes[userID]; ok && now.Before(prev.expiresAt) && prev.code == cleanCode {
+		return false
+	}
+	s.usedTotpCodes[userID] = usedTotpRecord{
+		code:      cleanCode,
+		expiresAt: now.Add(totpReplayWindow),
+	}
+	return true
+}
+
+func (s *Service) clearUsedTOTP(userID string) {
+	s.loginGuardMu.Lock()
+	delete(s.usedTotpCodes, userID)
+	s.loginGuardMu.Unlock()
+}
+
+// Shutdown cancels any active background AI scan and waits for in-flight background workers and webhook deliveries
+// up to ctx deadline before the underlying Store is closed.
+func (s *Service) Shutdown(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.aiScanMu.Lock()
+	cancel := s.aiScanCancel
+	doneCh := s.aiScanDoneCh
+	s.aiScanMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if doneCh != nil {
+		select {
+		case <-doneCh:
+		case <-ctx.Done():
+		}
+	}
+	whDone := make(chan struct{})
+	go func() {
+		s.webhookWG.Wait()
+		close(whDone)
+	}()
+	select {
+	case <-whDone:
+	case <-ctx.Done():
+	}
 }
 
 func (s *Service) persistLocked() error {
@@ -616,6 +730,15 @@ func (s *Service) Login(input LoginInput, userAgent, remoteIP string) (model.Use
 	if cleanID == "" || input.Password == "" {
 		return model.UserProfile{}, "", fmt.Errorf("%w: 请输入账号与登录密码", ErrValidation)
 	}
+	cleanIP := strings.TrimSpace(remoteIP)
+	if cleanIP == "" {
+		cleanIP = "127.0.0.1"
+	}
+	now := time.Now()
+	rateKey := cleanID + "|" + cleanIP
+	if err := s.checkLoginCooldown(rateKey, now); err != nil {
+		return model.UserProfile{}, "", err
+	}
 
 	idx := -1
 	for i, acc := range s.state.Accounts {
@@ -625,11 +748,13 @@ func (s *Service) Login(input LoginInput, userAgent, remoteIP string) (model.Use
 		}
 	}
 	if idx == -1 {
+		s.recordLoginFailure(rateKey, now)
 		return model.UserProfile{}, "", fmt.Errorf("%w: 账号不存在，请核对用户名或邮箱", ErrUnauthorized)
 	}
 
 	target := &s.state.Accounts[idx]
 	if !security.VerifyPassword(input.Password, target.PasswordHash) {
+		s.recordLoginFailure(rateKey, now)
 		return model.UserProfile{}, "", fmt.Errorf("%w: 密码不正确，请重新输入", ErrUnauthorized)
 	}
 
@@ -637,10 +762,15 @@ func (s *Service) Login(input LoginInput, userAgent, remoteIP string) (model.Use
 		if strings.TrimSpace(input.TotpCode) == "" {
 			return model.UserProfile{}, "", ErrTOTPRequired
 		}
-		if !security.VerifyTOTPCode(target.TotpSecret, input.TotpCode, time.Now()) {
+		if !security.VerifyTOTPCode(target.TotpSecret, input.TotpCode, now) {
+			s.recordLoginFailure(rateKey, now)
 			return model.UserProfile{}, "", fmt.Errorf("%w: 动态口令验证码无效或已过期", ErrUnauthorized)
 		}
+		if !s.consumeLoginTOTP(target.Profile.ID, input.TotpCode, now) {
+			return model.UserProfile{}, "", fmt.Errorf("%w: 该动态口令已使用，请等待下一个 30 秒周期的新验证码", ErrUnauthorized)
+		}
 	}
+	s.clearLoginFailures(rateKey)
 
 	rawToken, tokenHash, err := security.GenerateSessionToken()
 	if err != nil {
@@ -807,9 +937,14 @@ func (s *Service) UpdateProfile(userID, tokenHash string, input UpdateProfileInp
 	return sanitizeUserForSession(s.state.Accounts[idx], tokenHash), nil
 }
 
-func (s *Service) ChangePassword(userID, currentPwd, newPwd, confirmPwd string) error {
+func (s *Service) ChangePassword(userID, currentPwd, newPwd, confirmPwd string, keepTokenHash ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	currentTH := ""
+	if len(keepTokenHash) > 0 {
+		currentTH = strings.TrimSpace(keepTokenHash[0])
+	}
 
 	for i := range s.state.Accounts {
 		if s.state.Accounts[i].Profile.ID != userID {
@@ -832,6 +967,17 @@ func (s *Service) ChangePassword(userID, currentPwd, newPwd, confirmPwd string) 
 			return err
 		}
 		s.state.Accounts[i].PasswordHash = hash
+		if currentTH != "" {
+			kept := make([]model.UserSessionDevice, 0, 1)
+			for _, sess := range s.state.Accounts[i].Profile.Sessions {
+				if sess.TokenHash == currentTH {
+					kept = append(kept, sess)
+				}
+			}
+			s.state.Accounts[i].Profile.Sessions = kept
+		} else {
+			s.state.Accounts[i].Profile.Sessions = []model.UserSessionDevice{}
+		}
 		return s.persistLocked()
 	}
 	return ErrNotFound
@@ -899,7 +1045,11 @@ func (s *Service) VerifyAndEnableTOTP(userID, tokenHash, code string) (model.Use
 	return model.UserProfile{}, ErrNotFound
 }
 
-func (s *Service) DisableTOTP(userID, tokenHash string) (model.UserProfile, error) {
+func (s *Service) DisableTOTP(userID, tokenHash, currentPassword, totpCode string) (model.UserProfile, error) {
+	if strings.TrimSpace(tokenHash) == "" {
+		return model.UserProfile{}, fmt.Errorf("%w: 解绑两步验证必须通过 Web 登录会话操作，不支持仅凭 API Key 调用", ErrForbidden)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -907,13 +1057,20 @@ func (s *Service) DisableTOTP(userID, tokenHash string) (model.UserProfile, erro
 		if s.state.Accounts[i].Profile.ID != userID {
 			continue
 		}
-		s.state.Accounts[i].TotpSecret = ""
-		s.state.Accounts[i].PendingTotpSecret = ""
-		s.state.Accounts[i].Profile.TwoFactorEnabled = false
+		acc := &s.state.Accounts[i]
+		pwdOK := currentPassword != "" && security.VerifyPassword(currentPassword, acc.PasswordHash)
+		otpOK := strings.TrimSpace(totpCode) != "" && acc.TotpSecret != "" && security.VerifyTOTPCode(acc.TotpSecret, totpCode, time.Now())
+		if !pwdOK && !otpOK {
+			return model.UserProfile{}, fmt.Errorf("%w: 解绑两步验证需验证当前登录密码或 6 位实时动态口令", ErrValidation)
+		}
+		acc.TotpSecret = ""
+		acc.PendingTotpSecret = ""
+		acc.Profile.TwoFactorEnabled = false
+		s.clearUsedTOTP(userID)
 		if err := s.persistLocked(); err != nil {
 			return model.UserProfile{}, err
 		}
-		return sanitizeUserForSession(s.state.Accounts[i], tokenHash), nil
+		return sanitizeUserForSession(*acc, tokenHash), nil
 	}
 	return model.UserProfile{}, ErrNotFound
 }
@@ -992,6 +1149,19 @@ func maskMemberProfile(acc model.UserAccount) model.UserProfile {
 
 func isValidUserRole(role model.UserRole) bool {
 	return role == model.RoleAdmin || role == model.RoleCurator || role == model.RoleViewer
+}
+
+func userRoleRank(role model.UserRole) int {
+	switch role {
+	case model.RoleAdmin:
+		return 3
+	case model.RoleCurator:
+		return 2
+	case model.RoleViewer:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func (s *Service) countAdminsLocked() int {
@@ -1137,7 +1307,15 @@ func (s *Service) UpdateMember(actorID, targetID string, input UpdateMemberInput
 		if prof.Role == model.RoleAdmin && nextRole != model.RoleAdmin && s.countAdminsLocked() <= 1 {
 			return model.UserProfile{}, fmt.Errorf("%w: 系统中至少需要保留一名系统管理员", ErrValidation)
 		}
+		prevRank := userRoleRank(prof.Role)
+		nextRank := userRoleRank(nextRole)
 		prof.Role = nextRole
+		if nextRank < prevRank {
+			if newKey, kErr := security.GenerateAPIKey(); kErr == nil {
+				prof.APIKey = newKey
+				prof.APIKeyCreatedAt = FormatTodayISO(time.Now())
+			}
+		}
 	}
 
 	if input.DisplayName != nil {
@@ -1227,6 +1405,7 @@ func (s *Service) ResetMemberPassword(actorID, actorTokenHash, targetID string, 
 		target.TotpSecret = ""
 		target.PendingTotpSecret = ""
 		target.Profile.TwoFactorEnabled = false
+		s.clearUsedTOTP(targetID)
 	}
 
 	if err := s.persistLocked(); err != nil {
@@ -1371,12 +1550,38 @@ func cloneWorkspaceSnapshotForRead(src model.WorkspaceSnapshot) model.WorkspaceS
 	return ws
 }
 
+func redactWorkspaceSecretsForRole(ws *model.WorkspaceSnapshot, sys *model.SystemStatus, role model.UserRole) {
+	if role == model.RoleAdmin {
+		return
+	}
+	if ws != nil {
+		ws.AI.APIKey = ""
+		ws.Metadata.TmdbAPIKey = ""
+		ws.Metadata.DoubanCookie = ""
+		for i := range ws.Indexers {
+			ws.Indexers[i].APIKey = ""
+		}
+		for i := range ws.DownloadClients {
+			ws.DownloadClients[i].Password = ""
+			ws.DownloadClients[i].APIKey = ""
+		}
+	}
+	if sys != nil && role == model.RoleViewer {
+		sys.DatabasePath = ""
+	}
+}
+
 func (s *Service) GetBootstrapPayload() FullBootstrapPayload {
+	return s.GetBootstrapPayloadForRole(model.RoleAdmin)
+}
+
+func (s *Service) GetBootstrapPayloadForRole(role model.UserRole) FullBootstrapPayload {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	ws := cloneWorkspaceSnapshotForRead(s.state.Workspace)
 	sys := s.buildSystemStatusLocked()
 	sys.ScheduledTasks = ws.ScheduledTasks
+	redactWorkspaceSecretsForRole(&ws, &sys, role)
 	return FullBootstrapPayload{
 		Workspace:    ws,
 		SystemStatus: sys,
@@ -3333,8 +3538,9 @@ func (p *localSourceCleanupPlan) execute() int {
 		}
 		if err := os.Remove(cand); err == nil {
 			removed++
+			candDir := filepath.Dir(cand)
 			for _, sc := range FindSidecarFiles(cand) {
-				cleanSC := filepath.Clean(sc)
+				cleanSC := filepath.Clean(filepath.Join(candDir, sc))
 				if p.isSafeCandidate(cleanSC) {
 					if scErr := os.Remove(cleanSC); scErr == nil {
 						removed++

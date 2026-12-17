@@ -130,7 +130,7 @@ func (s *Server) handlePosterUpload(w http.ResponseWriter, r *http.Request) {
 			"ok":        true,
 			"posterUrl": posterURL,
 			"series":    updated,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 		return
 	}
@@ -153,17 +153,18 @@ func (s *Server) handlePosterFetchURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cleanURL := strings.TrimSpace(req.URL)
-	parsed, err := url.Parse(cleanURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		writeError(w, fmt.Errorf("%w: 请输入有效的 http:// 或 https:// 海报图片地址", engine.ErrValidation))
+	cleanURL, validErr := engine.ValidateSafeExternalURL(req.URL)
+	if validErr != nil || cleanURL == "" {
+		if validErr != nil {
+			writeError(w, validErr)
+		} else {
+			writeError(w, fmt.Errorf("%w: 请输入有效的 http:// 或 https:// 海报图片地址", engine.ErrValidation))
+		}
 		return
 	}
+	parsed, _ := url.Parse(cleanURL)
 
-	client := &http.Client{
-		Timeout:   15 * time.Second,
-		Transport: posterHTTPTransport,
-	}
+	client := engine.NewSafeExternalHTTPClient(15*time.Second, posterHTTPTransport)
 	outReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, cleanURL, nil)
 	if err != nil {
 		writeError(w, fmt.Errorf("%w: 构造远程海报请求失败", engine.ErrValidation))
@@ -223,7 +224,7 @@ func (s *Server) handlePosterFetchURL(w http.ResponseWriter, r *http.Request) {
 			"ok":        true,
 			"posterUrl": posterURL,
 			"series":    updated,
-			"bootstrap": s.svc.GetBootstrapPayload(),
+			"bootstrap": s.bootstrapForRequest(r),
 		})
 		return
 	}

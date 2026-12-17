@@ -172,3 +172,81 @@ func TestLocalSourceCleanupRespectsProtectedRootsAndSiblings(t *testing.T) {
 		t.Fatalf("expected bound library file preserved: %v", err)
 	}
 }
+
+func TestRemoveQueueSource_DeletesSidecarsInDownloadDirNotWorkingDir(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc, err := NewService(st, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	fakeWD := t.TempDir()
+	if err := os.Chdir(fakeWD); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	// Canary file in current working directory sharing exact filename with download sidecar
+	wdCanary := filepath.Join(fakeWD, "Show.S01E01.zh.srt")
+	if err := os.WriteFile(wdCanary, []byte("DO_NOT_DELETE_CWD_FILE"), 0o644); err != nil {
+		t.Fatalf("write wdCanary: %v", err)
+	}
+
+	dlRoot := filepath.Join(t.TempDir(), "downloads")
+	taskSubdir := filepath.Join(dlRoot, "Show.S01E01.1080p")
+	if err := os.MkdirAll(taskSubdir, 0o755); err != nil {
+		t.Fatalf("mkdir taskSubdir: %v", err)
+	}
+	videoFile := filepath.Join(taskSubdir, "Show.S01E01.mkv")
+	sidecarSRT := filepath.Join(taskSubdir, "Show.S01E01.zh.srt")
+	sidecarNFO := filepath.Join(taskSubdir, "Show.S01E01.nfo")
+	_ = os.WriteFile(videoFile, []byte("video-bytes"), 0o644)
+	_ = os.WriteFile(sidecarSRT, []byte("real-download-srt"), 0o644)
+	_ = os.WriteFile(sidecarNFO, []byte("real-download-nfo"), 0o644)
+
+	dc, err := svc.SaveDownloadClient(model.DownloadClient{
+		Name:           "Sidecar Cleanup qB",
+		Implementation: "qBittorrent",
+		Host:           "127.0.0.1",
+		Port:           19991,
+		SavePath:       dlRoot,
+		Enabled:        false,
+	})
+	if err != nil {
+		t.Fatalf("SaveDownloadClient: %v", err)
+	}
+
+	svc.mu.Lock()
+	svc.state.Workspace.Queue = append(svc.state.Workspace.Queue, model.QueueItem{
+		ID:               "q-sidecar-fix",
+		ReleaseTitle:     "Show.S01E01.mkv",
+		DownloadClient:   dc.Name,
+		DownloadClientID: dc.ID,
+		ContentPath:      videoFile,
+		SavePath:         dlRoot,
+		Status:           "completed",
+	})
+	svc.mu.Unlock()
+
+	if err := svc.RemoveQueueItemWithOptions("q-sidecar-fix", false, boolPtr(true)); err != nil {
+		t.Fatalf("RemoveQueueItemWithOptions: %v", err)
+	}
+
+	if _, err := os.Stat(wdCanary); err != nil {
+		t.Fatalf("CWD canary file %s was mistakenly deleted: %v", wdCanary, err)
+	}
+	for _, gone := range []string{videoFile, sidecarSRT, sidecarNFO, taskSubdir} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected download artifact %s removed, stat err=%v", gone, err)
+		}
+	}
+}
