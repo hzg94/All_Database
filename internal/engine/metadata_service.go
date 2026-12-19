@@ -378,7 +378,7 @@ func (s *Service) UpdateMetadataConfig(cfg model.MetadataConfig) (model.Metadata
 	}
 	s.meta.ApplyConfig(normalized)
 
-	if err := s.persistLocked(); err != nil {
+	if err := s.persistBucketsLocked(store.BucketMetadata); err != nil {
 		return model.MetadataConfig{}, err
 	}
 	s.broadcastState("workspace_updated", map[string]any{"metadataConfigUpdated": true})
@@ -450,7 +450,7 @@ func (s *Service) TestMetadataProvider(ctx context.Context, target string, draft
 		changed = true
 	}
 	if changed {
-		_ = s.persistLocked()
+		_ = s.persistBucketsLocked(store.BucketMetadata)
 	}
 	s.mu.Unlock()
 	if changed {

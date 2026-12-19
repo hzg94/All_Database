@@ -45,19 +45,7 @@ function clampDepth(v?: number): number {
   return Math.min(5, Math.max(1, Math.round(v)));
 }
 
-function formatBytes(bytes?: number): string {
-  if (!bytes || bytes <= 0) return '0 B';
-  if (bytes >= 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  }
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  if (bytes >= 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  return `${bytes} B`;
-}
+import { formatBytes } from '@/lib/format';
 
 export function FolderCleanupModal({
   title = '自底向上自动清理多余文件夹',

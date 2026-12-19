@@ -45,101 +45,14 @@ import {
 import { GlassSelect } from './GlassSelect';
 import { SeriesPoster } from './SeriesPoster';
 
-interface AIScanModalProps {
-  rootFolders: RootFolder[];
-  qualityProfiles: QualityProfile[];
-  aiConfig?: AIConfig;
-  enableImageProxy?: boolean;
-  initialPaths?: string[];
-  attachJob?: boolean;
-  backgroundJob: AIScanJob | null;
-  onBackgroundJobChange: (job: AIScanJob | null) => void;
-  onMinimizeToBackground: () => void;
-  onOpenFileManager?: (
-    currentPath: string,
-    onSelect: (path: string) => void
-  ) => void;
-  onOpenAISettings?: () => void;
-  onClose: () => void;
-  onCompleted: (bootstrap: BootstrapPayload, result: AIScanApplyResult) => void;
-}
-
-const IMPORT_MODE_OPTIONS: Array<{ value: ManualBindMode; label: string }> = [
-  { value: 'inplace', label: '原位直连绑定（保留原路径不移动）' },
-  { value: 'hardlink', label: '硬链接并按模板整理入库' },
-  { value: 'copy', label: '复制并按模板重命名入库' },
-  { value: 'move', label: '移动并按模板重命名入库' },
-];
-
-type LiveScanItemStatus =
-  | 'calling'
-  | 'identified'
-  | 'skipped'
-  | 'ignored'
-  | 'failed'
-  | 'discovered';
-
-interface LiveScanFeedItem {
-  key: string;
-  index?: number;
-  relPath: string;
-  sizeGB?: number;
-  status: LiveScanItemStatus;
-  detail: string;
-}
-
-function mergeStreamGroups(
-  prevGroups: AIScanWorkGroup[],
-  incomingGroups: AIScanWorkGroup[],
-  editedGroups: Set<string>,
-  editedFiles: Set<string>
-): AIScanWorkGroup[] {
-  if (prevGroups.length === 0) {
-    return incomingGroups;
-  }
-  const prevByKey = new Map(prevGroups.map((g) => [g.groupKey, g]));
-
-  return incomingGroups.map((nextG) => {
-    const oldG = prevByKey.get(nextG.groupKey);
-    if (!oldG) return nextG;
-
-    const oldFilesByPath = new Map(
-      oldG.files.map((f) => [f.filePath, f] as const)
-    );
-    const mergedFiles: AIScanFileCandidate[] = nextG.files.map((nf) => {
-      const of = oldFilesByPath.get(nf.filePath);
-      if (!of || !editedFiles.has(nf.filePath)) {
-        return nf;
-      }
-      return {
-        ...nf,
-        selected: of.selected,
-        seasonNumber: of.seasonNumber,
-        episodeNumber: of.episodeNumber,
-        quality: of.quality,
-      };
-    });
-
-    if (!editedGroups.has(nextG.groupKey)) {
-      return {
-        ...nextG,
-        files: mergedFiles,
-      };
-    }
-
-    return {
-      ...nextG,
-      selected: oldG.selected,
-      title: oldG.title,
-      mediaType: oldG.mediaType,
-      seriesType: oldG.seriesType,
-      matchedCatalogItem: oldG.matchedCatalogItem ?? nextG.matchedCatalogItem,
-      existingSeriesId: oldG.existingSeriesId,
-      existingSeriesTitle: oldG.existingSeriesTitle,
-      files: mergedFiles,
-    };
-  });
-}
+import {
+  IMPORT_MODE_OPTIONS,
+  type AIScanModalProps,
+  type LiveScanFeedItem,
+  type LiveScanItemStatus,
+} from './ai-scan/types';
+import { mergeStreamGroups } from './ai-scan/streamMerge';
+import { ScanLiveFeed } from './ai-scan/ScanLiveFeed';
 
 export function AIScanModal({
   rootFolders,
@@ -1133,53 +1046,7 @@ export function AIScanModal({
                 )}
 
                 {/* One-by-One Live Feed Stream */}
-                {showLiveFeed && liveFeed.length > 0 && (
-                  <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-900/10 bg-white/55 dark:bg-slate-950/35 divide-y divide-slate-900/[0.06] px-3 py-1">
-                    {liveFeed.map((item) => (
-                      <div
-                        key={item.key}
-                        className="py-1.5 flex items-center justify-between gap-3 text-[11px]"
-                      >
-                        <div className="flex items-center gap-2 min-w-0 flex-1">
-                          {item.status === 'calling' ? (
-                            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-600" />
-                          ) : item.status === 'identified' ? (
-                            <Check className="h-3 w-3 shrink-0 text-emerald-600" />
-                          ) : item.status === 'skipped' ? (
-                            <CheckCircle2 className="h-3 w-3 shrink-0 text-slate-400" />
-                          ) : item.status === 'failed' ? (
-                            <AlertTriangle className="h-3 w-3 shrink-0 text-rose-600" />
-                          ) : (
-                            <Trash2 className="h-3 w-3 shrink-0 text-slate-400" />
-                          )}
-                          {typeof item.index === 'number' && (
-                            <span className="font-mono text-slate-400 shrink-0">
-                              #{item.index}
-                            </span>
-                          )}
-                          <span className="font-mono text-slate-700 truncate">
-                            {item.relPath}
-                          </span>
-                        </div>
-                        <span
-                          className={`shrink-0 font-medium ${
-                            item.status === 'calling'
-                              ? 'text-sky-600'
-                              : item.status === 'identified'
-                                ? 'text-emerald-700 dark:text-emerald-300'
-                                : item.status === 'skipped'
-                                  ? 'text-slate-500'
-                                  : item.status === 'failed'
-                                    ? 'text-rose-600'
-                                    : 'text-slate-400'
-                          }`}
-                        >
-                          {item.detail}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                {showLiveFeed && <ScanLiveFeed items={liveFeed} />}
               </div>
 
               {/* Live Stats Strip */}

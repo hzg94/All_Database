@@ -217,9 +217,7 @@ function extractZonedParts(date: Date, timeZone: string): ZonedParts {
   return { year, month, day, hour, minute, second };
 }
 
-function pad2(n: number): string {
-  return String(n).padStart(2, '0');
-}
+import { pad2 } from './format';
 
 export function getTodayIsoInTimezone(timezone?: string | null, now: Date = new Date()): string {
   const p = extractZonedParts(now, normalizeTimezone(timezone));

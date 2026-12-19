@@ -1,9 +1,7 @@
 package engine
 
 import (
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -11,7 +9,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 
@@ -553,48 +550,6 @@ func maxInt(a, b int) int {
 	return b
 }
 
-func copyFileAtomic(srcPath, dstPath string, perm os.FileMode) error {
-	srcFile, err := os.Open(srcPath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = srcFile.Close() }()
-
-	if perm == 0 {
-		perm = 0o644
-	}
-	dstDir := filepath.Dir(dstPath)
-	tmpFile, err := os.CreateTemp(dstDir, ".jumai-bind-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmpFile.Name()
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := io.Copy(tmpFile, srcFile); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-	_ = os.Chmod(tmpName, perm)
-	if err := os.Rename(tmpName, dstPath); err != nil {
-		return err
-	}
-	cleanupTmp = false
-	return nil
-}
-
 func organizeLocalMediaFile(srcPath, dstPath string, mode model.ManualBindMode, allowMoveSource bool) (string, error) {
 	cleanSrc := filepath.Clean(srcPath)
 	if mode == model.ManualBindInPlace {
@@ -632,7 +587,7 @@ func organizeLocalMediaFile(srcPath, dstPath string, mode model.ManualBindMode, 
 	switch mode {
 	case model.ManualBindHardlink:
 		if err := os.Link(cleanSrc, cleanDst); err != nil {
-			if errors.Is(err, syscall.EXDEV) {
+			if isCrossDeviceErr(err) {
 				return "", fmt.Errorf("%w: 源文件与媒体库根目录位于不同磁盘分区，系统不支持跨分区硬链接；请改用「原位直连绑定」或「复制/移动入库」", ErrValidation)
 			}
 			return "", fmt.Errorf("%w: 创建硬链接失败 (%v)", ErrValidation, err)
@@ -654,7 +609,7 @@ func organizeLocalMediaFile(srcPath, dstPath string, mode model.ManualBindMode, 
 			return cleanDst, nil
 		}
 		if err := os.Rename(cleanSrc, cleanDst); err != nil {
-			if errors.Is(err, syscall.EXDEV) {
+			if isCrossDeviceErr(err) {
 				if cErr := copyFileAtomic(cleanSrc, cleanDst, srcInfo.Mode().Perm()); cErr != nil {
 					return "", fmt.Errorf("%w: 跨分区移动文件失败 (%v)", ErrValidation, cErr)
 				}
@@ -671,13 +626,13 @@ func organizeLocalMediaFile(srcPath, dstPath string, mode model.ManualBindMode, 
 }
 
 type validatedBindPlan struct {
-	item          model.ManualBindItemInput
-	cleanSrc      string
-	sizeBytes     int64
-	sizeGB        float64
-	quality       model.QualityTier
-	releaseGroup  string
-	isLastForSrc  bool
+	item         model.ManualBindItemInput
+	cleanSrc     string
+	sizeBytes    int64
+	sizeGB       float64
+	quality      model.QualityTier
+	releaseGroup string
+	isLastForSrc bool
 }
 
 // ManualBindFiles binds one or more local files to specific series episodes (with optional hardlink/copy/move organization).

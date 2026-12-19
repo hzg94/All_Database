@@ -81,27 +81,7 @@ const GENERIC_NETWORKS = new Set([
   '',
 ]);
 
-function readStoredChoice<T extends string>(
-  key: string,
-  allowed: readonly T[],
-  fallback: T
-): T {
-  try {
-    const raw = window.localStorage.getItem(key) as T | null;
-    if (raw && allowed.includes(raw)) return raw;
-  } catch {
-    // ignore storage errors
-  }
-  return fallback;
-}
-
-function writeStoredValue(key: string, value: string) {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {
-    // ignore storage errors
-  }
-}
+import { readStoredChoice, writeStoredValue } from '@/lib/storage';
 
 function getPosterGridClasses(size: PosterSize, immersive: boolean): string {
   if (size === 'large') {

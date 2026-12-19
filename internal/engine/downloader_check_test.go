@@ -700,9 +700,9 @@ func TestRealDownloadLifecycleAndPhysicalImport(t *testing.T) {
 	var aria2RemovedGID string
 	router.register("127.0.0.1", 16800, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			ID     any   `json:"id"`
+			ID     any    `json:"id"`
 			Method string `json:"method"`
-			Params []any `json:"params"`
+			Params []any  `json:"params"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if len(req.Params) == 0 || req.Params[0] != "token:aria2-secret" {
@@ -1141,5 +1141,3 @@ func TestAria2DontSaveTorrentOption(t *testing.T) {
 		t.Fatalf("expected follow-torrent='mem', bt-save-metadata='false', rpc-save-upload-metadata='false', got %+v", c.opts)
 	}
 }
-
-

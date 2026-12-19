@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { Bell, Loader2, Menu, Plus, X } from 'lucide-react';
-import { ApiError, api, setStoredToken } from '@/api/client';
+import { api } from '@/api/client';
 import {
   computeSeriesStats,
   formatEpisodeCode,
@@ -9,52 +9,90 @@ import {
 } from '@/lib/helpers';
 import { useEventStream } from '@/hooks/useEventStream';
 import { useLiquidGlassHighlight } from '@/hooks/useLiquidGlassHighlight';
+import { useBackgroundAIScan } from '@/hooks/useBackgroundAIScan';
+import { useAuthSession } from '@/hooks/useAuthSession';
+import { useAppActions } from '@/hooks/useAppActions';
 import { ThemeProvider, useTheme } from '@/hooks/useTheme';
-import type {
-  AccentTheme,
-  AIScanJob,
-  BootstrapPayload,
-  CatalogSeriesItem,
-  Episode,
-  MonitorStrategy,
-  QueueItem,
-  ReleaseCandidate,
-  Series,
-  SetupOwnerPayload,
-  ThemeMode,
-  UserProfile,
-} from '@/types';
+import type { Episode, Series, UserProfile } from '@/types';
 import { SidebarNav, type NavSection } from './components/SidebarNav';
 import { SeriesLibraryView } from './components/SeriesLibraryView';
-import { SeriesDetailView } from './components/SeriesDetailView';
-import { InteractiveSearchModal } from './components/InteractiveSearchModal';
-import { AddSeriesModal } from './components/AddSeriesModal';
-import {
-  FileManagerModal,
-  type FileManagerMode,
-} from './components/FileManagerModal';
-import { ManualBindModal } from './components/ManualBindModal';
-import { AIScanModal } from './components/AIScanModal';
+import type { FileManagerMode } from './components/FileManagerModal';
 import { BackgroundScanBadge } from './components/BackgroundScanBadge';
-import { PosterPickerModal } from './components/PosterPickerModal';
-import { RenamePreviewModal } from './components/RenamePreviewModal';
-import { FolderCleanupModal } from './components/FolderCleanupModal';
-import { CalendarView } from './components/CalendarView';
-import { ActivityView } from './components/ActivityView';
-import { WantedView } from './components/WantedView';
-import { SettingsView, type SettingsTab } from './components/SettingsView';
+import type { SettingsTab } from './components/SettingsView';
 import { AuthScreen } from './components/AuthScreen';
-import { UserCenterView } from './components/UserCenterView';
 import { NotificationDrawer } from './components/NotificationDrawer';
 import { ThemeSwitcher } from './components/ThemeSwitcher';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
-import {
-  type AppLocale,
-  I18nProvider,
-  normalizeLocale,
-  useI18n,
-} from '@/i18n/context';
-import { normalizeTimezone } from '@/lib/timezone';
+import { I18nProvider, normalizeLocale, useI18n } from '@/i18n/context';
+
+const SeriesDetailView = lazy(() =>
+  import('./components/SeriesDetailView').then((m) => ({
+    default: m.SeriesDetailView,
+  }))
+);
+const CalendarView = lazy(() =>
+  import('./components/CalendarView').then((m) => ({ default: m.CalendarView }))
+);
+const ActivityView = lazy(() =>
+  import('./components/ActivityView').then((m) => ({ default: m.ActivityView }))
+);
+const WantedView = lazy(() =>
+  import('./components/WantedView').then((m) => ({ default: m.WantedView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const UserCenterView = lazy(() =>
+  import('./components/UserCenterView').then((m) => ({
+    default: m.UserCenterView,
+  }))
+);
+const InteractiveSearchModal = lazy(() =>
+  import('./components/InteractiveSearchModal').then((m) => ({
+    default: m.InteractiveSearchModal,
+  }))
+);
+const AddSeriesModal = lazy(() =>
+  import('./components/AddSeriesModal').then((m) => ({
+    default: m.AddSeriesModal,
+  }))
+);
+const FileManagerModal = lazy(() =>
+  import('./components/FileManagerModal').then((m) => ({
+    default: m.FileManagerModal,
+  }))
+);
+const ManualBindModal = lazy(() =>
+  import('./components/ManualBindModal').then((m) => ({
+    default: m.ManualBindModal,
+  }))
+);
+const AIScanModal = lazy(() =>
+  import('./components/AIScanModal').then((m) => ({ default: m.AIScanModal }))
+);
+const PosterPickerModal = lazy(() =>
+  import('./components/PosterPickerModal').then((m) => ({
+    default: m.PosterPickerModal,
+  }))
+);
+const RenamePreviewModal = lazy(() =>
+  import('./components/RenamePreviewModal').then((m) => ({
+    default: m.RenamePreviewModal,
+  }))
+);
+const FolderCleanupModal = lazy(() =>
+  import('./components/FolderCleanupModal').then((m) => ({
+    default: m.FolderCleanupModal,
+  }))
+);
+
+function ViewLoadingFallback() {
+  return (
+    <div className="glass-surface flex items-center justify-center rounded-3xl py-20">
+      <Loader2 className="h-5 w-5 animate-spin text-sky-600" />
+    </div>
+  );
+}
 
 function ThemeUserSync({ user }: { user: UserProfile | null }) {
   const { syncFromUser } = useTheme();
@@ -105,11 +143,6 @@ function AppShell() {
     settings: tr('系统设置', 'System Settings'),
     account: tr('用户中心', 'User Center'),
   };
-  const [authReady, setAuthReady] = useState(false);
-  const [isInitialized, setIsInitialized] = useState(false);
-  const [activeUser, setActiveUser] = useState<UserProfile | null>(null);
-  const [data, setData] = useState<BootstrapPayload | null>(null);
-
   const [activeSection, setActiveSection] = useState<NavSection>('series');
   const [navDirection, setNavDirection] = useState<1 | -1>(1);
   const [navAxis, setNavAxis] = useState<'x' | 'y'>('y');
@@ -153,151 +186,99 @@ function AppShell() {
     initialPaths?: string[];
     attachJob?: boolean;
   } | null>(null);
-  const [backgroundScanJob, setBackgroundScanJob] = useState<AIScanJob | null>(
-    null
-  );
   const [sseConnected, setSseConnected] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-
-  const aiScanOpenRef = useRef(false);
-  aiScanOpenRef.current = Boolean(aiScanTarget);
-  const prevScanStateRef = useRef<{ id: string; status: string } | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
   }, []);
 
-  const syncBackgroundScanJob = useCallback(
-    (job: AIScanJob | null) => {
-      setBackgroundScanJob(job);
-      if (!job) {
-        prevScanStateRef.current = null;
-        return;
-      }
-      const prev = prevScanStateRef.current;
-      prevScanStateRef.current = { id: job.id, status: job.status };
-
-      const transitionedFromRunning =
-        prev && prev.id === job.id && prev.status === 'running' && job.status !== 'running';
-
-      if (transitionedFromRunning) {
-        if (job.status === 'completed') {
-          void refreshBootstrap();
-        }
-        if (!aiScanOpenRef.current) {
-          if (job.status === 'completed') {
-            if (
-              job.applyResult &&
-              (job.applyResult.createdSeriesCount > 0 ||
-                job.applyResult.boundFilesCount > 0)
-            ) {
-              notify(
-                `后台 AI 扫描入库完成：新增 ${job.applyResult.createdSeriesCount} 部、关联 ${job.applyResult.updatedSeriesCount} 部，绑定 ${job.applyResult.boundFilesCount} 个文件`
-              );
-            } else if ((job.preview?.groups?.length ?? 0) > 0 && !job.autoImport) {
-              notify(
-                `后台 AI 扫描完成：识别 ${job.preview?.groups.length ?? 0} 部影视（${job.preview?.identifiedFiles ?? 0} 个文件），请点击右下角卡片确认入库`
-              );
-            } else {
-              notify('后台 AI 扫描完成：暂无待入库的新增视频文件');
-            }
-          } else if (job.status === 'stopped') {
-            notify(
-              `后台 AI 扫描已停止，已保留 ${job.preview?.groups?.length ?? 0} 部已识别影视`
-            );
-          } else if (job.status === 'failed') {
-            notify(`后台 AI 扫描失败：${job.error || '请检查 AI 模型配置'}`);
-          }
-        }
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [notify]
-  );
-
-  const runWithNotify = useCallback(
-    async (task: () => Promise<void>, fallbackErr: string) => {
-      try {
-        await task();
-      } catch (err) {
-        notify(err instanceof Error ? err.message : fallbackErr);
-      }
-    },
-    [notify]
-  );
-
-  const refreshBootstrap = useCallback(async () => {
-    try {
-      const boot = await api.getBootstrap();
-      setData(boot);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setActiveUser(null);
-      }
-    }
+  const resetOverlays = useCallback(() => {
+    setAddModalOpen(false);
+    setInteractiveSearchTarget(null);
+    setManualBindTarget(null);
+    setFileManagerTarget(null);
+    setFolderCleanupTarget(null);
+    setAiScanTarget(null);
+    setMobileNavOpen(false);
+    setNotifOpen(false);
+    setSelectedSeriesId(null);
   }, []);
 
-  const loadSessionWorkspace = useCallback(async (isActive?: () => boolean) => {
-    const [boot, bgScan] = await Promise.all([
-      api.getBootstrap(),
-      api.getBackgroundAIScan().catch(() => ({ ok: false, job: null })),
-    ]);
-    if (isActive && !isActive()) return;
-    setData(boot);
-    if (bgScan.job) {
-      prevScanStateRef.current = {
-        id: bgScan.job.id,
-        status: bgScan.job.status,
-      };
-      setBackgroundScanJob(bgScan.job);
-    }
+  const resetWorkspaceNavigation = useCallback(() => {
+    setActiveSection('series');
+    setSelectedSeriesId(null);
+    setHasNavigated(false);
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    api
-      .getAuthStatus()
-      .then(async (st) => {
-        if (!active) return;
-        setIsInitialized(st.initialized);
-        if (st.user) {
-          setActiveUser(st.user);
-          try {
-            await loadSessionWorkspace(() => active);
-          } catch (err) {
-            if (!active) return;
-            if (err instanceof ApiError && err.status === 401) {
-              setStoredToken('');
-            }
-            setActiveUser(null);
-          }
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setAuthReady(true);
-      });
-    return () => {
-      active = false;
-    };
-  }, [loadSessionWorkspace]);
+  const refreshBootstrapRef = useRef<() => Promise<void>>(async () => {});
+  const onRefreshBootstrapBridge = useCallback(
+    () => refreshBootstrapRef.current(),
+    []
+  );
+
+  const {
+    backgroundScanJob,
+    syncBackgroundScanJob,
+    primeBackgroundScanJob,
+    resetBackgroundScanJob,
+  } = useBackgroundAIScan({
+    enabled: false,
+    sseConnected,
+    isModalOpen: Boolean(aiScanTarget),
+    onRefreshBootstrap: onRefreshBootstrapBridge,
+    onNotify: notify,
+  });
+
+  const {
+    authReady,
+    isInitialized,
+    activeUser,
+    setActiveUser,
+    data,
+    setData,
+    refreshBootstrap,
+    handleLogin,
+    handleInitializeOwner,
+    handleLogout,
+    handleResetInstance,
+  } = useAuthSession({
+    onNotify: notify,
+    onPrimeBackgroundScan: primeBackgroundScanJob,
+    onSignedIn: resetWorkspaceNavigation,
+    onSignedOut: () => {
+      resetOverlays();
+      resetBackgroundScanJob();
+    },
+    onResetComplete: () => {
+      setAiScanTarget(null);
+      resetBackgroundScanJob();
+    },
+  });
+  refreshBootstrapRef.current = refreshBootstrap;
+
+  const {
+    runWithNotify,
+    handleQueueProgress,
+    handleAddSeries,
+    handleGrabRelease,
+    handleAutoSearchEpisode,
+    handlePersistTheme,
+    handlePersistLocale,
+    handleChangeTimezone,
+  } = useAppActions({
+    activeUser,
+    setActiveUser,
+    setData,
+    onSeriesCreated: (seriesId) => {
+      setActiveSection('series');
+      setSelectedSeriesId(seriesId);
+    },
+    notify,
+    tr,
+  });
 
   // Subscribe to real-time SSE updates from Go server
-  const handleQueueProgress = useCallback((queue: QueueItem[]) => {
-    const safeQueue = Array.isArray(queue) ? queue : [];
-    setData((prev) =>
-      prev
-        ? {
-            ...prev,
-            workspace: {
-              ...prev.workspace,
-              queue: safeQueue,
-            },
-          }
-        : prev
-    );
-  }, []);
-
   useEventStream({
     enabled: Boolean(activeUser),
     onQueueProgress: handleQueueProgress,
@@ -306,8 +287,11 @@ function AppShell() {
     onConnectionChange: setSseConnected,
   });
 
+  // Poll background AI scan status when SSE is disconnected and a scan is active
   useEffect(() => {
-    if (!activeUser || backgroundScanJob?.status !== 'running' || sseConnected) return;
+    if (!activeUser || backgroundScanJob?.status !== 'running' || sseConnected) {
+      return;
+    }
     const timer = window.setInterval(() => {
       api
         .getBackgroundAIScan()
@@ -340,96 +324,6 @@ function AppShell() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
-
-  const handleLogin = async (
-    identifier: string,
-    password: string,
-    rememberMe: boolean,
-    totpCode?: string
-  ) => {
-    try {
-      const res = await api.login({
-        identifier,
-        password,
-        totpCode,
-        rememberMe,
-      });
-      setStoredToken(res.token, rememberMe);
-      setActiveUser(res.user);
-      setIsInitialized(true);
-      await loadSessionWorkspace();
-      setActiveSection('series');
-      setSelectedSeriesId(null);
-      setHasNavigated(false);
-      notify(`欢迎回来，${res.user.displayName}`);
-      return { ok: true };
-    } catch (err) {
-      if (err instanceof ApiError) {
-        return {
-          ok: false,
-          error: err.message,
-          totpRequired: err.totpRequired,
-        };
-      }
-      return { ok: false, error: '登录请求异常' };
-    }
-  };
-
-  const handleInitializeOwner = async (
-    payload: SetupOwnerPayload,
-    rememberMe: boolean
-  ) => {
-    try {
-      const res = await api.setupOwner({ ...payload, rememberMe });
-      setStoredToken(res.token, rememberMe);
-      setActiveUser(res.user);
-      setIsInitialized(true);
-      await loadSessionWorkspace();
-      setActiveSection('series');
-      setSelectedSeriesId(null);
-      setHasNavigated(false);
-      notify(`实例初始化完成，已关闭公开注册，欢迎 ${res.user.displayName}`);
-      return { ok: true };
-    } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : '初始化失败',
-      };
-    }
-  };
-
-  const handleLogout = async () => {
-    try {
-      await api.logout();
-    } catch {
-      // ignore
-    }
-    setStoredToken('');
-    setAddModalOpen(false);
-    setInteractiveSearchTarget(null);
-    setManualBindTarget(null);
-    setFileManagerTarget(null);
-    setFolderCleanupTarget(null);
-    setAiScanTarget(null);
-    setBackgroundScanJob(null);
-    prevScanStateRef.current = null;
-    setMobileNavOpen(false);
-    setNotifOpen(false);
-    setSelectedSeriesId(null);
-    setActiveUser(null);
-    notify('已安全退出当前账号');
-  };
-
-  const handleResetInstance = async () => {
-    await api.resetInstance();
-    setStoredToken('');
-    setAiScanTarget(null);
-    setBackgroundScanJob(null);
-    prevScanStateRef.current = null;
-    setActiveUser(null);
-    setIsInitialized(false);
-    notify('已重置账号初始化状态，可重新配置管理员');
-  };
 
   const handleNavigate = (
     section: NavSection,
@@ -493,108 +387,6 @@ function AppShell() {
       activeQueue: ws?.queue?.length ?? 0,
       storageGB: 0,
     }
-  );
-
-  const handleAddSeries = async (payload: {
-    catalogItem: CatalogSeriesItem;
-    qualityProfileId: string;
-    rootFolder: string;
-    monitorStrategy: MonitorStrategy;
-    searchMissingNow: boolean;
-    saveToCatalog?: boolean;
-  }) => {
-    const res = await api.addSeries(payload);
-    setData(res.bootstrap);
-    setActiveSection('series');
-    setSelectedSeriesId(res.createdSeries.id);
-    if (res.warning) {
-      notify(res.warning);
-    } else {
-      notify(
-        res.queuedCount > 0
-          ? `已添加《${res.createdSeries.title}》，并自动推送 ${res.queuedCount} 集至下载队列`
-          : `已将《${res.createdSeries.title}》添加至剧集库`
-      );
-    }
-  };
-
-  const handleGrabRelease = async (
-    seriesId: string,
-    episodeId: string,
-    release: ReleaseCandidate
-  ) => {
-    const res = await api.grabRelease(seriesId, episodeId, release);
-    setData(res.bootstrap);
-    notify(`已抓取 ${release.quality} 资源并推送至下载队列`);
-  };
-
-  const handleAutoSearchEpisode = async (
-    seriesId: string,
-    episodeId: string
-  ) => {
-    try {
-      const res = await api.autoSearchEpisode(seriesId, episodeId);
-      setData(res.bootstrap);
-      if (res.grabbed) {
-        notify('自动检索命中最佳源，已加入下载队列');
-      } else {
-        notify('未找到符合画质阈值的可用资源，请尝试交互式检索');
-      }
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '自动检索失败');
-    }
-  };
-
-  const handlePersistTheme = useCallback(
-    (prefs: { themeMode?: ThemeMode; accentTheme?: AccentTheme }) => {
-      if (!activeUser) return;
-      api
-        .updateProfile(prefs)
-        .then((res) => setActiveUser(res.user))
-        .catch(() => {});
-    },
-    [activeUser]
-  );
-
-  const handlePersistLocale = useCallback(
-    (nextLocale: AppLocale) => {
-      if (!activeUser) return;
-      setActiveUser((prev) =>
-        prev ? { ...prev, language: nextLocale } : prev
-      );
-      api
-        .updateProfile({ language: nextLocale })
-        .then((res) => setActiveUser(res.user))
-        .catch(() => {});
-    },
-    [activeUser]
-  );
-
-  const handleChangeTimezone = useCallback(
-    (nextTimezone: string) => {
-      if (!activeUser) return;
-      const norm = normalizeTimezone(nextTimezone);
-      setActiveUser((prev) => (prev ? { ...prev, timezone: norm } : prev));
-      api
-        .updateProfile({ timezone: norm })
-        .then((res) => {
-          setActiveUser(res.user);
-          notify(
-            tr(
-              `播出日历时区已切换并保存为 ${res.user.timezone}`,
-              `Broadcast calendar timezone saved as ${res.user.timezone}`
-            )
-          );
-        })
-        .catch((err) => {
-          notify(
-            err instanceof Error
-              ? err.message
-              : tr('保存时区设置失败', 'Failed to save timezone')
-          );
-        });
-    },
-    [activeUser, notify, tr]
   );
 
   return (
@@ -776,6 +568,7 @@ function AppShell() {
                       mass: 0.85,
                     }}
                   >
+                    <Suspense fallback={<ViewLoadingFallback />}>
                     {activeSection === 'series' && selectedSeries ? (
                       <SeriesDetailView
                         series={selectedSeries}
@@ -1393,6 +1186,7 @@ function AppShell() {
                         onNotify={notify}
                       />
                     )}
+                    </Suspense>
                   </motion.div>
                 </main>
               </div>
@@ -1400,6 +1194,7 @@ function AppShell() {
           )}
         </AnimatePresence>
 
+        <Suspense fallback={null}>
         <AnimatePresence>
           {addModalOpen && ws && (
             <AddSeriesModal
@@ -1629,6 +1424,7 @@ function AppShell() {
             />
           )}
         </AnimatePresence>
+        </Suspense>
 
         <AnimatePresence>
           {notifOpen && ws && (

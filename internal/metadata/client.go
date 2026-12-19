@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"jumai/internal/model"
+	"jumai/internal/netutil"
 )
 
 var (
@@ -91,32 +92,14 @@ func SetCustomTransport(rt http.RoundTripper) {
 }
 
 func buildHTTPClient(cfg model.MetadataConfig, timeout time.Duration) *http.Client {
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
 	customTransportMu.RLock()
 	rt := customTransport
 	customTransportMu.RUnlock()
-	if rt != nil {
-		return &http.Client{
-			Timeout:   timeout,
-			Transport: rt,
-		}
-	}
-
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	proxyRaw := strings.TrimSpace(cfg.HttpProxy)
-	if proxyRaw != "" {
-		if pu, err := url.Parse(proxyRaw); err == nil && pu.Host != "" {
-			transport.Proxy = http.ProxyURL(pu)
-		}
-	} else {
-		transport.Proxy = http.ProxyFromEnvironment
-	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-	}
+	return netutil.BuildProxyHTTPClient(netutil.ProxyClientOptions{
+		Timeout:         timeout,
+		ProxyURL:        cfg.HttpProxy,
+		CustomTransport: rt,
+	})
 }
 
 // IsAllowedImageURL verifies that an image URL belongs to TMDB, Douban, or a configured custom metadata host.

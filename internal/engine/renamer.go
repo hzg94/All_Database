@@ -3,16 +3,13 @@ package engine
 import (
 	"crypto/sha1"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 
@@ -173,116 +170,6 @@ func FindSidecarFiles(videoPath string) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func moveSingleFileSafe(srcPath, dstPath string) error {
-	if srcPath == dstPath {
-		return nil
-	}
-	srcInfo, err := os.Stat(srcPath)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-		return err
-	}
-
-	// Case-only rename on case-insensitive filesystems (e.g. macOS APFS)
-	if strings.EqualFold(srcPath, dstPath) {
-		if dstInfo, dErr := os.Stat(dstPath); dErr == nil && os.SameFile(srcInfo, dstInfo) {
-			tmpPath := dstPath + ".jumai_rename_tmp"
-			if err := os.Rename(srcPath, tmpPath); err != nil {
-				return err
-			}
-			return os.Rename(tmpPath, dstPath)
-		}
-	}
-
-	if dstInfo, dErr := os.Stat(dstPath); dErr == nil {
-		if !os.SameFile(srcInfo, dstInfo) {
-			return fmt.Errorf("目标路径已存在同名文件: %s", dstPath)
-		}
-		return nil
-	}
-
-	err = os.Rename(srcPath, dstPath)
-	if err == nil {
-		return nil
-	}
-
-	// Cross-device EXDEV fallback: atomic copy + fsync + remove
-	var linkErr *os.LinkError
-	if errors.As(err, &linkErr) && errors.Is(linkErr.Err, syscall.EXDEV) {
-		return copyAndRemoveFile(srcPath, dstPath, srcInfo.Mode())
-	}
-	return err
-}
-
-func copyAndRemoveFile(srcPath, dstPath string, mode os.FileMode) error {
-	in, err := os.Open(srcPath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-
-	tmpDst := dstPath + ".jumai_copy_tmp"
-	out, err := os.OpenFile(tmpDst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmpDst)
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmpDst)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmpDst)
-		return err
-	}
-	if err := os.Rename(tmpDst, dstPath); err != nil {
-		_ = os.Remove(tmpDst)
-		return err
-	}
-	return os.Remove(srcPath)
-}
-
-func cleanupEmptyParentDirs(oldDir string, stopRoot string) {
-	cleanRoot := filepath.Clean(stopRoot)
-	cur := filepath.Clean(oldDir)
-	for range 5 {
-		if cur == "" || cur == "/" || cur == "." || cur == cleanRoot || !strings.HasPrefix(cur, cleanRoot+"/") {
-			return
-		}
-		entries, err := os.ReadDir(cur)
-		if err != nil {
-			return
-		}
-		// Ignore lonely .DS_Store when deciding if directory is empty
-		realEntries := 0
-		hasDSStore := false
-		for _, e := range entries {
-			if e.Name() == ".DS_Store" {
-				hasDSStore = true
-				continue
-			}
-			realEntries++
-		}
-		if realEntries > 0 {
-			return
-		}
-		if hasDSStore {
-			_ = os.Remove(filepath.Join(cur, ".DS_Store"))
-		}
-		if err := os.Remove(cur); err != nil {
-			return
-		}
-		cur = filepath.Dir(cur)
-	}
 }
 
 // MoveVideoAndSidecars moves a physical video file and (optionally) matching sidecar files to dstVideoPath.

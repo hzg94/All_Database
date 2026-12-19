@@ -8,48 +8,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 
 	"jumai/internal/model"
 )
-
-func isPathWritable(dirPath string) bool {
-	info, err := os.Stat(dirPath)
-	if err != nil || !info.IsDir() {
-		return false
-	}
-	// POSIX W_OK = 0x2
-	return syscall.Access(dirPath, 0x2) == nil
-}
-
-func nearestExistingDir(targetPath string) (string, bool) {
-	cur := filepath.Clean(targetPath)
-	for {
-		if info, err := os.Stat(cur); err == nil && info.IsDir() {
-			return cur, true
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return "/", false
-}
-
-func statDiskSpaceGB(targetPath string) (freeGB float64, totalGB float64, ok bool) {
-	existing, found := nearestExistingDir(targetPath)
-	if !found {
-		return 0, 0, false
-	}
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(existing, &stat); err == nil && stat.Blocks > 0 {
-		total := float64(stat.Blocks*uint64(stat.Bsize)) / (1024 * 1024 * 1024)
-		free := float64(stat.Bavail*uint64(stat.Bsize)) / (1024 * 1024 * 1024)
-		return math.Round(free*10) / 10, math.Round(total*10) / 10, true
-	}
-	return 0, 0, false
-}
 
 func defaultBrowseStartPath() string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
@@ -682,7 +643,7 @@ func (s *Service) TransferFileSystemEntries(mode string, sourcePaths []string, r
 			completed++
 		} else {
 			if err := os.Rename(pl.src, pl.dst); err != nil {
-				if errors.Is(err, syscall.EXDEV) {
+				if isCrossDeviceErr(err) {
 					if pl.isDir {
 						if cErr := copyDirectoryRecursive(pl.src, pl.dst); cErr != nil {
 							return completed, false, fmt.Errorf("%w: 跨分区移动文件夹失败（%v）", ErrValidation, cErr)
@@ -1550,5 +1511,3 @@ func (s *Service) reconcileSeriesDiskFilesLocked(seriesIDSet map[string]bool, to
 	}
 	return missingReset, sizeUpdated
 }
-
-

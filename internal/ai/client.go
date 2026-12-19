@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -17,6 +16,7 @@ import (
 
 	"jumai/internal/indexer"
 	"jumai/internal/model"
+	"jumai/internal/netutil"
 )
 
 var (
@@ -91,42 +91,16 @@ func buildHTTPClient(cfg model.AIConfig, timeout time.Duration) *http.Client {
 	customTransportMu.RLock()
 	rt := customTransport
 	customTransportMu.RUnlock()
-	if rt != nil {
-		return &http.Client{
-			Timeout:   timeout,
-			Transport: rt,
-		}
-	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	proxyRaw := strings.TrimSpace(cfg.HttpProxy)
-	if proxyRaw != "" {
-		if pu, err := url.Parse(proxyRaw); err == nil && pu.Host != "" {
-			transport.Proxy = http.ProxyURL(pu)
-		}
-	} else {
-		transport.Proxy = http.ProxyFromEnvironment
-	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-	}
+	return netutil.BuildProxyHTTPClient(netutil.ProxyClientOptions{
+		Timeout:         timeout,
+		ProxyURL:        cfg.HttpProxy,
+		CustomTransport: rt,
+	})
 }
 
 func isLocalOrPrivateHost(rawURL string) bool {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+	return netutil.IsLocalOrPrivateHost(rawURL)
 }
 
 // ValidateConfig verifies that the AI configuration has valid endpoint and model settings.

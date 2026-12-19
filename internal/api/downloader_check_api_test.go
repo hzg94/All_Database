@@ -330,4 +330,3 @@ func TestDownloadClientAria2DontSaveTorrentPersistence(t *testing.T) {
 		t.Fatalf("expected updated client.DontSaveTorrent=false, got true")
 	}
 }
-

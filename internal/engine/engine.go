@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -488,12 +487,9 @@ func ProbeRootFolder(rf model.RootFolder, series []model.Series) model.RootFolde
 			rf.LastMessage = "目标路径存在但不是文件夹"
 			return rf
 		}
-		var stat syscall.Statfs_t
-		if statErr := syscall.Statfs(cleanPath, &stat); statErr == nil && stat.Blocks > 0 {
-			totalGB := float64(stat.Blocks*uint64(stat.Bsize)) / (1024 * 1024 * 1024)
-			freeGB := float64(stat.Bavail*uint64(stat.Bsize)) / (1024 * 1024 * 1024)
-			rf.TotalSpaceGB = math.Round(totalGB*10) / 10
-			rf.FreeSpaceGB = math.Round(freeGB*10) / 10
+		if freeGB, totalGB, ok := statDiskSpaceGB(cleanPath); ok {
+			rf.TotalSpaceGB = totalGB
+			rf.FreeSpaceGB = freeGB
 		}
 		rf.Accessible = true
 		rf.IsSimulated = false
@@ -571,8 +567,6 @@ func TestEndpointConnectivity(rawURL string, host string, port int) (ok bool, la
 	}
 	return false, ms, fmt.Sprintf("无法连接到 %s: %v", addr, err)
 }
-
-
 
 // BuildCalendarICS exports an RFC 5545 iCalendar feed for monitored series air dates.
 func BuildCalendarICS(seriesList []model.Series, includeUnmonitored bool) string {

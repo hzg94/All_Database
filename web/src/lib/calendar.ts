@@ -196,10 +196,6 @@ export function getDominantStatus(counts: CalendarStatusCounts): EpisodeStatus {
   return 'downloaded';
 }
 
-function pad2(n: number): string {
-  return String(n).padStart(2, '0');
-}
-
 export function formatGroupRangeCode(episodes: Episode[]): string {
   if (episodes.length === 0) return '';
   if (episodes.length === 1) {
@@ -410,26 +406,6 @@ export function getGridFoldPolicy(rangeMode: CalendarRangeMode): GridFoldPolicy 
   return { visibleWhenFolded: 4, foldThreshold: 5 };
 }
 
-export function readStoredChoice<T extends string>(
-  key: string,
-  allowed: readonly T[],
-  fallback: T
-): T {
-  try {
-    if (typeof window === 'undefined') return fallback;
-    const raw = window.localStorage.getItem(key) as T | null;
-    if (raw && allowed.includes(raw)) return raw;
-  } catch {
-    // ignore storage errors
-  }
-  return fallback;
-}
+import { pad2 } from './format';
 
-export function writeStoredValue(key: string, value: string): void {
-  try {
-    if (typeof window === 'undefined') return;
-    window.localStorage.setItem(key, value);
-  } catch {
-    // ignore storage errors
-  }
-}
+export { readStoredChoice, writeStoredValue } from './storage';

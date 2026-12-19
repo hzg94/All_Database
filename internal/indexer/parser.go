@@ -14,10 +14,10 @@ import (
 )
 
 var (
-	sizeTokenRegex   = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(tib|tb|gib|gb|mib|mb|kib|kb)\b`)
-	btihRegex        = regexp.MustCompile(`(?i)xt=urn:btih:([a-zA-Z0-9]{32,40})`)
-	trailingHashRe   = regexp.MustCompile(`\[[0-9A-Fa-f]{6,10}\]$`)
-	wordSplitRe      = regexp.MustCompile(`[^\p{L}\p{N}]+`)
+	sizeTokenRegex     = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(tib|tb|gib|gb|mib|mb|kib|kb)\b`)
+	btihRegex          = regexp.MustCompile(`(?i)xt=urn:btih:([a-zA-Z0-9]{32,40})`)
+	trailingHashRe     = regexp.MustCompile(`\[[0-9A-Fa-f]{6,10}\]$`)
+	wordSplitRe        = regexp.MustCompile(`[^\p{L}\p{N}]+`)
 	releaseYearTokenRe = regexp.MustCompile(`\b(19\d{2}|20\d{2})\b`)
 	// Matches S01E02, S1E02, S01.E02, S01E01E02, S01E01-E03, S01E01-02, or 1x02
 	seMultiPatternRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])s(\d{1,2})[._\s-]*e(\d{1,4})(?:(?:\s*[-~]\s*e?(\d{1,4}))|(?:[._\s]*e(\d{1,4}))+)?(?:[^0-9]|$)`)

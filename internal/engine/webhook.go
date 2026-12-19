@@ -4,17 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"sort"
 	"strings"
 	"time"
 
 	"jumai/internal/model"
+	"jumai/internal/netutil"
 	"jumai/internal/security"
 )
 
@@ -27,106 +28,41 @@ const (
 	digestRetryBackoff     = 10 * time.Minute
 )
 
-func allowLocalOutboundURLs() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("JUMAI_ALLOW_LOCAL_URLS")), "true")
-}
-
-func isForbiddenOutboundIP(ip net.IP) bool {
-	if ip == nil {
-		return false
+func wrapUnsafeURLErr(err error) error {
+	if err == nil {
+		return nil
 	}
-	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return true
+	if errors.Is(err, netutil.ErrUnsafeURL) {
+		msg := strings.TrimPrefix(err.Error(), netutil.ErrUnsafeURL.Error()+": ")
+		return fmt.Errorf("%w: %s", ErrValidation, msg)
 	}
-	if v4 := ip.To4(); v4 != nil && v4[0] == 0 {
-		return true
-	}
-	return false
+	return err
 }
 
 // ValidateSafeExternalURL verifies http(s) scheme and blocks loopback, Docker host-gateway, and link-local/cloud-metadata SSRF targets.
 func ValidateSafeExternalURL(raw string) (string, error) {
-	clean := strings.TrimSpace(raw)
-	if clean == "" {
-		return "", nil
+	valid, err := netutil.ValidateSafeExternalURL(raw)
+	if err != nil {
+		return "", wrapUnsafeURLErr(err)
 	}
-	u, err := url.Parse(clean)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
-		return "", fmt.Errorf("%w: 地址格式无效，需为以 http:// 或 https:// 开头的完整 URL", ErrValidation)
-	}
-	if allowLocalOutboundURLs() {
-		return clean, nil
-	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if host == "localhost" ||
-		strings.HasSuffix(host, ".localhost") ||
-		host == "host.docker.internal" ||
-		host == "gateway.docker.internal" ||
-		host == "metadata.google.internal" {
-		return "", fmt.Errorf("%w: 安全策略禁止访问本机环回或宿主机内部地址 (%s)", ErrValidation, host)
-	}
-	if ip := net.ParseIP(host); ip != nil && isForbiddenOutboundIP(ip) {
-		return "", fmt.Errorf("%w: 安全策略禁止访问环回或链路本地元数据地址 (%s)", ErrValidation, host)
-	}
-	return clean, nil
+	return valid, nil
 }
 
 // NewSafeExternalHTTPClient builds an HTTP client whose DialContext and CheckRedirect block loopback/link-local SSRF and DNS rebinding.
 func NewSafeExternalHTTPClient(timeout time.Duration, customRT http.RoundTripper) *http.Client {
-	if timeout <= 0 {
-		timeout = 8 * time.Second
+	cli := netutil.NewSafeExternalHTTPClient(timeout, customRT)
+	origRedirect := cli.CheckRedirect
+	cli.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return wrapUnsafeURLErr(origRedirect(req, via))
 	}
-	checkRedirect := func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return fmt.Errorf("%w: 重定向次数过多", ErrValidation)
-		}
-		if _, err := ValidateSafeExternalURL(req.URL.String()); err != nil {
-			return err
-		}
-		return nil
-	}
-	if customRT != nil {
-		return &http.Client{
-			Timeout:       timeout,
-			Transport:     customRT,
-			CheckRedirect: checkRedirect,
+	if tr, ok := cli.Transport.(*http.Transport); ok && tr.DialContext != nil {
+		origDial := tr.DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := origDial(ctx, network, addr)
+			return conn, wrapUnsafeURLErr(err)
 		}
 	}
-	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	return &http.Client{
-		Timeout:       timeout,
-		CheckRedirect: checkRedirect,
-		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				if allowLocalOutboundURLs() {
-					return dialer.DialContext(ctx, network, addr)
-				}
-				host, port, err := net.SplitHostPort(addr)
-				if err != nil {
-					return nil, err
-				}
-				ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-				if err != nil {
-					return nil, err
-				}
-				for _, ipAddr := range ips {
-					if isForbiddenOutboundIP(ipAddr.IP) {
-						return nil, fmt.Errorf("%w: 目标域名解析到了受保护的内部地址 (%s)", ErrValidation, ipAddr.IP.String())
-					}
-				}
-				if len(ips) == 0 {
-					return nil, fmt.Errorf("无法解析目标主机 %s", host)
-				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
-			},
-			TLSHandshakeTimeout:   6 * time.Second,
-			ResponseHeaderTimeout: timeout,
-		},
-	}
+	return cli
 }
 
 func newWebhookHTTPClient(timeout time.Duration) *http.Client {

@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"jumai/internal/model"
@@ -119,11 +118,11 @@ func isArchiveSelfOrDescendant(candidatePath, scanRoot, archiveBase, archiveSett
 }
 
 type cleanupProtectionSet struct {
-	dbPath             string
-	mountedRoots       map[string]bool
-	boundFiles         map[string]bool
+	dbPath              string
+	mountedRoots        map[string]bool
+	boundFiles          map[string]bool
 	activeDownloadPaths map[string]bool
-	downloadRootDirs   map[string]bool
+	downloadRootDirs    map[string]bool
 }
 
 func (p cleanupProtectionSet) isProtectedDir(cleanDir, scanRoot string) bool {
@@ -241,10 +240,10 @@ type cleanupDirNode struct {
 	children         []*cleanupDirNode
 
 	// Computed during bottom-up evaluation
-	hasVideo     bool
-	keptSubdirs  int
-	action       model.FolderCleanupActionType
-	targetPath   string
+	hasVideo    bool
+	keptSubdirs int
+	action      model.FolderCleanupActionType
+	targetPath  string
 }
 
 func appendSampleFile(samples []string, relOrName string) []string {
@@ -550,7 +549,7 @@ func moveOrMergeDirectoryToArchive(srcDir, dstDir string) error {
 		removeOSJunkFilesInDir(cleanSrc)
 		if err := os.Rename(cleanSrc, cleanDst); err == nil {
 			return nil
-		} else if errors.Is(err, syscall.EXDEV) {
+		} else if isCrossDeviceErr(err) {
 			if cErr := copyDirectoryRecursive(cleanSrc, cleanDst); cErr != nil {
 				return cErr
 			}

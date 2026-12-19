@@ -72,12 +72,10 @@ const DEFAULT_METADATA_CONFIG: MetadataConfig = {
   cacheMaxSizeMb: 512,
 };
 
+import { formatBytes as _formatBytes } from '@/lib/format';
+
 function formatBytes(bytes: number | undefined): string {
-  const b = Math.max(0, Number(bytes ?? 0));
-  if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(2)} GB`;
-  if (b >= 1024 ** 2) return `${(b / 1024 ** 2).toFixed(2)} MB`;
-  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
-  return `${b} B`;
+  return _formatBytes(bytes, { zeroLabel: '0 B', mbDecimals: 2 });
 }
 
 export function MetadataSettingsPanel({

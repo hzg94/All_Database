@@ -26,12 +26,14 @@ import (
 )
 
 type SQLiteStore struct {
-	mu   sync.Mutex
-	path string
-	db   *C.sqlite3
+	mu          sync.Mutex
+	path        string
+	db          *C.sqlite3
+	cachedRows  map[RowKey]KVRow
+	cacheLoaded bool
 }
 
-// Open initializes a native SQLite3 database with WAL journaling and normalized entity tables.
+// Open initializes a native SQLite3 database with WAL journaling and kv_records table.
 func Open(dataDir string) (Store, error) {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, err
@@ -56,7 +58,11 @@ func Open(dataDir string) (Store, error) {
 		return nil, fmt.Errorf("open sqlite %s: %s", dbPath, errMsg)
 	}
 
-	s := &SQLiteStore{path: dbPath, db: db}
+	s := &SQLiteStore{
+		path:       dbPath,
+		db:         db,
+		cachedRows: make(map[RowKey]KVRow),
+	}
 	if err := s.initSchema(); err != nil {
 		_ = s.Close()
 		return nil, err
@@ -120,8 +126,7 @@ CREATE INDEX IF NOT EXISTS idx_kv_bucket_ord ON kv_records(bucket, ord);
 		return err
 	}
 
-	// Check if workspace has been seeded
-	exists, err := s.hasBucket("meta")
+	exists, err := s.hasBucket(BucketMeta)
 	if err != nil {
 		return err
 	}
@@ -130,8 +135,43 @@ CREATE INDEX IF NOT EXISTS idx_kv_bucket_ord ON kv_records(bucket, ord);
 			Workspace: DefaultWorkspaceSnapshot(),
 			Accounts:  []model.UserAccount{},
 		}
-		return s.saveUnlocked(initial)
+		if err := s.saveBucketsUnlocked(initial, nil); err != nil {
+			return err
+		}
+		s.cacheLoaded = true
+		return nil
 	}
+	return nil
+}
+
+func (s *SQLiteStore) loadCacheUnlocked() error {
+	if s.db == nil {
+		return ErrStoreClosed
+	}
+	cSQL := C.CString("SELECT bucket, id, ord, data FROM kv_records;")
+	defer C.free(unsafe.Pointer(cSQL))
+
+	var stmt *C.sqlite3_stmt
+	if C.sqlite3_prepare_v2(s.db, cSQL, -1, &stmt, nil) != C.SQLITE_OK {
+		return errors.New(C.GoString(C.sqlite3_errmsg(s.db)))
+	}
+	defer C.sqlite3_finalize(stmt)
+
+	cache := make(map[RowKey]KVRow)
+	for C.sqlite3_step(stmt) == C.SQLITE_ROW {
+		bucket := C.GoString((*C.char)(unsafe.Pointer(C.sqlite3_column_text(stmt, 0))))
+		id := C.GoString((*C.char)(unsafe.Pointer(C.sqlite3_column_text(stmt, 1))))
+		ord := int(C.sqlite3_column_int(stmt, 2))
+		raw := C.GoString((*C.char)(unsafe.Pointer(C.sqlite3_column_text(stmt, 3))))
+		cache[RowKey{Bucket: bucket, ID: id}] = KVRow{
+			Bucket: bucket,
+			ID:     id,
+			Ord:    ord,
+			Data:   raw,
+		}
+	}
+	s.cachedRows = cache
+	s.cacheLoaded = true
 	return nil
 }
 
@@ -166,7 +206,7 @@ func (s *SQLiteStore) Load() (model.FullDatabaseState, error) {
 		return model.FullDatabaseState{}, ErrStoreClosed
 	}
 
-	cSQL := C.CString("SELECT bucket, data FROM kv_records ORDER BY bucket, ord ASC;")
+	cSQL := C.CString("SELECT bucket, id, ord, data FROM kv_records ORDER BY bucket, ord ASC;")
 	defer C.free(unsafe.Pointer(cSQL))
 
 	var stmt *C.sqlite3_stmt
@@ -194,81 +234,92 @@ func (s *SQLiteStore) Load() (model.FullDatabaseState, error) {
 		Accounts: []model.UserAccount{},
 	}
 
+	loadedCache := make(map[RowKey]KVRow)
+
 	for C.sqlite3_step(stmt) == C.SQLITE_ROW {
 		bucket := C.GoString((*C.char)(unsafe.Pointer(C.sqlite3_column_text(stmt, 0))))
-		raw := C.GoString((*C.char)(unsafe.Pointer(C.sqlite3_column_text(stmt, 1))))
+		id := C.GoString((*C.char)(unsafe.Pointer(C.sqlite3_column_text(stmt, 1))))
+		ord := int(C.sqlite3_column_int(stmt, 2))
+		raw := C.GoString((*C.char)(unsafe.Pointer(C.sqlite3_column_text(stmt, 3))))
 		data := []byte(raw)
 
+		loadedCache[RowKey{Bucket: bucket, ID: id}] = KVRow{
+			Bucket: bucket,
+			ID:     id,
+			Ord:    ord,
+			Data:   raw,
+		}
+
 		switch bucket {
-		case "series":
+		case BucketSeries:
 			var item model.Series
 			if json.Unmarshal(data, &item) == nil {
 				state.Workspace.Series = append(state.Workspace.Series, item)
 			}
-		case "quality_profiles":
+		case BucketQualityProfiles:
 			var item model.QualityProfile
 			if json.Unmarshal(data, &item) == nil {
 				state.Workspace.QualityProfiles = append(state.Workspace.QualityProfiles, item)
 			}
-		case "indexers":
+		case BucketIndexers:
 			var item model.Indexer
 			if json.Unmarshal(data, &item) == nil {
 				state.Workspace.Indexers = append(state.Workspace.Indexers, item)
 			}
-		case "download_clients":
+		case BucketDownloadClients:
 			var item model.DownloadClient
 			if json.Unmarshal(data, &item) == nil {
 				state.Workspace.DownloadClients = append(state.Workspace.DownloadClients, item)
 			}
-		case "root_folders":
+		case BucketRootFolders:
 			var item model.RootFolder
 			if json.Unmarshal(data, &item) == nil {
 				state.Workspace.RootFolders = append(state.Workspace.RootFolders, item)
 			}
-		case "queue":
+		case BucketQueue:
 			var item model.QueueItem
 			if json.Unmarshal(data, &item) == nil {
 				state.Workspace.Queue = append(state.Workspace.Queue, item)
 			}
-		case "history":
+		case BucketHistory:
 			var item model.HistoryRecord
 			if json.Unmarshal(data, &item) == nil {
 				state.Workspace.History = append(state.Workspace.History, item)
 			}
-		case "blocklist":
+		case BucketBlocklist:
 			var item model.BlocklistItem
 			if json.Unmarshal(data, &item) == nil {
 				state.Workspace.Blocklist = append(state.Workspace.Blocklist, item)
 			}
-		case "catalog":
+		case BucketCatalog:
 			var item model.CatalogSeriesItem
 			if json.Unmarshal(data, &item) == nil {
 				state.Workspace.Catalog = append(state.Workspace.Catalog, item)
 			}
-		case "notifications":
+		case BucketNotifications:
 			var item model.NotificationItem
 			if json.Unmarshal(data, &item) == nil {
 				state.Workspace.Notifications = append(state.Workspace.Notifications, item)
 			}
-		case "scheduled_tasks":
+		case BucketScheduledTasks:
 			var item model.ScheduledTaskInfo
 			if json.Unmarshal(data, &item) == nil {
 				state.Workspace.ScheduledTasks = append(state.Workspace.ScheduledTasks, item)
 			}
-		case "naming":
+		case BucketNaming:
 			_ = json.Unmarshal(data, &state.Workspace.Naming)
-		case "automation":
+		case BucketAutomation:
 			_ = json.Unmarshal(data, &state.Workspace.Automation)
-		case "metadata":
+		case BucketMetadata:
 			_ = json.Unmarshal(data, &state.Workspace.Metadata)
 			state.Workspace.Metadata = NormalizeMetadataConfig(state.Workspace.Metadata)
-		case "ai":
+		case BucketAI:
 			_ = json.Unmarshal(data, &state.Workspace.AI)
 			state.Workspace.AI = NormalizeAIConfig(state.Workspace.AI)
-		case "rss_sync":
+		case BucketRssSync:
 			_ = json.Unmarshal(data, &state.Workspace.RssSync)
 			state.Workspace.RssSync.SeenItemsCount = len(state.Workspace.RssSync.SeenItems)
-		case "accounts":
+		case BucketAccounts:
 			var item model.UserAccount
 			if json.Unmarshal(data, &item) == nil {
 				state.Accounts = append(state.Accounts, item)
@@ -276,19 +327,45 @@ func (s *SQLiteStore) Load() (model.FullDatabaseState, error) {
 		}
 	}
 
+	s.cachedRows = loadedCache
+	s.cacheLoaded = true
 	return state, nil
 }
 
 func (s *SQLiteStore) Save(state model.FullDatabaseState) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.saveUnlocked(state)
+	return s.saveBucketsUnlocked(state, nil)
 }
 
-func (s *SQLiteStore) saveUnlocked(state model.FullDatabaseState) error {
+func (s *SQLiteStore) SaveBuckets(state model.FullDatabaseState, buckets ...string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveBucketsUnlocked(state, buckets)
+}
+
+func (s *SQLiteStore) saveBucketsUnlocked(state model.FullDatabaseState, buckets []string) error {
 	if s.db == nil {
 		return ErrStoreClosed
 	}
+	if !s.cacheLoaded {
+		if err := s.loadCacheUnlocked(); err != nil {
+			return err
+		}
+	}
+	if s.cachedRows == nil {
+		s.cachedRows = make(map[RowKey]KVRow)
+	}
+
+	nextRows, scope, err := EncodeBuckets(state, buckets)
+	if err != nil {
+		return err
+	}
+	upserts, deletes := PlanDiff(s.cachedRows, nextRows, scope)
+	if len(upserts) == 0 && len(deletes) == 0 {
+		return nil
+	}
+
 	if err := s.execSQL("BEGIN IMMEDIATE TRANSACTION;"); err != nil {
 		return err
 	}
@@ -299,124 +376,81 @@ func (s *SQLiteStore) saveUnlocked(state model.FullDatabaseState) error {
 		}
 	}()
 
-	if err := s.execSQL("DELETE FROM kv_records;"); err != nil {
-		return err
-	}
+	if len(upserts) > 0 {
+		cUpsertSQL := C.CString("INSERT INTO kv_records (bucket, id, ord, data) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(bucket, id) DO UPDATE SET ord = excluded.ord, data = excluded.data;")
+		defer C.free(unsafe.Pointer(cUpsertSQL))
 
-	cSQL := C.CString("INSERT INTO kv_records (bucket, id, ord, data) VALUES (?1, ?2, ?3, ?4);")
-	defer C.free(unsafe.Pointer(cSQL))
-
-	var stmt *C.sqlite3_stmt
-	if C.sqlite3_prepare_v2(s.db, cSQL, -1, &stmt, nil) != C.SQLITE_OK {
-		return errors.New(C.GoString(C.sqlite3_errmsg(s.db)))
-	}
-	defer C.sqlite3_finalize(stmt)
-
-	insertRow := func(bucket, id string, ord int, v any) error {
-		raw, err := json.Marshal(v)
-		if err != nil {
-			return err
-		}
-		C.sqlite3_reset(stmt)
-		C.sqlite3_clear_bindings(stmt)
-
-		cBucket := C.CString(bucket)
-		cID := C.CString(id)
-		cData := C.CString(string(raw))
-		defer func() {
-			C.free(unsafe.Pointer(cBucket))
-			C.free(unsafe.Pointer(cID))
-			C.free(unsafe.Pointer(cData))
-		}()
-
-		C.jumai_bind_text(stmt, 1, cBucket, C.int(len(bucket)))
-		C.jumai_bind_text(stmt, 2, cID, C.int(len(id)))
-		C.sqlite3_bind_int(stmt, 3, C.int(ord))
-		C.jumai_bind_text(stmt, 4, cData, C.int(len(raw)))
-
-		if rc := C.sqlite3_step(stmt); rc != C.SQLITE_DONE {
+		var upsertStmt *C.sqlite3_stmt
+		if C.sqlite3_prepare_v2(s.db, cUpsertSQL, -1, &upsertStmt, nil) != C.SQLITE_OK {
 			return errors.New(C.GoString(C.sqlite3_errmsg(s.db)))
 		}
-		return nil
+		defer C.sqlite3_finalize(upsertStmt)
+
+		execUpsert := func(row KVRow) error {
+			C.sqlite3_reset(upsertStmt)
+			C.sqlite3_clear_bindings(upsertStmt)
+
+			cBucket := C.CString(row.Bucket)
+			cID := C.CString(row.ID)
+			cData := C.CString(row.Data)
+			defer func() {
+				C.free(unsafe.Pointer(cBucket))
+				C.free(unsafe.Pointer(cID))
+				C.free(unsafe.Pointer(cData))
+			}()
+
+			C.jumai_bind_text(upsertStmt, 1, cBucket, C.int(len(row.Bucket)))
+			C.jumai_bind_text(upsertStmt, 2, cID, C.int(len(row.ID)))
+			C.sqlite3_bind_int(upsertStmt, 3, C.int(row.Ord))
+			C.jumai_bind_text(upsertStmt, 4, cData, C.int(len(row.Data)))
+
+			if rc := C.sqlite3_step(upsertStmt); rc != C.SQLITE_DONE {
+				return errors.New(C.GoString(C.sqlite3_errmsg(s.db)))
+			}
+			return nil
+		}
+
+		for _, row := range upserts {
+			if err := execUpsert(row); err != nil {
+				return err
+			}
+		}
 	}
 
-	if err := insertRow("meta", "schema_v1", 0, map[string]any{"version": 1}); err != nil {
-		return err
-	}
-	if err := insertRow("naming", "default", 0, state.Workspace.Naming); err != nil {
-		return err
-	}
-	if err := insertRow("automation", "default", 0, state.Workspace.Automation); err != nil {
-		return err
-	}
-	if err := insertRow("metadata", "default", 0, NormalizeMetadataConfig(state.Workspace.Metadata)); err != nil {
-		return err
-	}
-	if err := insertRow("ai", "default", 0, NormalizeAIConfig(state.Workspace.AI)); err != nil {
-		return err
-	}
-	if err := insertRow("rss_sync", "default", 0, state.Workspace.RssSync); err != nil {
-		return err
-	}
+	if len(deletes) > 0 {
+		cDeleteSQL := C.CString("DELETE FROM kv_records WHERE bucket = ?1 AND id = ?2;")
+		defer C.free(unsafe.Pointer(cDeleteSQL))
 
-	for i, item := range state.Workspace.Series {
-		if err := insertRow("series", item.ID, i, item); err != nil {
-			return err
+		var deleteStmt *C.sqlite3_stmt
+		if C.sqlite3_prepare_v2(s.db, cDeleteSQL, -1, &deleteStmt, nil) != C.SQLITE_OK {
+			return errors.New(C.GoString(C.sqlite3_errmsg(s.db)))
 		}
-	}
-	for i, item := range state.Workspace.QualityProfiles {
-		if err := insertRow("quality_profiles", item.ID, i, item); err != nil {
-			return err
+		defer C.sqlite3_finalize(deleteStmt)
+
+		execDelete := func(k RowKey) error {
+			C.sqlite3_reset(deleteStmt)
+			C.sqlite3_clear_bindings(deleteStmt)
+
+			cBucket := C.CString(k.Bucket)
+			cID := C.CString(k.ID)
+			defer func() {
+				C.free(unsafe.Pointer(cBucket))
+				C.free(unsafe.Pointer(cID))
+			}()
+
+			C.jumai_bind_text(deleteStmt, 1, cBucket, C.int(len(k.Bucket)))
+			C.jumai_bind_text(deleteStmt, 2, cID, C.int(len(k.ID)))
+
+			if rc := C.sqlite3_step(deleteStmt); rc != C.SQLITE_DONE {
+				return errors.New(C.GoString(C.sqlite3_errmsg(s.db)))
+			}
+			return nil
 		}
-	}
-	for i, item := range state.Workspace.Indexers {
-		if err := insertRow("indexers", item.ID, i, item); err != nil {
-			return err
-		}
-	}
-	for i, item := range state.Workspace.DownloadClients {
-		if err := insertRow("download_clients", item.ID, i, item); err != nil {
-			return err
-		}
-	}
-	for i, item := range state.Workspace.RootFolders {
-		if err := insertRow("root_folders", item.ID, i, item); err != nil {
-			return err
-		}
-	}
-	for i, item := range state.Workspace.Queue {
-		if err := insertRow("queue", item.ID, i, item); err != nil {
-			return err
-		}
-	}
-	for i, item := range state.Workspace.History {
-		if err := insertRow("history", item.ID, i, item); err != nil {
-			return err
-		}
-	}
-	for i, item := range state.Workspace.Blocklist {
-		if err := insertRow("blocklist", item.ID, i, item); err != nil {
-			return err
-		}
-	}
-	for i, item := range state.Workspace.Catalog {
-		if err := insertRow("catalog", item.CatalogID, i, item); err != nil {
-			return err
-		}
-	}
-	for i, item := range state.Workspace.Notifications {
-		if err := insertRow("notifications", item.ID, i, item); err != nil {
-			return err
-		}
-	}
-	for i, item := range state.Workspace.ScheduledTasks {
-		if err := insertRow("scheduled_tasks", item.ID, i, item); err != nil {
-			return err
-		}
-	}
-	for i, item := range state.Accounts {
-		if err := insertRow("accounts", item.Profile.ID, i, item); err != nil {
-			return err
+
+		for _, k := range deletes {
+			if err := execDelete(k); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -424,5 +458,6 @@ func (s *SQLiteStore) saveUnlocked(state model.FullDatabaseState) error {
 		return err
 	}
 	committed = true
+	ApplyDiffToCache(s.cachedRows, upserts, deletes)
 	return nil
 }

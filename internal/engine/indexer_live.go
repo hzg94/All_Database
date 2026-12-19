@@ -126,11 +126,11 @@ var legacyFakeNotificationIDs = map[string]bool{
 }
 
 var legacyFakeTaskResults = map[string]bool{
-	"已扫描 3 个在线索引器，队列正常":  true,
-	"全部入库分集命名符合当前模板规范":   true,
+	"已扫描 3 个在线索引器，队列正常":   true,
+	"全部入库分集命名符合当前模板规范":    true,
 	"已校验 6 部剧集与 3 个存储根目录": true,
-	"发现 1 项索引器警告":       true,
-	"自动重命名巡检已就绪":       true,
+	"发现 1 项索引器警告":         true,
+	"自动重命名巡检已就绪":          true,
 }
 
 func cleanLegacySeedWorkspaceData(ws *model.WorkspaceSnapshot) bool {

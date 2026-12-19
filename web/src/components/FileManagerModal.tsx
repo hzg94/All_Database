@@ -57,109 +57,20 @@ import {
 import { FolderCleanupModal } from './FolderCleanupModal';
 import { GlassSelect } from './GlassSelect';
 
-export type FileManagerMode = 'manage' | 'pick';
+import { formatCapacityGB as formatCapacity, formatFileSize } from '@/lib/format';
+import {
+  BIND_MODES,
+  computePathDepth,
+  type ActivePane,
+  type ClipboardState,
+  type EditableBindRow,
+  type EntryFilterTab,
+  type FileManagerMode,
+  type FileManagerModalProps,
+  type ViewLayoutMode,
+} from './file-manager/types';
 
-export interface FileManagerModalProps {
-  mode?: FileManagerMode;
-  rootFolders: RootFolder[];
-  series?: Series[];
-  naming?: MediaNamingConfig;
-  initialPath?: string;
-  allowSelectExisting?: boolean;
-  selectPathOnly?: boolean;
-  isAdmin?: boolean;
-  canEdit?: boolean;
-  onClose: () => void;
-  onAddRootFolder: (payload: {
-    path: string;
-    totalSpaceGB?: number;
-    createIfMissing?: boolean;
-  }) => Promise<RootFolder | void>;
-  onDeleteRootFolder?: (id: string) => Promise<void>;
-  onSelectPath?: (path: string) => void;
-  onOpenAIScanPath?: (path: string) => void;
-  onBootstrapUpdated?: (bootstrap: BootstrapPayload) => void;
-  onNotify?: (message: string) => void;
-}
-
-type EntryFilterTab = 'all' | 'dirs' | 'media';
-type ViewLayoutMode = 'list' | 'grid';
-type ActivePane = 'explorer' | 'bind';
-
-interface ClipboardState {
-  mode: 'copy' | 'move';
-  paths: string[];
-  sourceDir: string;
-}
-
-interface EditableBindRow {
-  filePath: string;
-  fileName: string;
-  sizeGB: number;
-  selected: boolean;
-  seriesId: string;
-  seasonNumber: number;
-  episodeNumber: number;
-  episodeId: string;
-  quality: QualityTier;
-  releaseGroup: string;
-  matchConfidence: string;
-  alreadyBoundTo?: string;
-  targetPreviewPath?: string;
-}
-
-const BIND_MODES: ReadonlyArray<{
-  id: ManualBindMode;
-  label: string;
-  desc: string;
-}> = [
-  {
-    id: 'hardlink',
-    label: '硬链接整理',
-    desc: '零双倍空间占用，按剧脉命名模板硬链接归档至媒体库目录（推荐 PT 保种）',
-  },
-  {
-    id: 'inplace',
-    label: '原位直连',
-    desc: '不移动或改名磁盘原文件，直接将该绝对路径关联至对应剧集分集',
-  },
-  {
-    id: 'move',
-    label: '移动并重命名',
-    desc: '将原文件直接迁移并重命名到剧集标准季目录中',
-  },
-  {
-    id: 'copy',
-    label: '复制并重命名',
-    desc: '保留源文件副本，复制一份规范命名的媒体文件至剧集目录',
-  },
-];
-
-function formatCapacity(gb: number): string {
-  if (gb >= 1000) {
-    return `${(gb / 1000).toFixed(2)} TB`;
-  }
-  return `${gb.toFixed(1)} GB`;
-}
-
-function formatFileSize(bytes?: number): string {
-  if (!bytes || bytes <= 0) return '—';
-  if (bytes >= 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  }
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  if (bytes >= 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  return `${bytes} B`;
-}
-
-function computePathDepth(p: string): number {
-  if (!p || p === '/') return 0;
-  return p.split('/').filter(Boolean).length;
-}
+export type { FileManagerMode, FileManagerModalProps };
 
 export function FileManagerModal({
   mode = 'manage',

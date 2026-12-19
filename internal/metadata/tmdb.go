@@ -835,21 +835,21 @@ func (p *Provider) fetchTMDBMovieDetail(ctx context.Context, client *http.Client
 	params.Set("append_to_response", "external_ids,credits")
 
 	var detail struct {
-		ID                  int     `json:"id"`
-		ImdbID              string  `json:"imdb_id"`
-		Title               string  `json:"title"`
-		OriginalTitle       string  `json:"original_title"`
-		Overview            string  `json:"overview"`
-		Status              string  `json:"status"`
-		ReleaseDate         string  `json:"release_date"`
-		Runtime             int     `json:"runtime"`
-		PosterPath          string  `json:"poster_path"`
-		BackdropPath        string  `json:"backdrop_path"`
-		VoteAverage         float64 `json:"vote_average"`
-		VoteCount           int     `json:"vote_count"`
-		OriginalLanguage    string  `json:"original_language"`
-		OriginCountry       []string `json:"origin_country"`
-		Genres              []struct {
+		ID               int      `json:"id"`
+		ImdbID           string   `json:"imdb_id"`
+		Title            string   `json:"title"`
+		OriginalTitle    string   `json:"original_title"`
+		Overview         string   `json:"overview"`
+		Status           string   `json:"status"`
+		ReleaseDate      string   `json:"release_date"`
+		Runtime          int      `json:"runtime"`
+		PosterPath       string   `json:"poster_path"`
+		BackdropPath     string   `json:"backdrop_path"`
+		VoteAverage      float64  `json:"vote_average"`
+		VoteCount        int      `json:"vote_count"`
+		OriginalLanguage string   `json:"original_language"`
+		OriginCountry    []string `json:"origin_country"`
+		Genres           []struct {
 			ID   int    `json:"id"`
 			Name string `json:"name"`
 		} `json:"genres"`

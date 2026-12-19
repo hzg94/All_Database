@@ -413,14 +413,14 @@ func TestAutoRenameAPIEndpoints(t *testing.T) {
 
 	recAdd := doReq(t, srv, http.MethodPost, "/api/v3/series", setupData.Token, "", map[string]any{
 		"catalogItem": map[string]any{
-			"id":               "cat-rename-api",
-			"title":            "星河观测站",
-			"originalTitle":    "Starlight Observatory",
-			"year":             2026,
-			"network":          "Bilibili",
-			"status":           "continuing",
-			"seriesType":       "standard",
-			"seasonsCount":     1,
+			"id":                "cat-rename-api",
+			"title":             "星河观测站",
+			"originalTitle":     "Starlight Observatory",
+			"year":              2026,
+			"network":           "Bilibili",
+			"status":            "continuing",
+			"seriesType":        "standard",
+			"seasonsCount":      1,
 			"episodesPerSeason": 3,
 		},
 		"qualityProfileId": boot.Workspace.QualityProfiles[0].ID,
@@ -952,4 +952,3 @@ func TestBootstrapSlicesNeverSerializeAsNull(t *testing.T) {
 	firstSeason := seasons[0].(map[string]any)
 	assertJSONArrayField(firstSeason, "episodes")
 }
-

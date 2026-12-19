@@ -203,7 +203,7 @@ func TestAIScanPathsPreviewAndAutoImport(t *testing.T) {
 			_ = json.NewEncoder(rec).Encode(map[string]any{
 				"id": 209867, "name": "葬送的芙莉莲", "original_name": "葬送のフリーレン",
 				"first_air_date": "2023-09-29", "status": "Returning Series",
-				"genres": []map[string]any{{"id": 16, "name": "动画"}},
+				"genres":  []map[string]any{{"id": 16, "name": "动画"}},
 				"seasons": []map[string]any{{"season_number": 1, "name": "第 1 季", "episode_count": 2}},
 			})
 		case "/tv/209867/season/1":

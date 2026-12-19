@@ -16,3 +16,10 @@ type Store interface {
 	Path() string
 	Close() error
 }
+
+// BucketStore is an optional Store capability that persists only the specified logical buckets
+// using row-level diff/upsert semantics to avoid full-table rewrites.
+type BucketStore interface {
+	Store
+	SaveBuckets(state model.FullDatabaseState, buckets ...string) error
+}

@@ -102,7 +102,6 @@ func titlesMatch(a, b model.CatalogSeriesItem) bool {
 	return false
 }
 
-
 // MergeMetadataItems fuses a TMDB item and a Douban item into a single enriched hybrid item.
 func MergeMetadataItems(tmdbItem, doubanItem model.CatalogSeriesItem, preferSource model.MetadataSource) model.CatalogSeriesItem {
 	base := tmdbItem
