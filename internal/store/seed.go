@@ -20,23 +20,37 @@ func DefaultMetadataConfig() model.MetadataConfig {
 	if tmdbKey == "" {
 		tmdbKey = strings.TrimSpace(os.Getenv("TMDB_BEARER_TOKEN"))
 	}
+	omdbKey := strings.TrimSpace(os.Getenv("OMDB_API_KEY"))
+	bgmToken := strings.TrimSpace(os.Getenv("BANGUMI_ACCESS_TOKEN"))
 	return model.MetadataConfig{
-		TmdbEnabled:       true,
-		TmdbAPIKey:        tmdbKey,
-		TmdbBaseURL:       "https://api.themoviedb.org/3",
-		TmdbImageBaseURL:  "https://image.tmdb.org/t/p/w500",
-		TmdbLanguage:      "zh-CN",
-		DoubanEnabled:     true,
-		DoubanBaseURL:     "https://movie.douban.com",
-		DoubanMobileURL:   "https://m.douban.com/rexxar/api/v2",
-		DoubanCookie:      strings.TrimSpace(os.Getenv("DOUBAN_COOKIE")),
-		PreferSource:      model.MetadataSourceHybrid,
-		EnableImageProxy:  true,
-		HttpProxy:         strings.TrimSpace(os.Getenv("JUMAI_METADATA_PROXY")),
-		CacheEnabled:      BoolPtr(true),
-		CacheTTLHours:     24,
-		ImageCacheTTLDays: 7,
-		CacheMaxSizeMB:    512,
+		TmdbEnabled:          true,
+		TmdbAPIKey:           tmdbKey,
+		TmdbBaseURL:          "https://api.themoviedb.org/3",
+		TmdbImageBaseURL:     "https://image.tmdb.org/t/p/w500",
+		TmdbLanguage:         "zh-CN",
+		DoubanEnabled:        true,
+		DoubanBaseURL:        "https://movie.douban.com",
+		DoubanMobileURL:      "https://m.douban.com/rexxar/api/v2",
+		DoubanCookie:         strings.TrimSpace(os.Getenv("DOUBAN_COOKIE")),
+		OmdbEnabled:          omdbKey != "",
+		OmdbAPIKey:           omdbKey,
+		OmdbBaseURL:          "https://www.omdbapi.com",
+		BangumiEnabled:       true,
+		BangumiAccessToken:   bgmToken,
+		BangumiBaseURL:       "https://api.bgm.tv",
+		AniListEnabled:       true,
+		AniListBaseURL:       "https://graphql.anilist.co",
+		MangaDexEnabled:      true,
+		MangaDexBaseURL:      "https://api.mangadex.org",
+		MangaDexCoverBaseURL: "https://uploads.mangadex.org",
+		PreferSource:         model.MetadataSourceHybrid,
+		PreferMangaSource:    model.MetadataSourceHybrid,
+		EnableImageProxy:     true,
+		HttpProxy:            strings.TrimSpace(os.Getenv("JUMAI_METADATA_PROXY")),
+		CacheEnabled:         BoolPtr(true),
+		CacheTTLHours:        24,
+		ImageCacheTTLDays:    7,
+		CacheMaxSizeMB:       512,
 	}
 }
 
@@ -47,6 +61,15 @@ func NormalizeMetadataConfig(cfg model.MetadataConfig) model.MetadataConfig {
 		cfg.TmdbEnabled = true
 		cfg.DoubanEnabled = true
 		cfg.EnableImageProxy = true
+	}
+	// Migrate legacy snapshots created before manga providers existed
+	if cfg.BangumiBaseURL == "" && cfg.AniListBaseURL == "" && cfg.MangaDexBaseURL == "" {
+		cfg.BangumiEnabled = true
+		cfg.AniListEnabled = true
+		cfg.MangaDexEnabled = true
+	}
+	if cfg.OmdbBaseURL == "" && (strings.TrimSpace(cfg.OmdbAPIKey) != "" || def.OmdbAPIKey != "") {
+		cfg.OmdbEnabled = true
 	}
 	if strings.TrimSpace(cfg.TmdbBaseURL) == "" {
 		cfg.TmdbBaseURL = def.TmdbBaseURL
@@ -63,14 +86,40 @@ func NormalizeMetadataConfig(cfg model.MetadataConfig) model.MetadataConfig {
 	if strings.TrimSpace(cfg.DoubanMobileURL) == "" {
 		cfg.DoubanMobileURL = def.DoubanMobileURL
 	}
+	if strings.TrimSpace(cfg.OmdbBaseURL) == "" {
+		cfg.OmdbBaseURL = def.OmdbBaseURL
+	}
+	if strings.TrimSpace(cfg.BangumiBaseURL) == "" {
+		cfg.BangumiBaseURL = def.BangumiBaseURL
+	}
+	if strings.TrimSpace(cfg.AniListBaseURL) == "" {
+		cfg.AniListBaseURL = def.AniListBaseURL
+	}
+	if strings.TrimSpace(cfg.MangaDexBaseURL) == "" {
+		cfg.MangaDexBaseURL = def.MangaDexBaseURL
+	}
+	if strings.TrimSpace(cfg.MangaDexCoverBaseURL) == "" {
+		cfg.MangaDexCoverBaseURL = def.MangaDexCoverBaseURL
+	}
 	if cfg.PreferSource == "" {
 		cfg.PreferSource = model.MetadataSourceHybrid
+	}
+	switch cfg.PreferMangaSource {
+	case model.MetadataSourceHybrid, model.MetadataSourceBangumi, model.MetadataSourceAniList, model.MetadataSourceMangaDex:
+	default:
+		cfg.PreferMangaSource = model.MetadataSourceHybrid
 	}
 	if strings.TrimSpace(cfg.TmdbAPIKey) == "" && def.TmdbAPIKey != "" {
 		cfg.TmdbAPIKey = def.TmdbAPIKey
 	}
 	if strings.TrimSpace(cfg.DoubanCookie) == "" && def.DoubanCookie != "" {
 		cfg.DoubanCookie = def.DoubanCookie
+	}
+	if strings.TrimSpace(cfg.OmdbAPIKey) == "" && def.OmdbAPIKey != "" {
+		cfg.OmdbAPIKey = def.OmdbAPIKey
+	}
+	if strings.TrimSpace(cfg.BangumiAccessToken) == "" && def.BangumiAccessToken != "" {
+		cfg.BangumiAccessToken = def.BangumiAccessToken
 	}
 	if strings.TrimSpace(cfg.HttpProxy) == "" && def.HttpProxy != "" {
 		cfg.HttpProxy = def.HttpProxy
@@ -261,6 +310,10 @@ func DefaultWorkspaceSnapshot() model.WorkspaceSnapshot {
 			AnimeEpisodeFormat:       model.DefaultEpisodeFormat,
 			DailyEpisodeFormat:       model.DefaultEpisodeFormat,
 			SeasonFolderFormat:       model.DefaultSeasonFolderFormat,
+			MovieFolderFormat:        model.DefaultMovieFolderFormat,
+			MovieFileFormat:          model.DefaultMovieFileFormat,
+			MangaFolderFormat:        model.DefaultMangaFolderFormat,
+			MangaChapterFormat:       model.DefaultMangaChapterFormat,
 			ReplaceIllegalCharacters: true,
 			CreateEmptySeriesFolders: true,
 			AutoCleanFolders:         false,

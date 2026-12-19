@@ -30,16 +30,23 @@ func (s *Service) TrendingMetadata(ctx context.Context, source, mediaType, tag s
 	return s.meta.Trending(ctx, cfg, source, mediaType, tag)
 }
 
-func (s *Service) GetMetadataDetail(ctx context.Context, source, mediaType string, tmdbID int, doubanID string) (model.CatalogSeriesItem, error) {
+func (s *Service) GetMetadataDetail(ctx context.Context, source, mediaType string, tmdbID int, doubanID string, bangumiID int, anilistID int, mangadexID string, imdbID string) (model.CatalogSeriesItem, error) {
 	cfg := s.getMetadataConfigSnapshot()
-	if tmdbID <= 0 && strings.TrimSpace(doubanID) == "" {
-		return model.CatalogSeriesItem{}, fmt.Errorf("%w: 请提供有效的 tmdbId 或 doubanId", ErrValidation)
+	cleanDouban := strings.TrimSpace(doubanID)
+	cleanMangaDex := strings.TrimSpace(mangadexID)
+	cleanIMDb := strings.TrimSpace(imdbID)
+	if tmdbID <= 0 && cleanDouban == "" && bangumiID <= 0 && anilistID <= 0 && cleanMangaDex == "" && cleanIMDb == "" {
+		return model.CatalogSeriesItem{}, fmt.Errorf("%w: 请提供有效的外部元数据 ID（tmdbId / doubanId / imdbId / bangumiId / anilistId / mangadexId）", ErrValidation)
 	}
 	seed := model.CatalogSeriesItem{
-		Source:    model.MetadataSource(strings.ToLower(strings.TrimSpace(source))),
-		MediaType: strings.ToLower(strings.TrimSpace(mediaType)),
-		TmdbID:    tmdbID,
-		DoubanID:  strings.TrimSpace(doubanID),
+		Source:     model.MetadataSource(strings.ToLower(strings.TrimSpace(source))),
+		MediaType:  strings.ToLower(strings.TrimSpace(mediaType)),
+		TmdbID:     tmdbID,
+		DoubanID:   cleanDouban,
+		ImdbID:     cleanIMDb,
+		BangumiID:  bangumiID,
+		AniListID:  anilistID,
+		MangaDexID: cleanMangaDex,
 	}
 	item, err := s.meta.HydrateDetail(ctx, cfg, seed)
 	if err != nil {
@@ -153,6 +160,10 @@ func (s *Service) WarmMetadataCache(ctx context.Context, includeStills bool) (mo
 
 	tmdbReady := cfg.TmdbEnabled && strings.TrimSpace(cfg.TmdbAPIKey) != ""
 	doubanReady := cfg.DoubanEnabled
+	omdbReady := cfg.OmdbEnabled && strings.TrimSpace(cfg.OmdbAPIKey) != ""
+	bangumiReady := cfg.BangumiEnabled
+	anilistReady := cfg.AniListEnabled
+	mangadexReady := cfg.MangaDexEnabled
 
 	type warmMetaTarget struct {
 		seed model.CatalogSeriesItem
@@ -170,7 +181,13 @@ func (s *Service) WarmMetadataCache(ctx context.Context, includeStills bool) (mo
 	}
 
 	for _, ser := range seriesSnap {
-		if (ser.TmdbID > 0 && tmdbReady) || (strings.TrimSpace(ser.DoubanID) != "" && doubanReady) {
+		canWarm := (ser.TmdbID > 0 && tmdbReady) ||
+			(strings.TrimSpace(ser.DoubanID) != "" && doubanReady) ||
+			(strings.TrimSpace(ser.ImdbID) != "" && omdbReady) ||
+			(ser.BangumiID > 0 && bangumiReady) ||
+			(ser.AniListID > 0 && anilistReady) ||
+			(strings.TrimSpace(ser.MangaDexID) != "" && mangadexReady)
+		if canWarm {
 			metaTargets = append(metaTargets, warmMetaTarget{
 				seed: model.CatalogSeriesItem{
 					Source:        ser.Source,
@@ -181,6 +198,10 @@ func (s *Service) WarmMetadataCache(ctx context.Context, includeStills bool) (mo
 					TmdbID:        ser.TmdbID,
 					DoubanID:      ser.DoubanID,
 					ImdbID:        ser.ImdbID,
+					BangumiID:     ser.BangumiID,
+					AniListID:     ser.AniListID,
+					MangaDexID:    ser.MangaDexID,
+					MalID:         ser.MalID,
 				},
 			})
 		}
@@ -319,15 +340,26 @@ func (s *Service) UpdateMetadataConfig(cfg model.MetadataConfig) (model.Metadata
 	// Preserve explicitly cleared APIKey/HttpProxy/DoubanCookie if user cleared them
 	normalized.TmdbAPIKey = strings.TrimSpace(cfg.TmdbAPIKey)
 	normalized.DoubanCookie = strings.TrimSpace(cfg.DoubanCookie)
+	normalized.OmdbAPIKey = strings.TrimSpace(cfg.OmdbAPIKey)
+	normalized.BangumiAccessToken = strings.TrimSpace(cfg.BangumiAccessToken)
 	normalized.HttpProxy = strings.TrimSpace(cfg.HttpProxy)
 	normalized.TmdbEnabled = cfg.TmdbEnabled
 	normalized.DoubanEnabled = cfg.DoubanEnabled
+	normalized.OmdbEnabled = cfg.OmdbEnabled
+	normalized.BangumiEnabled = cfg.BangumiEnabled
+	normalized.AniListEnabled = cfg.AniListEnabled
+	normalized.MangaDexEnabled = cfg.MangaDexEnabled
 	normalized.EnableImageProxy = cfg.EnableImageProxy
 
 	switch normalized.PreferSource {
 	case model.MetadataSourceHybrid, model.MetadataSourceTMDB, model.MetadataSourceDouban:
 	default:
 		normalized.PreferSource = model.MetadataSourceHybrid
+	}
+	switch normalized.PreferMangaSource {
+	case model.MetadataSourceHybrid, model.MetadataSourceBangumi, model.MetadataSourceAniList, model.MetadataSourceMangaDex:
+	default:
+		normalized.PreferMangaSource = model.MetadataSourceHybrid
 	}
 
 	if normalized.TmdbEnabled &&
@@ -362,6 +394,66 @@ func (s *Service) UpdateMetadataConfig(cfg model.MetadataConfig) (model.Metadata
 		normalized.DoubanLastCheckedAt = ""
 	}
 
+	if normalized.OmdbEnabled &&
+		normalized.OmdbAPIKey != "" &&
+		prev.OmdbBaseURL == normalized.OmdbBaseURL &&
+		strings.TrimSpace(s.state.Workspace.Metadata.OmdbAPIKey) == normalized.OmdbAPIKey &&
+		prev.HttpProxy == normalized.HttpProxy {
+		normalized.OmdbStatus = s.state.Workspace.Metadata.OmdbStatus
+		normalized.OmdbLatencyMs = s.state.Workspace.Metadata.OmdbLatencyMs
+		normalized.OmdbLastMessage = s.state.Workspace.Metadata.OmdbLastMessage
+		normalized.OmdbLastCheckedAt = s.state.Workspace.Metadata.OmdbLastCheckedAt
+	} else {
+		normalized.OmdbStatus = ""
+		normalized.OmdbLatencyMs = 0
+		normalized.OmdbLastMessage = ""
+		normalized.OmdbLastCheckedAt = ""
+	}
+
+	if normalized.BangumiEnabled &&
+		prev.BangumiBaseURL == normalized.BangumiBaseURL &&
+		strings.TrimSpace(s.state.Workspace.Metadata.BangumiAccessToken) == normalized.BangumiAccessToken &&
+		prev.HttpProxy == normalized.HttpProxy {
+		normalized.BangumiStatus = s.state.Workspace.Metadata.BangumiStatus
+		normalized.BangumiLatencyMs = s.state.Workspace.Metadata.BangumiLatencyMs
+		normalized.BangumiLastMessage = s.state.Workspace.Metadata.BangumiLastMessage
+		normalized.BangumiLastCheckedAt = s.state.Workspace.Metadata.BangumiLastCheckedAt
+	} else {
+		normalized.BangumiStatus = ""
+		normalized.BangumiLatencyMs = 0
+		normalized.BangumiLastMessage = ""
+		normalized.BangumiLastCheckedAt = ""
+	}
+
+	if normalized.AniListEnabled &&
+		prev.AniListBaseURL == normalized.AniListBaseURL &&
+		prev.HttpProxy == normalized.HttpProxy {
+		normalized.AniListStatus = s.state.Workspace.Metadata.AniListStatus
+		normalized.AniListLatencyMs = s.state.Workspace.Metadata.AniListLatencyMs
+		normalized.AniListLastMessage = s.state.Workspace.Metadata.AniListLastMessage
+		normalized.AniListLastCheckedAt = s.state.Workspace.Metadata.AniListLastCheckedAt
+	} else {
+		normalized.AniListStatus = ""
+		normalized.AniListLatencyMs = 0
+		normalized.AniListLastMessage = ""
+		normalized.AniListLastCheckedAt = ""
+	}
+
+	if normalized.MangaDexEnabled &&
+		prev.MangaDexBaseURL == normalized.MangaDexBaseURL &&
+		prev.MangaDexCoverBaseURL == normalized.MangaDexCoverBaseURL &&
+		prev.HttpProxy == normalized.HttpProxy {
+		normalized.MangaDexStatus = s.state.Workspace.Metadata.MangaDexStatus
+		normalized.MangaDexLatencyMs = s.state.Workspace.Metadata.MangaDexLatencyMs
+		normalized.MangaDexLastMessage = s.state.Workspace.Metadata.MangaDexLastMessage
+		normalized.MangaDexLastCheckedAt = s.state.Workspace.Metadata.MangaDexLastCheckedAt
+	} else {
+		normalized.MangaDexStatus = ""
+		normalized.MangaDexLatencyMs = 0
+		normalized.MangaDexLastMessage = ""
+		normalized.MangaDexLastCheckedAt = ""
+	}
+
 	providerChanged := prev.TmdbEnabled != normalized.TmdbEnabled ||
 		prev.TmdbAPIKey != normalized.TmdbAPIKey ||
 		prev.TmdbBaseURL != normalized.TmdbBaseURL ||
@@ -370,7 +462,19 @@ func (s *Service) UpdateMetadataConfig(cfg model.MetadataConfig) (model.Metadata
 		prev.DoubanEnabled != normalized.DoubanEnabled ||
 		prev.DoubanBaseURL != normalized.DoubanBaseURL ||
 		prev.DoubanMobileURL != normalized.DoubanMobileURL ||
-		prev.PreferSource != normalized.PreferSource
+		prev.OmdbEnabled != normalized.OmdbEnabled ||
+		prev.OmdbAPIKey != normalized.OmdbAPIKey ||
+		prev.OmdbBaseURL != normalized.OmdbBaseURL ||
+		prev.BangumiEnabled != normalized.BangumiEnabled ||
+		prev.BangumiAccessToken != normalized.BangumiAccessToken ||
+		prev.BangumiBaseURL != normalized.BangumiBaseURL ||
+		prev.AniListEnabled != normalized.AniListEnabled ||
+		prev.AniListBaseURL != normalized.AniListBaseURL ||
+		prev.MangaDexEnabled != normalized.MangaDexEnabled ||
+		prev.MangaDexBaseURL != normalized.MangaDexBaseURL ||
+		prev.MangaDexCoverBaseURL != normalized.MangaDexCoverBaseURL ||
+		prev.PreferSource != normalized.PreferSource ||
+		prev.PreferMangaSource != normalized.PreferMangaSource
 
 	s.state.Workspace.Metadata = normalized
 	if providerChanged {
@@ -391,6 +495,8 @@ func (s *Service) TestMetadataProvider(ctx context.Context, target string, draft
 	if draft != nil {
 		savedKey := cfg.TmdbAPIKey
 		savedCookie := cfg.DoubanCookie
+		savedOmdbKey := cfg.OmdbAPIKey
+		savedBgmToken := cfg.BangumiAccessToken
 		cfg = store.NormalizeMetadataConfig(*draft)
 		cfg.TmdbAPIKey = strings.TrimSpace(draft.TmdbAPIKey)
 		if cfg.TmdbAPIKey == "" {
@@ -400,53 +506,123 @@ func (s *Service) TestMetadataProvider(ctx context.Context, target string, draft
 		if cfg.DoubanCookie == "" {
 			cfg.DoubanCookie = savedCookie
 		}
+		cfg.OmdbAPIKey = strings.TrimSpace(draft.OmdbAPIKey)
+		if cfg.OmdbAPIKey == "" {
+			cfg.OmdbAPIKey = savedOmdbKey
+		}
+		cfg.BangumiAccessToken = strings.TrimSpace(draft.BangumiAccessToken)
+		if cfg.BangumiAccessToken == "" {
+			cfg.BangumiAccessToken = savedBgmToken
+		}
 		cfg.HttpProxy = strings.TrimSpace(draft.HttpProxy)
 	}
 
 	normTarget := strings.ToLower(strings.TrimSpace(target))
-	var (
-		okT, okD   bool
-		msT, msD   int
-		msgT, msgD string
-		ranT, ranD bool
-	)
+	type probeRes struct {
+		ran bool
+		ok  bool
+		ms  int
+		msg string
+	}
+	var resT, resD, resO, resB, resA, resM probeRes
+
 	switch normTarget {
 	case "tmdb":
-		okT, msT, msgT = s.meta.TestTMDB(ctx, cfg)
-		ranT = true
+		resT.ok, resT.ms, resT.msg = s.meta.TestTMDB(ctx, cfg)
+		resT.ran = true
 	case "douban":
-		okD, msD, msgD = s.meta.TestDouban(ctx, cfg)
-		ranD = true
+		resD.ok, resD.ms, resD.msg = s.meta.TestDouban(ctx, cfg)
+		resD.ran = true
+	case "omdb":
+		resO.ok, resO.ms, resO.msg = s.meta.TestOMDb(ctx, cfg)
+		resO.ran = true
+	case "bangumi":
+		resB.ok, resB.ms, resB.msg = s.meta.TestBangumi(ctx, cfg)
+		resB.ran = true
+	case "anilist":
+		resA.ok, resA.ms, resA.msg = s.meta.TestAniList(ctx, cfg)
+		resA.ran = true
+	case "mangadex":
+		resM.ok, resM.ms, resM.msg = s.meta.TestMangaDex(ctx, cfg)
+		resM.ran = true
 	default:
-		okT, msT, msgT = s.meta.TestTMDB(ctx, cfg)
-		okD, msD, msgD = s.meta.TestDouban(ctx, cfg)
-		ranT, ranD = true, true
+		var wg sync.WaitGroup
+		run := func(dst *probeRes, fn func(context.Context, model.MetadataConfig) (bool, int, string)) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				dst.ok, dst.ms, dst.msg = fn(ctx, cfg)
+				dst.ran = true
+			}()
+		}
+		run(&resT, s.meta.TestTMDB)
+		run(&resD, s.meta.TestDouban)
+		if cfg.OmdbEnabled || strings.TrimSpace(cfg.OmdbAPIKey) != "" {
+			run(&resO, s.meta.TestOMDb)
+		}
+		if cfg.BangumiEnabled {
+			run(&resB, s.meta.TestBangumi)
+		}
+		if cfg.AniListEnabled {
+			run(&resA, s.meta.TestAniList)
+		}
+		if cfg.MangaDexEnabled {
+			run(&resM, s.meta.TestMangaDex)
+		}
+		wg.Wait()
 	}
 
 	nowLabel := FormatLocalTimestamp(time.Now())
+	statusStr := func(ok bool) string {
+		if ok {
+			return "online"
+		}
+		return "offline"
+	}
+
 	s.mu.Lock()
 	cur := store.NormalizeMetadataConfig(s.state.Workspace.Metadata)
 	changed := false
-	if ranT && cur.TmdbBaseURL == cfg.TmdbBaseURL && strings.TrimSpace(cur.TmdbAPIKey) == strings.TrimSpace(cfg.TmdbAPIKey) && cur.HttpProxy == cfg.HttpProxy {
-		st := "offline"
-		if okT {
-			st = "online"
-		}
-		s.state.Workspace.Metadata.TmdbStatus = st
-		s.state.Workspace.Metadata.TmdbLatencyMs = msT
-		s.state.Workspace.Metadata.TmdbLastMessage = msgT
+	if resT.ran && cur.TmdbBaseURL == cfg.TmdbBaseURL && strings.TrimSpace(cur.TmdbAPIKey) == strings.TrimSpace(cfg.TmdbAPIKey) && cur.HttpProxy == cfg.HttpProxy {
+		s.state.Workspace.Metadata.TmdbStatus = statusStr(resT.ok)
+		s.state.Workspace.Metadata.TmdbLatencyMs = resT.ms
+		s.state.Workspace.Metadata.TmdbLastMessage = resT.msg
 		s.state.Workspace.Metadata.TmdbLastCheckedAt = nowLabel
 		changed = true
 	}
-	if ranD && cur.DoubanBaseURL == cfg.DoubanBaseURL && cur.HttpProxy == cfg.HttpProxy {
-		st := "offline"
-		if okD {
-			st = "online"
-		}
-		s.state.Workspace.Metadata.DoubanStatus = st
-		s.state.Workspace.Metadata.DoubanLatencyMs = msD
-		s.state.Workspace.Metadata.DoubanLastMessage = msgD
+	if resD.ran && cur.DoubanBaseURL == cfg.DoubanBaseURL && cur.HttpProxy == cfg.HttpProxy {
+		s.state.Workspace.Metadata.DoubanStatus = statusStr(resD.ok)
+		s.state.Workspace.Metadata.DoubanLatencyMs = resD.ms
+		s.state.Workspace.Metadata.DoubanLastMessage = resD.msg
 		s.state.Workspace.Metadata.DoubanLastCheckedAt = nowLabel
+		changed = true
+	}
+	if resO.ran && cur.OmdbBaseURL == cfg.OmdbBaseURL && strings.TrimSpace(cur.OmdbAPIKey) == strings.TrimSpace(cfg.OmdbAPIKey) && cur.HttpProxy == cfg.HttpProxy {
+		s.state.Workspace.Metadata.OmdbStatus = statusStr(resO.ok)
+		s.state.Workspace.Metadata.OmdbLatencyMs = resO.ms
+		s.state.Workspace.Metadata.OmdbLastMessage = resO.msg
+		s.state.Workspace.Metadata.OmdbLastCheckedAt = nowLabel
+		changed = true
+	}
+	if resB.ran && cur.BangumiBaseURL == cfg.BangumiBaseURL && strings.TrimSpace(cur.BangumiAccessToken) == strings.TrimSpace(cfg.BangumiAccessToken) && cur.HttpProxy == cfg.HttpProxy {
+		s.state.Workspace.Metadata.BangumiStatus = statusStr(resB.ok)
+		s.state.Workspace.Metadata.BangumiLatencyMs = resB.ms
+		s.state.Workspace.Metadata.BangumiLastMessage = resB.msg
+		s.state.Workspace.Metadata.BangumiLastCheckedAt = nowLabel
+		changed = true
+	}
+	if resA.ran && cur.AniListBaseURL == cfg.AniListBaseURL && cur.HttpProxy == cfg.HttpProxy {
+		s.state.Workspace.Metadata.AniListStatus = statusStr(resA.ok)
+		s.state.Workspace.Metadata.AniListLatencyMs = resA.ms
+		s.state.Workspace.Metadata.AniListLastMessage = resA.msg
+		s.state.Workspace.Metadata.AniListLastCheckedAt = nowLabel
+		changed = true
+	}
+	if resM.ran && cur.MangaDexBaseURL == cfg.MangaDexBaseURL && cur.MangaDexCoverBaseURL == cfg.MangaDexCoverBaseURL && cur.HttpProxy == cfg.HttpProxy {
+		s.state.Workspace.Metadata.MangaDexStatus = statusStr(resM.ok)
+		s.state.Workspace.Metadata.MangaDexLatencyMs = resM.ms
+		s.state.Workspace.Metadata.MangaDexLastMessage = resM.msg
+		s.state.Workspace.Metadata.MangaDexLastCheckedAt = nowLabel
 		changed = true
 	}
 	if changed {
@@ -459,16 +635,51 @@ func (s *Service) TestMetadataProvider(ctx context.Context, target string, draft
 
 	switch normTarget {
 	case "tmdb":
-		return okT, msT, msgT
+		return resT.ok, resT.ms, resT.msg
 	case "douban":
-		return okD, msD, msgD
+		return resD.ok, resD.ms, resD.msg
+	case "omdb":
+		return resO.ok, resO.ms, resO.msg
+	case "bangumi":
+		return resB.ok, resB.ms, resB.msg
+	case "anilist":
+		return resA.ok, resA.ms, resA.msg
+	case "mangadex":
+		return resM.ok, resM.ms, resM.msg
 	default:
-		return okT || okD, msT + msD, fmt.Sprintf("TMDB: %s | 豆瓣: %s", msgT, msgD)
+		parts := []string{}
+		anyOK := false
+		maxMs := 0
+		for _, pair := range []struct {
+			name string
+			r    probeRes
+		}{
+			{"TMDB", resT}, {"豆瓣", resD}, {"OMDb", resO},
+			{"Bangumi", resB}, {"AniList", resA}, {"MangaDex", resM},
+		} {
+			if !pair.r.ran {
+				continue
+			}
+			if pair.r.ok {
+				anyOK = true
+			}
+			if pair.r.ms > maxMs {
+				maxMs = pair.r.ms
+			}
+			parts = append(parts, fmt.Sprintf("%s: %s", pair.name, pair.r.msg))
+		}
+		return anyOK, maxMs, strings.Join(parts, " | ")
 	}
 }
 
 func (s *Service) hydrateCatalogItemForAdd(cat model.CatalogSeriesItem) model.CatalogSeriesItem {
-	if cat.TmdbID <= 0 && strings.TrimSpace(cat.DoubanID) == "" {
+	hasID := cat.TmdbID > 0 ||
+		strings.TrimSpace(cat.DoubanID) != "" ||
+		strings.TrimSpace(cat.ImdbID) != "" ||
+		cat.BangumiID > 0 ||
+		cat.AniListID > 0 ||
+		strings.TrimSpace(cat.MangaDexID) != ""
+	if !hasID {
 		return cat
 	}
 	cfg := s.getMetadataConfigSnapshot()
@@ -484,6 +695,88 @@ func (s *Service) hydrateCatalogItemForAdd(cat model.CatalogSeriesItem) model.Ca
 		hydrated.PosterKey = cat.PosterKey
 	}
 	return hydrated
+}
+
+func applyCatalogExtendedFields(ser *model.Series, cat model.CatalogSeriesItem, clearMissing bool) {
+	if clearMissing || strings.TrimSpace(cat.ReleaseDate) != "" {
+		ser.ReleaseDate = strings.TrimSpace(cat.ReleaseDate)
+	}
+	if clearMissing || strings.TrimSpace(cat.Tagline) != "" {
+		ser.Tagline = strings.TrimSpace(cat.Tagline)
+	}
+	if clearMissing || strings.TrimSpace(cat.Certification) != "" {
+		ser.Certification = strings.TrimSpace(cat.Certification)
+	}
+	if clearMissing || strings.TrimSpace(cat.CollectionName) != "" {
+		ser.CollectionName = strings.TrimSpace(cat.CollectionName)
+	}
+	if clearMissing || cat.Budget > 0 {
+		ser.Budget = cat.Budget
+	}
+	if clearMissing || cat.Revenue > 0 {
+		ser.Revenue = cat.Revenue
+	}
+	if clearMissing || strings.TrimSpace(cat.BoxOffice) != "" {
+		ser.BoxOffice = strings.TrimSpace(cat.BoxOffice)
+	}
+	if clearMissing || strings.TrimSpace(cat.Awards) != "" {
+		ser.Awards = strings.TrimSpace(cat.Awards)
+	}
+	if clearMissing || cat.ImdbRating > 0 {
+		ser.ImdbRating = cat.ImdbRating
+	}
+	if clearMissing || cat.RottenTomatoesRating > 0 {
+		ser.RottenTomatoesRating = cat.RottenTomatoesRating
+	}
+	if clearMissing || cat.MetacriticScore > 0 {
+		ser.MetacriticScore = cat.MetacriticScore
+	}
+	if clearMissing || len(cat.Writers) > 0 {
+		ser.Writers = cloneNonNilSlice(cat.Writers)
+	}
+	if clearMissing || cat.BangumiRating > 0 {
+		ser.BangumiRating = cat.BangumiRating
+	}
+	if clearMissing || cat.AniListRating > 0 {
+		ser.AniListRating = cat.AniListRating
+	}
+	if clearMissing || len(cat.Authors) > 0 {
+		ser.Authors = cloneNonNilSlice(cat.Authors)
+	}
+	if clearMissing || strings.TrimSpace(cat.Publisher) != "" {
+		ser.Publisher = strings.TrimSpace(cat.Publisher)
+	}
+	if clearMissing || strings.TrimSpace(cat.Demographic) != "" {
+		ser.Demographic = strings.TrimSpace(cat.Demographic)
+	}
+	if clearMissing || cat.VolumesCount > 0 {
+		ser.VolumesCount = cat.VolumesCount
+	}
+	if clearMissing || cat.ChaptersCount > 0 {
+		ser.ChaptersCount = cat.ChaptersCount
+	}
+	if clearMissing || strings.TrimSpace(cat.ISBN) != "" {
+		ser.ISBN = strings.TrimSpace(cat.ISBN)
+	}
+	if clearMissing {
+		ser.BangumiID = cat.BangumiID
+		ser.AniListID = cat.AniListID
+		ser.MangaDexID = strings.TrimSpace(cat.MangaDexID)
+		ser.MalID = cat.MalID
+	} else {
+		if cat.BangumiID > 0 {
+			ser.BangumiID = cat.BangumiID
+		}
+		if cat.AniListID > 0 {
+			ser.AniListID = cat.AniListID
+		}
+		if strings.TrimSpace(cat.MangaDexID) != "" {
+			ser.MangaDexID = strings.TrimSpace(cat.MangaDexID)
+		}
+		if cat.MalID > 0 {
+			ser.MalID = cat.MalID
+		}
+	}
 }
 
 func buildSeasonsFromHydrated(
@@ -593,8 +886,14 @@ func mergeExternalMetadataIntoSeriesWithOptions(
 	switchingWork := opts.ReplaceExternalIDs &&
 		((hydrated.TmdbID > 0 && ser.TmdbID != hydrated.TmdbID) ||
 			(strings.TrimSpace(hydrated.DoubanID) != "" && ser.DoubanID != strings.TrimSpace(hydrated.DoubanID)) ||
+			(hydrated.BangumiID > 0 && ser.BangumiID != hydrated.BangumiID) ||
+			(hydrated.AniListID > 0 && ser.AniListID != hydrated.AniListID) ||
+			(strings.TrimSpace(hydrated.MangaDexID) != "" && !strings.EqualFold(ser.MangaDexID, strings.TrimSpace(hydrated.MangaDexID))) ||
 			(hydrated.TmdbID == 0 && ser.TmdbID > 0) ||
-			(strings.TrimSpace(hydrated.DoubanID) == "" && ser.DoubanID != ""))
+			(strings.TrimSpace(hydrated.DoubanID) == "" && ser.DoubanID != "") ||
+			(hydrated.BangumiID == 0 && ser.BangumiID > 0) ||
+			(hydrated.AniListID == 0 && ser.AniListID > 0) ||
+			(strings.TrimSpace(hydrated.MangaDexID) == "" && ser.MangaDexID != ""))
 
 	if (opts.OverwriteTitle || strings.TrimSpace(ser.Title) == "") && strings.TrimSpace(hydrated.Title) != "" {
 		ser.Title = strings.TrimSpace(hydrated.Title)
@@ -679,10 +978,12 @@ func mergeExternalMetadataIntoSeriesWithOptions(
 	if strings.TrimSpace(hydrated.Overview) != "" && !strings.HasPrefix(hydrated.Overview, "豆瓣词条 #") && !strings.HasPrefix(hydrated.Overview, "来自 TMDB") {
 		ser.Overview = strings.TrimSpace(hydrated.Overview)
 	}
+	applyCatalogExtendedFields(ser, hydrated, switchingWork)
 
-	// Merge seasons/episodes when hydrated source comes from TMDB/Hybrid, when series currently has no seasons,
+	// Merge seasons/episodes when hydrated source comes from TMDB/Hybrid/manga providers, when series currently has no seasons,
 	// or when the user explicitly re-matched metadata (e.g. fixing a 40-ep wrong match via TMDB or Douban).
-	shouldMergeSeasons := len(hydrated.Seasons) > 0 && (hydrated.TmdbID > 0 || len(ser.Seasons) == 0 || opts.Rebind)
+	hasMangaSeasons := hydrated.BangumiID > 0 || hydrated.AniListID > 0 || strings.TrimSpace(hydrated.MangaDexID) != ""
+	shouldMergeSeasons := len(hydrated.Seasons) > 0 && (hydrated.TmdbID > 0 || hasMangaSeasons || len(ser.Seasons) == 0 || opts.Rebind)
 	if !shouldMergeSeasons {
 		return updated
 	}
@@ -881,7 +1182,12 @@ func mergeExternalMetadataIntoSeriesWithOptions(
 
 // MatchSeriesMetadata binds a library series to a TMDB/Douban entry and immediately syncs posters, ratings, cast, and episode guide.
 func (s *Service) MatchSeriesMetadata(ctx context.Context, seriesID string, match model.CatalogSeriesItem, overwriteTitle bool) (model.Series, int, error) {
-	explicitSelection := match.TmdbID > 0 || strings.TrimSpace(match.DoubanID) != ""
+	explicitSelection := match.TmdbID > 0 ||
+		strings.TrimSpace(match.DoubanID) != "" ||
+		strings.TrimSpace(match.ImdbID) != "" ||
+		match.BangumiID > 0 ||
+		match.AniListID > 0 ||
+		strings.TrimSpace(match.MangaDexID) != ""
 
 	s.mu.RLock()
 	exists := false
@@ -892,6 +1198,10 @@ func (s *Service) MatchSeriesMetadata(ctx context.Context, seriesID string, matc
 				match.TmdbID = ser.TmdbID
 				match.DoubanID = ser.DoubanID
 				match.ImdbID = ser.ImdbID
+				match.BangumiID = ser.BangumiID
+				match.AniListID = ser.AniListID
+				match.MangaDexID = ser.MangaDexID
+				match.MalID = ser.MalID
 				match.MediaType = ser.MediaType
 				match.SeriesType = ser.SeriesType
 				match.Title = ser.Title
@@ -949,6 +1259,7 @@ func (s *Service) MatchSeriesMetadata(ctx context.Context, seriesID string, matc
 			updated += rRes.RenamedCount + rRes.ImportedCount
 		}
 		s.ensureEmptySeriesFoldersLocked(map[string]bool{seriesID: true})
+		s.writeSeriesMetadataSidecarsLocked(*ser)
 		if err := s.persistLocked(); err != nil {
 			return model.Series{}, 0, err
 		}

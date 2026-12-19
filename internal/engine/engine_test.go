@@ -1,6 +1,10 @@
 package engine
 
 import (
+	"archive/zip"
+	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -412,5 +416,256 @@ func TestNoForcedRefillAndUnprobedOnlineSanitizationOnStartup(t *testing.T) {
 	}
 	if got := len(svcRestarted.GetBootstrapPayload().Workspace.Indexers); got != 0 {
 		t.Fatalf("expected 0 indexers after user deleted all and restarted, got %d", got)
+	}
+}
+
+func TestMovieAndMangaNamingAndParsing(t *testing.T) {
+	naming, _ := NormalizeNamingConfig(model.MediaNamingConfig{
+		RenameEpisodes:           true,
+		ReplaceIllegalCharacters: true,
+	}, false)
+
+	// 1. Movie flat folder & filename
+	movie := model.Series{
+		Title:         "沙丘2",
+		OriginalTitle: "Dune: Part Two",
+		Year:          2024,
+		MediaType:     "movie",
+		SeriesType:    model.SeriesStandard,
+		RootFolder:    "/media/movies",
+		Seasons: []model.Season{
+			{
+				SeasonNumber: 1,
+				Episodes: []model.Episode{
+					{ID: "ep-m1", SeasonNumber: 1, EpisodeNumber: 1, Title: "沙丘2 (正片)"},
+				},
+			},
+		},
+	}
+	folder, fileName, fullPath := BuildEpisodeFilePathWithExt(
+		movie,
+		movie.Seasons[0].Episodes[0],
+		model.QualityWEBDL2160p,
+		"WEB",
+		"/media/movies/dune.mkv",
+		"",
+		naming,
+	)
+	if folder != "/media/movies/S/沙丘2(2024)" {
+		t.Fatalf("unexpected movie folder: %q", folder)
+	}
+	if fileName != "沙丘2(2024) - 2160P.mkv" {
+		t.Fatalf("unexpected movie filename: %q", fileName)
+	}
+	if fullPath != "/media/movies/S/沙丘2(2024)/沙丘2(2024) - 2160P.mkv" {
+		t.Fatalf("unexpected movie fullPath: %q", fullPath)
+	}
+
+	// 2. Manga flat folder, default .cbz ext, custom {Author} template & .pdf preservation
+	manga := model.Series{
+		Title:         "迷宫饭",
+		OriginalTitle: "ダンジョン飯",
+		Year:          2014,
+		MediaType:     "manga",
+		SeriesType:    model.SeriesManga,
+		Authors:       []string{"九井谅子"},
+		RootFolder:    "/media/manga",
+		Seasons: []model.Season{
+			{
+				SeasonNumber: 2,
+				Episodes: []model.Episode{
+					{ID: "ep-c1", SeasonNumber: 2, EpisodeNumber: 15, Title: "第 15 话"},
+				},
+			},
+			{
+				SeasonNumber: 3,
+				Episodes: []model.Episode{
+					{ID: "ep-c2", SeasonNumber: 3, EpisodeNumber: 1, Title: "第 1 话"},
+				},
+			},
+		},
+	}
+	mFolder, mFile, mFull := BuildEpisodeFilePathWithExt(
+		manga,
+		manga.Seasons[0].Episodes[0],
+		model.QualityWEBDL1080p,
+		"",
+		"",
+		"",
+		naming,
+	)
+	if mFolder != "/media/manga/M/迷宫饭(2014)" || mFile != "迷宫饭 - Vol.02 Ch.015.cbz" || mFull != "/media/manga/M/迷宫饭(2014)/迷宫饭 - Vol.02 Ch.015.cbz" {
+		t.Fatalf("unexpected manga default path: folder=%q file=%q full=%q", mFolder, mFile, mFull)
+	}
+
+	authorNaming := naming
+	authorNaming.MangaFolderFormat = "{Author}/{Series Title}"
+	_, mPdfFile, mPdfFull := BuildEpisodeFilePathWithExt(
+		manga,
+		manga.Seasons[0].Episodes[0],
+		model.QualityWEBDL1080p,
+		"",
+		"raw_chapter.pdf",
+		"",
+		authorNaming,
+	)
+	if mPdfFile != "迷宫饭 - Vol.02 Ch.015.pdf" || mPdfFull != "/media/manga/九井谅子/迷宫饭/迷宫饭 - Vol.02 Ch.015.pdf" {
+		t.Fatalf("unexpected manga custom author/.pdf path: file=%q full=%q", mPdfFile, mPdfFull)
+	}
+
+	// 3. Comic extension checks
+	if !IsMediaComicFile("Vol.02 Ch.015.cbz") || !IsMediaComicFile("book.pdf") || IsMediaComicFile("ep01.mkv") {
+		t.Fatalf("unexpected IsMediaComicFile classification")
+	}
+
+	// 4. Parsing movie .mkv and manga .cbz filenames
+	if sn, en, ok := ParseVideoFilenameEpisode("/media/movies/S/沙丘2(2024)/Dune.Part.Two.2024.2160p.mkv", movie, true); !ok || sn != 1 || en != 1 {
+		t.Fatalf("expected movie .mkv parsed as S1E1, got ok=%v S%dE%d", ok, sn, en)
+	}
+	mangaCases := []struct {
+		path    string
+		wantVol int
+		wantCh  int
+	}{
+		{"/media/manga/迷宫饭/迷宫饭 - Vol.02 Ch.015.cbz", 2, 15},
+		{"/media/manga/迷宫饭/迷宫饭 第2卷 第15话.cbz", 2, 15},
+		{"/media/manga/迷宫饭/迷宫饭 Vol.03.cbz", 3, 1},
+	}
+	for _, tc := range mangaCases {
+		sn, en, ok := ParseVideoFilenameEpisode(tc.path, manga, true)
+		if !ok || sn != tc.wantVol || en != tc.wantCh {
+			t.Fatalf("ParseVideoFilenameEpisode(%q) = (ok=%v S%dE%d), want (true S%dE%d)", tc.path, ok, sn, en, tc.wantVol, tc.wantCh)
+		}
+	}
+}
+
+func TestComicInfoAndExportMetadataFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. Embedded ComicInfo.xml inside .cbz
+	cbzPath := filepath.Join(tmpDir, "迷宫饭 Vol.02 Ch.015.cbz")
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	fw, err := zw.Create("ComicInfo.xml")
+	if err != nil {
+		t.Fatalf("create zip entry failed: %v", err)
+	}
+	_, _ = fw.Write([]byte(`<ComicInfo><Series>迷宫饭</Series><Volume>2</Volume><Number>15</Number><Web>https://bgm.tv/subject/127700</Web></ComicInfo>`))
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip failed: %v", err)
+	}
+	if err := os.WriteFile(cbzPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write cbz failed: %v", err)
+	}
+	hint, bgmID, _, _ := ExtractComicInfoHint(cbzPath, tmpDir)
+	if bgmID != 127700 {
+		t.Fatalf("expected bangumiID=127700 from embedded ComicInfo.xml, got %d (hint=%q)", bgmID, hint)
+	}
+	for _, needle := range []string{"series=迷宫饭", "vol=2", "ch=15"} {
+		if !strings.Contains(hint, needle) {
+			t.Fatalf("expected hint %q to contain %q", hint, needle)
+		}
+	}
+
+	// 2. Sidecar ComicInfo.xml next to .pdf
+	sidecarDir := filepath.Join(tmpDir, "sidecar")
+	if err := os.MkdirAll(sidecarDir, 0o755); err != nil {
+		t.Fatalf("mkdir sidecar failed: %v", err)
+	}
+	pdfPath := filepath.Join(sidecarDir, "ch01.pdf")
+	if err := os.WriteFile(pdfPath, []byte("pdf"), 0o644); err != nil {
+		t.Fatalf("write pdf failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sidecarDir, "ComicInfo.xml"), []byte(`<ComicInfo><Series>Delicious in Dungeon</Series><Web>https://anilist.co/manga/86082</Web></ComicInfo>`), 0o644); err != nil {
+		t.Fatalf("write sidecar ComicInfo.xml failed: %v", err)
+	}
+	_, _, alID, _ := ExtractComicInfoHint(pdfPath, tmpDir)
+	if alID != 86082 {
+		t.Fatalf("expected anilistID=86082 from sidecar ComicInfo.xml, got %d", alID)
+	}
+
+	// 3. Generators produce expected XML/JSON tags
+	movieSer := model.Series{
+		Title:          "沙丘2",
+		OriginalTitle:  "Dune: Part Two",
+		Year:           2024,
+		MediaType:      "movie",
+		RootFolder:     filepath.Join(tmpDir, "movies"),
+		Tagline:        "Long live the fighters.",
+		Certification:  "PG-13",
+		CollectionName: "Dune Collection",
+		ImdbRating:     8.5,
+		ImdbID:         "tt15239678",
+		TmdbID:         693134,
+		Writers:        []string{"Jon Spaihts"},
+	}
+	movieNFO := string(GenerateMovieNFO(movieSer))
+	for _, needle := range []string{"<movie>", "<tagline>Long live the fighters.</tagline>", "<mpaa>PG-13</mpaa>", "<set>", "<name>Dune Collection</name>", "<imdbrating>8.5</imdbrating>", "<credits>Jon Spaihts</credits>"} {
+		if !strings.Contains(movieNFO, needle) {
+			t.Fatalf("movie.nfo missing %q:\n%s", needle, movieNFO)
+		}
+	}
+
+	mangaSer := model.Series{
+		Title:         "迷宫饭",
+		OriginalTitle: "ダンジョン飯",
+		Year:          2014,
+		MediaType:     "manga",
+		SeriesType:    model.SeriesManga,
+		RootFolder:    filepath.Join(tmpDir, "manga"),
+		BangumiID:     127700,
+		Authors:       []string{"九井谅子"},
+		Publisher:     "KADOKAWA",
+		VolumesCount:  14,
+		ChaptersCount: 97,
+	}
+	comicXML := string(GenerateComicInfoXML(mangaSer))
+	if !strings.Contains(comicXML, "<ComicInfo>") || !strings.Contains(comicXML, "https://bgm.tv/subject/127700") {
+		t.Fatalf("unexpected ComicInfo.xml:\n%s", comicXML)
+	}
+	seriesJSON := string(GenerateMangaSeriesJSON(mangaSer))
+	if !strings.Contains(seriesJSON, `"type": "comicSeries"`) || !strings.Contains(seriesJSON, `"bangumi_id": 127700`) {
+		t.Fatalf("unexpected series.json:\n%s", seriesJSON)
+	}
+
+	tvSer := model.Series{
+		Title:      "辐射",
+		Year:       2024,
+		MediaType:  "tv",
+		SeriesType: model.SeriesStandard,
+		RootFolder: filepath.Join(tmpDir, "tv"),
+		TmdbID:     106379,
+	}
+	tvNFO := string(GenerateTVShowNFO(tvSer))
+	if !strings.Contains(tvNFO, "<tvshow>") || !strings.Contains(tvNFO, "<tmdbid>106379</tmdbid>") {
+		t.Fatalf("unexpected tvshow.nfo:\n%s", tvNFO)
+	}
+
+	// 4. writeSeriesMetadataFiles writes files into existing temp root directories
+	naming, _ := NormalizeNamingConfig(model.MediaNamingConfig{RenameEpisodes: true, ReplaceIllegalCharacters: true}, false)
+	for _, tc := range []struct {
+		ser       model.Series
+		wantFiles []string
+	}{
+		{movieSer, []string{"movie.nfo"}},
+		{mangaSer, []string{"ComicInfo.xml", "series.json"}},
+		{tvSer, []string{"tvshow.nfo"}},
+	} {
+		if err := os.MkdirAll(tc.ser.RootFolder, 0o755); err != nil {
+			t.Fatalf("mkdir %s failed: %v", tc.ser.RootFolder, err)
+		}
+		dir, written, err := writeSeriesMetadataFiles(tc.ser, naming, true)
+		if err != nil {
+			t.Fatalf("writeSeriesMetadataFiles(%s) failed: %v", tc.ser.Title, err)
+		}
+		if len(written) != len(tc.wantFiles) {
+			t.Fatalf("writeSeriesMetadataFiles(%s) wrote %v, want %v", tc.ser.Title, written, tc.wantFiles)
+		}
+		for _, wf := range tc.wantFiles {
+			info, sErr := os.Stat(filepath.Join(dir, wf))
+			if sErr != nil || info.Size() == 0 {
+				t.Fatalf("expected non-empty %s in %s (err=%v)", wf, dir, sErr)
+			}
+		}
 	}
 }

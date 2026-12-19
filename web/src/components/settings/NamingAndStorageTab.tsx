@@ -12,6 +12,10 @@ import {
 import type { MediaNamingConfig, RootFolder } from '@/types';
 import {
   DEFAULT_EPISODE_FORMAT,
+  DEFAULT_MANGA_CHAPTER_FORMAT,
+  DEFAULT_MANGA_FOLDER_FORMAT,
+  DEFAULT_MOVIE_FILE_FORMAT,
+  DEFAULT_MOVIE_FOLDER_FORMAT,
   DEFAULT_SERIES_FOLDER_FORMAT,
   formatEpisodeFilename,
   formatSeasonFolder,
@@ -51,6 +55,10 @@ export function NamingAndStorageTab({
   const [activeNamingField, setActiveNamingField] = useState<
     | 'seriesFolderFormat'
     | 'seasonFolderFormat'
+    | 'movieFolderFormat'
+    | 'movieFileFormat'
+    | 'mangaFolderFormat'
+    | 'mangaChapterFormat'
     | 'standardEpisodeFormat'
     | 'animeEpisodeFormat'
     | 'dailyEpisodeFormat'
@@ -139,6 +147,68 @@ export function NamingAndStorageTab({
       releaseGroup: 'WEB',
     },
     namingDraft.replaceIllegalCharacters
+  );
+
+  const movieFolderPreview = formatSeriesFolder(
+    namingDraft.movieFolderFormat || DEFAULT_MOVIE_FOLDER_FORMAT,
+    {
+      title: '沙丘2',
+      originalTitle: 'Dune Part Two',
+      year: 2024,
+      tmdbId: 693134,
+      imdbId: 'tt15239678',
+    },
+    namingDraft.replaceIllegalCharacters
+  );
+
+  const movieFilePreview = formatEpisodeFilename(
+    namingDraft.movieFileFormat || DEFAULT_MOVIE_FILE_FORMAT,
+    {
+      seriesTitle: '沙丘2',
+      originalTitle: 'Dune Part Two',
+      year: 2024,
+      tmdbId: 693134,
+      imdbId: 'tt15239678',
+      seasonNumber: 1,
+      episodeNumber: 1,
+      episodeTitle: '沙丘2 (正片)',
+      quality: 'Remux-2160p',
+      releaseGroup: 'Framestor',
+    },
+    namingDraft.replaceIllegalCharacters,
+    '.mkv'
+  );
+
+  const mangaFolderPreview = formatSeriesFolder(
+    namingDraft.mangaFolderFormat || DEFAULT_MANGA_FOLDER_FORMAT,
+    {
+      title: '迷宫饭',
+      originalTitle: 'ダンジョン飯',
+      year: 2014,
+      authors: ['九井谅子'],
+      bangumiId: 127700,
+      anilistId: 86082,
+    },
+    namingDraft.replaceIllegalCharacters
+  );
+
+  const mangaChapterPreview = formatEpisodeFilename(
+    namingDraft.mangaChapterFormat || DEFAULT_MANGA_CHAPTER_FORMAT,
+    {
+      seriesTitle: '迷宫饭',
+      originalTitle: 'ダンジョン飯',
+      year: 2014,
+      author: '九井谅子',
+      bangumiId: 127700,
+      anilistId: 86082,
+      seasonNumber: 2,
+      episodeNumber: 15,
+      episodeTitle: '第 15 话',
+      quality: 'WEBDL-1080p',
+      releaseGroup: 'LOCAL',
+    },
+    namingDraft.replaceIllegalCharacters,
+    '.cbz'
   );
 
   return (
@@ -305,6 +375,35 @@ export function NamingAndStorageTab({
                       </p>
                     </div>
                   </label>
+
+                  <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer sm:col-span-2">
+                    <input
+                      type="checkbox"
+                      disabled={!isAdmin}
+                      checked={namingDraft.autoWriteMetadataFiles ?? false}
+                      onChange={(e) =>
+                        setNamingDraft({
+                          ...namingDraft,
+                          autoWriteMetadataFiles: e.target.checked,
+                        })
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white dark:bg-white/10 accent-indigo-600"
+                    />
+                    <div>
+                      <p className="font-semibold text-slate-900">
+                        {tr(
+                          '自动写入元数据文件（movie.nfo / tvshow.nfo / ComicInfo.xml + series.json）',
+                          'Auto-write metadata sidecars (movie.nfo / tvshow.nfo / ComicInfo.xml + series.json)'
+                        )}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        {tr(
+                          '入库、匹配或刷新元数据时自动向作品目录写入 Kodi/Jellyfin/Emby/Komga/Kavita 兼容元数据',
+                          'Write Kodi/Jellyfin/Emby/Komga/Kavita compatible metadata sidecars on add, match, or refresh'
+                        )}
+                      </p>
+                    </div>
+                  </label>
                 </div>
 
                 {/* Token Quick-Insert Bar */}
@@ -321,7 +420,10 @@ export function NamingAndStorageTab({
                         '{Original Title}',
                         '{Year}',
                         '{TmdbId}',
+                        '{Author}',
                         'S{season:00}E{episode:00}',
+                        '{volume:00}',
+                        '{chapter:000}',
                         '{episode:00}',
                         '{Episode Title}',
                         '{Air-Date}',
@@ -383,6 +485,94 @@ export function NamingAndStorageTab({
                     目录结构预览：
                     <span className="ml-1 font-mono text-slate-700 break-all">
                       /media/tv/{seriesFolderPreview}/{seasonFolderPreview}/
+                    </span>
+                  </p>
+
+                  {/* Movie Naming Templates */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-900/10">
+                    <label className="block text-xs">
+                      <span className="text-slate-600">电影主目录格式（平铺无季目录）</span>
+                      <input
+                        type="text"
+                        disabled={!isAdmin}
+                        value={namingDraft.movieFolderFormat ?? DEFAULT_MOVIE_FOLDER_FORMAT}
+                        onFocus={() => setActiveNamingField('movieFolderFormat')}
+                        onChange={(e) =>
+                          setNamingDraft({
+                            ...namingDraft,
+                            movieFolderFormat: e.target.value,
+                          })
+                        }
+                        placeholder={DEFAULT_MOVIE_FOLDER_FORMAT}
+                        className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"
+                      />
+                    </label>
+                    <label className="block text-xs">
+                      <span className="text-slate-600">电影文件命名模板</span>
+                      <input
+                        type="text"
+                        disabled={!isAdmin}
+                        value={namingDraft.movieFileFormat ?? DEFAULT_MOVIE_FILE_FORMAT}
+                        onFocus={() => setActiveNamingField('movieFileFormat')}
+                        onChange={(e) =>
+                          setNamingDraft({
+                            ...namingDraft,
+                            movieFileFormat: e.target.value,
+                          })
+                        }
+                        placeholder={DEFAULT_MOVIE_FILE_FORMAT}
+                        className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"
+                      />
+                    </label>
+                  </div>
+                  <p className="-mt-2 text-xs text-slate-500">
+                    电影预览：
+                    <span className="ml-1 font-mono text-amber-700 break-all">
+                      /media/movies/{movieFolderPreview}/{movieFilePreview}
+                    </span>
+                  </p>
+
+                  {/* Manga Naming Templates */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-900/10">
+                    <label className="block text-xs">
+                      <span className="text-slate-600">漫画主目录格式（支持 {'{Author}'}）</span>
+                      <input
+                        type="text"
+                        disabled={!isAdmin}
+                        value={namingDraft.mangaFolderFormat ?? DEFAULT_MANGA_FOLDER_FORMAT}
+                        onFocus={() => setActiveNamingField('mangaFolderFormat')}
+                        onChange={(e) =>
+                          setNamingDraft({
+                            ...namingDraft,
+                            mangaFolderFormat: e.target.value,
+                          })
+                        }
+                        placeholder={DEFAULT_MANGA_FOLDER_FORMAT}
+                        className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"
+                      />
+                    </label>
+                    <label className="block text-xs">
+                      <span className="text-slate-600">漫画章节命名模板</span>
+                      <input
+                        type="text"
+                        disabled={!isAdmin}
+                        value={namingDraft.mangaChapterFormat ?? DEFAULT_MANGA_CHAPTER_FORMAT}
+                        onFocus={() => setActiveNamingField('mangaChapterFormat')}
+                        onChange={(e) =>
+                          setNamingDraft({
+                            ...namingDraft,
+                            mangaChapterFormat: e.target.value,
+                          })
+                        }
+                        placeholder={DEFAULT_MANGA_CHAPTER_FORMAT}
+                        className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"
+                      />
+                    </label>
+                  </div>
+                  <p className="-mt-2 text-xs text-slate-500">
+                    漫画预览：
+                    <span className="ml-1 font-mono text-orange-700 break-all">
+                      /media/manga/{mangaFolderPreview}/{mangaChapterPreview}
                     </span>
                   </p>
 

@@ -289,6 +289,8 @@ func normalizeSeriesSlices(ser *model.Series) {
 	ser.Tags = cloneNonNilSlice(ser.Tags)
 	ser.Cast = cloneNonNilSlice(ser.Cast)
 	ser.Directors = cloneNonNilSlice(ser.Directors)
+	ser.Writers = cloneNonNilSlice(ser.Writers)
+	ser.Authors = cloneNonNilSlice(ser.Authors)
 	if len(ser.Seasons) == 0 {
 		ser.Seasons = []model.Season{}
 		return
@@ -339,6 +341,12 @@ func normalizeWorkspaceSnapshotSlices(ws *model.WorkspaceSnapshot) {
 	ws.Catalog = cloneNonNilSlice(ws.Catalog)
 	for i := range ws.Catalog {
 		ws.Catalog[i].Genres = cloneNonNilSlice(ws.Catalog[i].Genres)
+		if len(ws.Catalog[i].Writers) > 0 {
+			ws.Catalog[i].Writers = cloneNonNilSlice(ws.Catalog[i].Writers)
+		}
+		if len(ws.Catalog[i].Authors) > 0 {
+			ws.Catalog[i].Authors = cloneNonNilSlice(ws.Catalog[i].Authors)
+		}
 	}
 	ws.Notifications = cloneNonNilSlice(ws.Notifications)
 	ws.ScheduledTasks = cloneNonNilSlice(ws.ScheduledTasks)
@@ -398,12 +406,18 @@ func redactWorkspaceSecretsForRole(ws *model.WorkspaceSnapshot, sys *model.Syste
 		collect(ws.AI.APIKey)
 		collect(ws.Metadata.TmdbAPIKey)
 		collect(ws.Metadata.DoubanCookie)
+		collect(ws.Metadata.OmdbAPIKey)
+		collect(ws.Metadata.BangumiAccessToken)
 		ws.AI.LastMessage = redactSecretInText(ws.AI.LastMessage, ws.AI.APIKey)
 		ws.AI.APIKey = ""
 		ws.Metadata.TmdbLastMessage = redactSecretInText(ws.Metadata.TmdbLastMessage, ws.Metadata.TmdbAPIKey)
 		ws.Metadata.TmdbAPIKey = ""
 		ws.Metadata.DoubanLastMessage = redactSecretInText(ws.Metadata.DoubanLastMessage, ws.Metadata.DoubanCookie)
 		ws.Metadata.DoubanCookie = ""
+		ws.Metadata.OmdbLastMessage = redactSecretInText(ws.Metadata.OmdbLastMessage, ws.Metadata.OmdbAPIKey)
+		ws.Metadata.OmdbAPIKey = ""
+		ws.Metadata.BangumiLastMessage = redactSecretInText(ws.Metadata.BangumiLastMessage, ws.Metadata.BangumiAccessToken)
+		ws.Metadata.BangumiAccessToken = ""
 		for i := range ws.Indexers {
 			collect(ws.Indexers[i].APIKey)
 			ws.Indexers[i].LastMessage = redactSecretInText(ws.Indexers[i].LastMessage, ws.Indexers[i].APIKey)

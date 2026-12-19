@@ -45,8 +45,8 @@ type ExistingSeriesHint struct {
 type IdentifiedFile struct {
 	Index         int               `json:"idx"`
 	Ignore        bool              `json:"ignore"`
-	MediaType     string            `json:"mediaType"`  // "tv" | "movie"
-	SeriesType    model.SeriesType  `json:"seriesType"` // "standard" | "anime" | "daily"
+	MediaType     string            `json:"mediaType"`  // "tv" | "movie" | "manga"
+	SeriesType    model.SeriesType  `json:"seriesType"` // "standard" | "anime" | "daily" | "manga"
 	Title         string            `json:"title"`
 	OriginalTitle string            `json:"originalTitle"`
 	SearchQuery   string            `json:"searchQuery"`
@@ -408,8 +408,8 @@ func (c *Client) TestConnection(ctx context.Context, cfg model.AIConfig) (bool, 
 	return true, ms, fmt.Sprintf("AI 模型 [%s] 连通正常，返回响应：%s", cfg.Model, preview)
 }
 
-const mediaIdentifySystemPrompt = `你是一个专业的影视媒体库识别与归档助手（支持电影、电视剧、纪录片、综艺与日本动画番剧）。
-你的任务是根据扫描到的本地视频文件相对路径、文件名、文件大小及可选 NFO 线索，精确识别每条文件对应的影视作品与季/集信息。
+const mediaIdentifySystemPrompt = `你是一个专业的影视与漫画媒体库识别与归档助手（支持电影、电视剧、纪录片、综艺、日本动画番剧与漫画/轻小说电子书）。
+你的任务是根据扫描到的本地媒体文件（视频及 .cbz/.cbr/.cb7/.cbt/.pdf/.epub/.mobi/.azw3 漫画文件）相对路径、文件名、文件大小及可选 NFO / ComicInfo.xml 线索，精确识别每条文件对应的作品与季/卷、集/话信息。
 
 严格输出 JSON 对象，格式如下（不要输出任何 Markdown 解释文字）：
 {
@@ -421,7 +421,7 @@ const mediaIdentifySystemPrompt = `你是一个专业的影视媒体库识别与
       "seriesType": "standard",
       "title": "简体中文标准译名",
       "originalTitle": "原名/英文名/日文原名",
-      "searchQuery": "用于检索 TMDB/豆瓣 的纯净作品名（不含季号/年份/分辨率/字幕组）",
+      "searchQuery": "用于检索 TMDB/豆瓣/Bangumi/AniList/MangaDex 的纯净作品名（不含季号/卷号/年份/分辨率/字幕组）",
       "year": 2024,
       "seasonNumber": 1,
       "episodeNumber": 1,
@@ -435,15 +435,16 @@ const mediaIdentifySystemPrompt = `你是一个专业的影视媒体库识别与
 }
 
 规则说明：
-1. mediaType 只能是 "tv"（剧集/番剧/纪录片分集/综艺）或 "movie"（独立电影/剧场版）。
-2. seriesType 只能是 "standard"（常规剧集/电影）、"anime"（动画/番剧）或 "daily"（日播/日期编号节目）。
+1. mediaType 只能是 "tv"（剧集/番剧/纪录片分集/综艺）、"movie"（独立电影/剧场版）或 "manga"（漫画/绘本/单行本，如 .cbz/.cbr/.cb7/.cbt/.pdf/.epub/.mobi/.azw3）。
+2. seriesType 只能是 "standard"（常规剧集/电影）、"anime"（动画/番剧）、"daily"（日播/日期编号节目）或 "manga"（漫画，mediaType="manga" 时固定用 "manga"）。
 3. 如果是电影（mediaType = "movie"），seasonNumber 固定为 1，episodeNumber 固定为 1。
-4. 如果是剧集或动画，准确提取 seasonNumber（特典/OVA/SP 为 0，其余通常从 1 开始）和 episodeNumber；注意区分 1080p/720p/2160p/x264/x265/年份与集号！
-5. 若文件路径看起来是片花、预告片、Sample、Trailer、NCOP、NCED、Menu、花絮 Extras，设置 "ignore": true。
-6. 若提供了已有库内作品列表，且文件明显属于其中某部作品（含中英文或别名对应），请优先沿用库内作品的 title 和 originalTitle 以便自动合并。
-7. quality 若能识别，请仅使用以下枚举之一：SDTV, WEBDL-720p, Bluray-720p, WEBDL-1080p, Bluray-1080p, WEBDL-2160p, Remux-2160p；不确定可留空字符串。
-8. confidence 只能是 "high"、"medium" 或 "low"。
-9. 必须为输入中的每一个 idx 返回对应记录。`
+4. 如果是漫画（mediaType = "manga"），seasonNumber 表示卷号（Vol，无卷号默认为 1），episodeNumber 表示话号/章号（Ch，仅有卷号时填卷号或 1）。
+5. 如果是剧集或动画，准确提取 seasonNumber（特典/OVA/SP 为 0，其余通常从 1 开始）和 episodeNumber；注意区分 1080p/720p/2160p/x264/x265/年份与集号！
+6. 若文件路径看起来是片花、预告片、Sample、Trailer、NCOP、NCED、Menu、花絮 Extras，设置 "ignore": true。
+7. 若提供了已有库内作品列表，且文件明显属于其中某部作品（含中英文或别名对应），请优先沿用库内作品的 title 和 originalTitle 以便自动合并。
+8. quality 若能识别，请仅使用以下枚举之一：SDTV, WEBDL-720p, Bluray-720p, WEBDL-1080p, Bluray-1080p, WEBDL-2160p, Remux-2160p；不确定或为漫画可留空字符串。
+9. confidence 只能是 "high"、"medium" 或 "low"。
+10. 必须为输入中的每一个 idx 返回对应记录。`
 
 // IdentifySingleMediaFile classifies a single local media file via the configured AI provider for real-time one-by-one scanning.
 func (c *Client) IdentifySingleMediaFile(
@@ -670,11 +671,22 @@ func normalizeIdentifiedItem(item IdentifiedFile, src FilePromptItem) Identified
 	item.ReleaseGroup = strings.TrimSpace(item.ReleaseGroup)
 	item.Reason = strings.TrimSpace(item.Reason)
 
-	if strings.EqualFold(strings.TrimSpace(item.MediaType), "movie") {
+	rawMT := strings.ToLower(strings.TrimSpace(item.MediaType))
+	rawST := model.SeriesType(strings.ToLower(strings.TrimSpace(string(item.SeriesType))))
+	switch {
+	case rawMT == "movie":
 		item.MediaType = "movie"
 		item.SeasonNumber = 1
 		item.EpisodeNumber = 1
-	} else {
+	case rawMT == "manga" || rawMT == "comic" || rawMT == "comics" || rawST == model.SeriesManga:
+		item.MediaType = "manga"
+		if item.SeasonNumber <= 0 {
+			item.SeasonNumber = 1
+		}
+		if item.EpisodeNumber <= 0 && !item.Ignore {
+			item.EpisodeNumber = 1
+		}
+	default:
 		item.MediaType = "tv"
 		if item.SeasonNumber < 0 {
 			item.SeasonNumber = 1
@@ -684,13 +696,17 @@ func normalizeIdentifiedItem(item IdentifiedFile, src FilePromptItem) Identified
 		}
 	}
 
-	switch model.SeriesType(strings.ToLower(strings.TrimSpace(string(item.SeriesType)))) {
-	case model.SeriesAnime:
-		item.SeriesType = model.SeriesAnime
-	case model.SeriesDaily:
-		item.SeriesType = model.SeriesDaily
-	default:
-		item.SeriesType = model.SeriesStandard
+	if item.MediaType == "manga" {
+		item.SeriesType = model.SeriesManga
+	} else {
+		switch rawST {
+		case model.SeriesAnime:
+			item.SeriesType = model.SeriesAnime
+		case model.SeriesDaily:
+			item.SeriesType = model.SeriesDaily
+		default:
+			item.SeriesType = model.SeriesStandard
+		}
 	}
 
 	if item.SearchQuery == "" {

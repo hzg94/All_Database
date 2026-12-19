@@ -59,7 +59,7 @@ interface SettingsViewProps {
   onSaveAutomation: (automation: AutomationConfig) => Promise<void>;
   onSaveMetadata?: (config: MetadataConfig) => Promise<void>;
   onTestMetadata?: (
-    target: 'tmdb' | 'douban' | 'all',
+    target: 'tmdb' | 'douban' | 'omdb' | 'bangumi' | 'anilist' | 'mangadex' | 'all',
     config: MetadataConfig
   ) => Promise<{ ok: boolean; latencyMs: number; detail: string }>;
   onSaveAI?: (config: AIConfig) => Promise<void>;

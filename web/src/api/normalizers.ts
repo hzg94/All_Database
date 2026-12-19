@@ -15,6 +15,8 @@ function normalizeSeries(s: Series): Series {
     tags: Array.isArray(s.tags) ? s.tags : [],
     cast: Array.isArray(s.cast) ? s.cast : [],
     directors: Array.isArray(s.directors) ? s.directors : [],
+    writers: Array.isArray(s.writers) ? s.writers : [],
+    authors: Array.isArray(s.authors) ? s.authors : [],
     seasons: Array.isArray(s.seasons)
       ? s.seasons.map((sea) => ({
           ...sea,
@@ -113,6 +115,8 @@ function normalizeWorkspaceSnapshot(ws: WorkspaceSnapshot): WorkspaceSnapshot {
           genres: Array.isArray(c.genres) ? c.genres : [],
           cast: Array.isArray(c.cast) ? c.cast : [],
           directors: Array.isArray(c.directors) ? c.directors : [],
+          writers: Array.isArray(c.writers) ? c.writers : [],
+          authors: Array.isArray(c.authors) ? c.authors : [],
         }))
       : [],
     notifications: Array.isArray(ws.notifications) ? ws.notifications : [],

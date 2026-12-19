@@ -25,6 +25,10 @@ var (
 	reSeasonFolder   = regexp.MustCompile(`(?i)(?:season[\s._-]*(\d{1,2})|^s(\d{1,2})$|第\s*(\d{1,2})\s*季)`)
 	reExplicitEp     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:ep?[\s._-]*(\d{1,3})|第\s*(\d{1,3})\s*[集话話期])(?:v\d+)?(?:[^a-z0-9]|$)`)
 	reAnimeDashEp    = regexp.MustCompile(`(?:-\s*|\[)(\d{2,3})(?:v\d+)?(?:\s*[\[\(]|\s+-|\])`)
+	reComicVolChap   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:vol\.?|v)\s*(\d{1,3})[\s._-]*(?:ch\.?|chapter|c)\s*(\d{1,4})(?:[^a-z0-9]|$)`)
+	reComicChineseVC = regexp.MustCompile(`第\s*(\d{1,3})\s*卷[\s._-]*第\s*(\d{1,4})\s*[话話回章]`)
+	reComicVolOnly   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:vol\.?|v)\s*(\d{1,3})(?:[^a-z0-9]|$)|第\s*(\d{1,3})\s*卷`)
+	reComicChapOnly  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:ch\.?|chapter|c)\s*(\d{1,4})(?:[^a-z0-9]|$)|第\s*(\d{1,4})\s*[话話回章]`)
 	reAirDateToken   = regexp.MustCompile(`(20\d{2})[-._](0[1-9]|1[0-2])[-._](0[1-9]|[12]\d|3[01])`)
 	reSkipSampleFile = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(])(sample|trailer|pv\d*|ncop\d*|nced\d*|cm\d*|menu)(?:$|[\s._\-\]\)])`)
 	reTokenSplit     = regexp.MustCompile(`[^\p{L}\p{N}]+`)
@@ -41,6 +45,7 @@ var recognizedSidecarExts = map[string]bool{
 	".nfo": true,
 	".smi": true,
 	".lrc": true,
+	".xml": true,
 }
 
 const (
@@ -69,6 +74,18 @@ func NormalizeNamingConfig(cfg model.MediaNamingConfig, isStartupMigration bool)
 		cfg.AnimeEpisodeFormat = model.DefaultEpisodeFormat
 		cfg.DailyEpisodeFormat = model.DefaultEpisodeFormat
 		cfg.SeasonFolderFormat = model.DefaultSeasonFolderFormat
+		if strings.TrimSpace(cfg.MovieFolderFormat) == "" {
+			cfg.MovieFolderFormat = model.DefaultMovieFolderFormat
+		}
+		if strings.TrimSpace(cfg.MovieFileFormat) == "" {
+			cfg.MovieFileFormat = model.DefaultMovieFileFormat
+		}
+		if strings.TrimSpace(cfg.MangaFolderFormat) == "" {
+			cfg.MangaFolderFormat = model.DefaultMangaFolderFormat
+		}
+		if strings.TrimSpace(cfg.MangaChapterFormat) == "" {
+			cfg.MangaChapterFormat = model.DefaultMangaChapterFormat
+		}
 		cfg.CleanMaxDepth = NormalizeFolderCleanMaxDepth(cfg.CleanMaxDepth)
 		if arch, err := NormalizeFolderCleanArchiveDir(cfg.CleanArchiveDir); err == nil {
 			cfg.CleanArchiveDir = arch
@@ -92,6 +109,22 @@ func NormalizeNamingConfig(cfg model.MediaNamingConfig, isStartupMigration bool)
 	}
 	if strings.TrimSpace(cfg.SeasonFolderFormat) == "" {
 		cfg.SeasonFolderFormat = model.DefaultSeasonFolderFormat
+		changed = true
+	}
+	if strings.TrimSpace(cfg.MovieFolderFormat) == "" {
+		cfg.MovieFolderFormat = model.DefaultMovieFolderFormat
+		changed = true
+	}
+	if strings.TrimSpace(cfg.MovieFileFormat) == "" {
+		cfg.MovieFileFormat = model.DefaultMovieFileFormat
+		changed = true
+	}
+	if strings.TrimSpace(cfg.MangaFolderFormat) == "" {
+		cfg.MangaFolderFormat = model.DefaultMangaFolderFormat
+		changed = true
+	}
+	if strings.TrimSpace(cfg.MangaChapterFormat) == "" {
+		cfg.MangaChapterFormat = model.DefaultMangaChapterFormat
 		changed = true
 	}
 	if strings.TrimSpace(cfg.SeriesFolderFormat) == "" {
@@ -298,7 +331,7 @@ func ParseVideoFilenameEpisode(videoPath string, series model.Series, insideSeri
 		return 0, 0, false
 	}
 	ext := strings.ToLower(filepath.Ext(base))
-	if !recognizedVideoExts[ext] {
+	if !IsMediaFileExt(ext) {
 		return 0, 0, false
 	}
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
@@ -308,6 +341,76 @@ func ParseVideoFilenameEpisode(videoPath string, series model.Series, insideSeri
 
 	// If scanning directly inside a shared RootFolder (not a dedicated series subdirectory), require series title match
 	if !insideSeriesDir && !filenameMatchesSeriesTitle(stem, series) {
+		return 0, 0, false
+	}
+
+	isMovie := strings.EqualFold(strings.TrimSpace(series.MediaType), "movie")
+	if isMovie {
+		if IsMediaVideoExt(ext) && hasEpisodeInSeries(series, 1, 1) {
+			return 1, 1, true
+		}
+		return 0, 0, false
+	}
+
+	isManga := strings.EqualFold(strings.TrimSpace(series.MediaType), "manga") || series.SeriesType == model.SeriesManga
+	if isManga && IsMediaComicExt(ext) {
+		if m := reComicVolChap.FindStringSubmatch(stem); len(m) == 3 {
+			vn, _ := strconv.Atoi(m[1])
+			cn, _ := strconv.Atoi(m[2])
+			if hasEpisodeInSeries(series, vn, cn) {
+				return vn, cn, true
+			}
+			if hasEpisodeInSeries(series, 1, cn) {
+				return 1, cn, true
+			}
+		}
+		if m := reComicChineseVC.FindStringSubmatch(stem); len(m) == 3 {
+			vn, _ := strconv.Atoi(m[1])
+			cn, _ := strconv.Atoi(m[2])
+			if hasEpisodeInSeries(series, vn, cn) {
+				return vn, cn, true
+			}
+			if hasEpisodeInSeries(series, 1, cn) {
+				return 1, cn, true
+			}
+		}
+		if m := reComicChapOnly.FindStringSubmatch(stem); len(m) == 3 {
+			raw := m[1]
+			if raw == "" {
+				raw = m[2]
+			}
+			if cn, err := strconv.Atoi(raw); err == nil && cn > 0 {
+				if hasEpisodeInSeries(series, 1, cn) {
+					return 1, cn, true
+				}
+				for _, sea := range series.Seasons {
+					if hasEpisodeInSeries(series, sea.SeasonNumber, cn) {
+						return sea.SeasonNumber, cn, true
+					}
+				}
+			}
+		}
+		if m := reComicVolOnly.FindStringSubmatch(stem); len(m) == 3 {
+			raw := m[1]
+			if raw == "" {
+				raw = m[2]
+			}
+			if vn, err := strconv.Atoi(raw); err == nil && vn > 0 {
+				if hasEpisodeInSeries(series, vn, 1) {
+					return vn, 1, true
+				}
+				if hasEpisodeInSeries(series, 1, vn) {
+					return 1, vn, true
+				}
+			}
+		}
+		if matches := reAnimeDashEp.FindAllStringSubmatch(stem, -1); len(matches) > 0 {
+			for _, m := range matches {
+				if cn, err := strconv.Atoi(m[1]); err == nil && cn > 0 && hasEpisodeInSeries(series, 1, cn) {
+					return 1, cn, true
+				}
+			}
+		}
 		return 0, 0, false
 	}
 
@@ -441,6 +544,12 @@ func candidateSeriesScanDirs(series model.Series, naming model.MediaNamingConfig
 
 	formattedDir := FormatSeriesFolder(naming.SeriesFolderFormat, series, naming.ReplaceIllegalCharacters)
 	addDir(filepath.Join(cleanRoot, formattedDir), true)
+	if strings.EqualFold(strings.TrimSpace(series.MediaType), "movie") && strings.TrimSpace(naming.MovieFolderFormat) != "" {
+		addDir(filepath.Join(cleanRoot, FormatSeriesFolder(naming.MovieFolderFormat, series, naming.ReplaceIllegalCharacters)), true)
+	}
+	if (strings.EqualFold(strings.TrimSpace(series.MediaType), "manga") || series.SeriesType == model.SeriesManga) && strings.TrimSpace(naming.MangaFolderFormat) != "" {
+		addDir(filepath.Join(cleanRoot, FormatSeriesFolder(naming.MangaFolderFormat, series, naming.ReplaceIllegalCharacters)), true)
+	}
 	addDir(filepath.Join(cleanRoot, series.Title), true)
 	titleInitial := TitleInitial(series.Title)
 	addDir(filepath.Join(cleanRoot, titleInitial, series.Title), true)

@@ -19,12 +19,16 @@ var (
 )
 
 type SearchResponse struct {
-	Items          []model.CatalogSeriesItem `json:"items"`
-	Source         string                    `json:"source"`
-	TmdbConfigured bool                      `json:"tmdbConfigured"`
-	DoubanEnabled  bool                      `json:"doubanEnabled"`
-	CacheHit       bool                      `json:"cacheHit,omitempty"`
-	Warnings       []string                  `json:"warnings,omitempty"`
+	Items           []model.CatalogSeriesItem `json:"items"`
+	Source          string                    `json:"source"`
+	TmdbConfigured  bool                      `json:"tmdbConfigured"`
+	DoubanEnabled   bool                      `json:"doubanEnabled"`
+	OmdbConfigured  bool                      `json:"omdbConfigured,omitempty"`
+	BangumiEnabled  bool                      `json:"bangumiEnabled,omitempty"`
+	AniListEnabled  bool                      `json:"anilistEnabled,omitempty"`
+	MangaDexEnabled bool                      `json:"mangadexEnabled,omitempty"`
+	CacheHit        bool                      `json:"cacheHit,omitempty"`
+	Warnings        []string                  `json:"warnings,omitempty"`
 }
 
 func normalizeMatchTitle(s string) string {
@@ -126,6 +130,44 @@ func MergeMetadataItems(tmdbItem, doubanItem model.CatalogSeriesItem, preferSour
 		base.Rating = doubanItem.DoubanRating
 	}
 
+	// Preserve enriched movie fields from whichever item carries them
+	if base.ReleaseDate == "" && doubanItem.ReleaseDate != "" {
+		base.ReleaseDate = doubanItem.ReleaseDate
+	}
+	if base.Tagline == "" && doubanItem.Tagline != "" {
+		base.Tagline = doubanItem.Tagline
+	}
+	if base.Certification == "" && doubanItem.Certification != "" {
+		base.Certification = doubanItem.Certification
+	}
+	if base.CollectionName == "" && doubanItem.CollectionName != "" {
+		base.CollectionName = doubanItem.CollectionName
+	}
+	if base.Budget == 0 && doubanItem.Budget > 0 {
+		base.Budget = doubanItem.Budget
+	}
+	if base.Revenue == 0 && doubanItem.Revenue > 0 {
+		base.Revenue = doubanItem.Revenue
+	}
+	if base.BoxOffice == "" && doubanItem.BoxOffice != "" {
+		base.BoxOffice = doubanItem.BoxOffice
+	}
+	if base.Awards == "" && doubanItem.Awards != "" {
+		base.Awards = doubanItem.Awards
+	}
+	if base.ImdbRating == 0 && doubanItem.ImdbRating > 0 {
+		base.ImdbRating = doubanItem.ImdbRating
+	}
+	if base.RottenTomatoesRating == 0 && doubanItem.RottenTomatoesRating > 0 {
+		base.RottenTomatoesRating = doubanItem.RottenTomatoesRating
+	}
+	if base.MetacriticScore == 0 && doubanItem.MetacriticScore > 0 {
+		base.MetacriticScore = doubanItem.MetacriticScore
+	}
+	if len(base.Writers) == 0 && len(doubanItem.Writers) > 0 {
+		base.Writers = doubanItem.Writers
+	}
+
 	// Prefer Chinese localized title & overview when available
 	if (!containsCJK(base.Title) || preferSource == model.MetadataSourceDouban) && containsCJK(doubanItem.Title) {
 		base.Title = doubanItem.Title
@@ -165,30 +207,78 @@ func MergeMetadataItems(tmdbItem, doubanItem model.CatalogSeriesItem, preferSour
 	return base
 }
 
+func (p *Provider) newSearchResponse(cfg model.MetadataConfig, src string) SearchResponse {
+	return SearchResponse{
+		Items:           []model.CatalogSeriesItem{},
+		Source:          src,
+		TmdbConfigured:  cfg.TmdbEnabled && strings.TrimSpace(cfg.TmdbAPIKey) != "",
+		DoubanEnabled:   cfg.DoubanEnabled,
+		OmdbConfigured:  cfg.OmdbEnabled && strings.TrimSpace(cfg.OmdbAPIKey) != "",
+		BangumiEnabled:  cfg.BangumiEnabled,
+		AniListEnabled:  cfg.AniListEnabled,
+		MangaDexEnabled: cfg.MangaDexEnabled,
+	}
+}
+
 func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query string, source string, mediaType string) (SearchResponse, error) {
 	q := strings.TrimSpace(query)
+	mType := NormalizeMediaType(mediaType)
+	src := strings.ToLower(strings.TrimSpace(source))
+
 	tmdbReady := cfg.TmdbEnabled && strings.TrimSpace(cfg.TmdbAPIKey) != ""
 	doubanReady := cfg.DoubanEnabled
+	omdbReady := cfg.OmdbEnabled && strings.TrimSpace(cfg.OmdbAPIKey) != ""
 
-	src := strings.ToLower(strings.TrimSpace(source))
+	isMangaSource := src == "bangumi" || src == "anilist" || src == "mangadex"
 	if src == "" || src == "all" {
-		src = string(cfg.PreferSource)
+		if mType == "manga" {
+			src = string(cfg.PreferMangaSource)
+		} else {
+			src = string(cfg.PreferSource)
+		}
 		if src == "" {
 			src = string(model.MetadataSourceHybrid)
 		}
+		isMangaSource = src == "bangumi" || src == "anilist" || src == "mangadex"
 	}
 
-	resp := SearchResponse{
-		Items:          []model.CatalogSeriesItem{},
-		Source:         src,
-		TmdbConfigured: tmdbReady,
-		DoubanEnabled:  doubanReady,
-	}
+	resp := p.newSearchResponse(cfg, src)
 	if q == "" {
 		return resp, nil
 	}
 
-	// 1. Direct ID / URL shortcuts (douban:12345, tmdb:94997, tt1234567, Douban/TMDB URLs)
+	// 1. Direct ID / URL shortcuts
+	if bgmID, ok := parseBangumiShortcut(q); ok && cfg.BangumiEnabled {
+		item, hit1, err := p.getBangumiDetailWithHit(ctx, cfg, bgmID)
+		if err != nil {
+			return resp, err
+		}
+		hydrated, hit2, _ := p.hydrateDetailWithHit(ctx, cfg, item)
+		resp.Items = []model.CatalogSeriesItem{hydrated}
+		resp.CacheHit = hit1 && hit2
+		return resp, nil
+	}
+	if alID, ok := parseAniListShortcut(q); ok && cfg.AniListEnabled {
+		item, hit1, err := p.getAniListDetailWithHit(ctx, cfg, alID)
+		if err != nil {
+			return resp, err
+		}
+		hydrated, hit2, _ := p.hydrateDetailWithHit(ctx, cfg, item)
+		resp.Items = []model.CatalogSeriesItem{hydrated}
+		resp.CacheHit = hit1 && hit2
+		return resp, nil
+	}
+	if mdID, ok := parseMangaDexShortcut(q); ok && cfg.MangaDexEnabled {
+		item, hit1, err := p.getMangaDexDetailWithHit(ctx, cfg, mdID)
+		if err != nil {
+			return resp, err
+		}
+		hydrated, hit2, _ := p.hydrateDetailWithHit(ctx, cfg, item)
+		resp.Items = []model.CatalogSeriesItem{hydrated}
+		resp.CacheHit = hit1 && hit2
+		return resp, nil
+	}
+
 	if dbID, ok := parseDoubanShortcut(q); ok && doubanReady {
 		item, hit1, err := p.getDoubanDetailWithHit(ctx, cfg, dbID)
 		if err != nil {
@@ -214,16 +304,48 @@ func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query s
 		return resp, nil
 	}
 
-	if imdbIDPattern.MatchString(q) && tmdbReady {
-		if item, hit1, err := p.findTMDBByIMDbWithHit(ctx, cfg, q); err == nil {
-			hydrated, hit2, _ := p.hydrateDetailWithHit(ctx, cfg, item)
-			resp.Items = []model.CatalogSeriesItem{hydrated}
-			resp.CacheHit = hit1 && hit2
-			return resp, nil
+	if imdbIDPattern.MatchString(q) {
+		if tmdbReady {
+			if item, hit1, err := p.findTMDBByIMDbWithHit(ctx, cfg, q); err == nil {
+				hydrated, hit2, _ := p.hydrateDetailWithHit(ctx, cfg, item)
+				resp.Items = []model.CatalogSeriesItem{hydrated}
+				resp.CacheHit = hit1 && hit2
+				return resp, nil
+			}
+		}
+		if omdbReady {
+			item, hit1, err := p.getOMDbDetailByIMDbWithHit(ctx, cfg, q)
+			if err == nil {
+				hydrated, hit2, _ := p.hydrateDetailWithHit(ctx, cfg, item)
+				resp.Items = []model.CatalogSeriesItem{hydrated}
+				resp.CacheHit = hit1 && hit2
+				return resp, nil
+			}
 		}
 	}
 
-	// 2. Single-source or Hybrid concurrent search
+	// 2. Manga search routing
+	if mType == "manga" || isMangaSource {
+		return p.searchManga(ctx, cfg, q, src, resp)
+	}
+
+	// 3. Dedicated OMDb search
+	if src == "omdb" {
+		if !omdbReady {
+			resp.Warnings = append(resp.Warnings, "尚未配置 OMDb API Key，请在「系统设置 → 影视元数据」中填入密钥并启用 OMDb。")
+			return resp, nil
+		}
+		items, hit, err := p.searchOMDbWithHit(ctx, cfg, q, mType)
+		if err != nil {
+			resp.Warnings = append(resp.Warnings, "OMDb 检索异常: "+err.Error())
+			return resp, nil
+		}
+		resp.Items = items
+		resp.CacheHit = hit
+		return resp, nil
+	}
+
+	// 4. Single-source or Hybrid concurrent TMDB + Douban search (with OMDb movie fallback)
 	runTMDB := (src == "tmdb" || src == "hybrid") && tmdbReady
 	runDouban := (src == "douban" || src == "hybrid") && doubanReady
 
@@ -233,6 +355,16 @@ func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query s
 	}
 	if src == "douban" && !doubanReady {
 		resp.Warnings = append(resp.Warnings, "豆瓣数据源当前已停用，请在「系统设置 → 影视元数据」中开启。")
+		return resp, nil
+	}
+	if !runTMDB && !runDouban && omdbReady && (mType == "movie" || mType == "all" || mType == "") {
+		items, hit, err := p.searchOMDbWithHit(ctx, cfg, q, mType)
+		if err != nil {
+			resp.Warnings = append(resp.Warnings, "OMDb 检索异常: "+err.Error())
+			return resp, nil
+		}
+		resp.Items = items
+		resp.CacheHit = hit
 		return resp, nil
 	}
 
@@ -250,14 +382,14 @@ func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query s
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tmdbItems, tmdbHit, tmdbErr = p.searchTMDBWithHit(ctx, cfg, q, mediaType)
+			tmdbItems, tmdbHit, tmdbErr = p.searchTMDBWithHit(ctx, cfg, q, mType)
 		}()
 	}
 	if runDouban {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			doubanItems, doubanHit, doubanErr = p.searchDoubanWithHit(ctx, cfg, q, mediaType)
+			doubanItems, doubanHit, doubanErr = p.searchDoubanWithHit(ctx, cfg, q, mType)
 		}()
 	}
 	wg.Wait()
@@ -317,11 +449,180 @@ func (p *Provider) Search(ctx context.Context, cfg model.MetadataConfig, query s
 	return resp, nil
 }
 
+func (p *Provider) searchManga(ctx context.Context, cfg model.MetadataConfig, q string, src string, resp SearchResponse) (SearchResponse, error) {
+	runBGM := (src == "bangumi" || src == "hybrid") && cfg.BangumiEnabled
+	runAL := (src == "anilist" || src == "hybrid") && cfg.AniListEnabled
+	runMD := (src == "mangadex" || src == "hybrid") && cfg.MangaDexEnabled
+
+	if src == "bangumi" && !cfg.BangumiEnabled {
+		resp.Warnings = append(resp.Warnings, "Bangumi 漫画源当前已停用，请在「系统设置 → 影视元数据」中开启。")
+		return resp, nil
+	}
+	if src == "anilist" && !cfg.AniListEnabled {
+		resp.Warnings = append(resp.Warnings, "AniList 漫画源当前已停用，请在「系统设置 → 影视元数据」中开启。")
+		return resp, nil
+	}
+	if src == "mangadex" && !cfg.MangaDexEnabled {
+		resp.Warnings = append(resp.Warnings, "MangaDex 漫画源当前已停用，请在「系统设置 → 影视元数据」中开启。")
+		return resp, nil
+	}
+	if !runBGM && !runAL && !runMD {
+		resp.Warnings = append(resp.Warnings, "所有漫画元数据源均已停用，请在「系统设置 → 影视元数据」中启用至少一个源。")
+		return resp, nil
+	}
+
+	var (
+		bgmItems, alItems, mdItems []model.CatalogSeriesItem
+		bgmHit, alHit, mdHit       bool
+		bgmErr, alErr, mdErr       error
+		wg                         sync.WaitGroup
+	)
+	if runBGM {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bgmItems, bgmHit, bgmErr = p.searchBangumiWithHit(ctx, cfg, q)
+		}()
+	}
+	if runAL {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			alItems, alHit, alErr = p.searchAniListWithHit(ctx, cfg, q)
+		}()
+	}
+	if runMD {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mdItems, mdHit, mdErr = p.searchMangaDexWithHit(ctx, cfg, q)
+		}()
+	}
+	wg.Wait()
+
+	if bgmErr != nil {
+		resp.Warnings = append(resp.Warnings, "Bangumi 检索异常: "+bgmErr.Error())
+	}
+	if alErr != nil {
+		resp.Warnings = append(resp.Warnings, "AniList 检索异常: "+alErr.Error())
+	}
+	if mdErr != nil {
+		resp.Warnings = append(resp.Warnings, "MangaDex 检索异常: "+mdErr.Error())
+	}
+
+	switch src {
+	case "bangumi":
+		resp.Items = bgmItems
+		resp.CacheHit = bgmErr == nil && bgmHit
+		return resp, nil
+	case "anilist":
+		resp.Items = alItems
+		resp.CacheHit = alErr == nil && alHit
+		return resp, nil
+	case "mangadex":
+		resp.Items = mdItems
+		resp.CacheHit = mdErr == nil && mdHit
+		return resp, nil
+	}
+
+	// Hybrid merge across Bangumi, AniList, and MangaDex
+	clusters := make([][]model.CatalogSeriesItem, 0, len(bgmItems)+len(alItems)+len(mdItems))
+	addToClusters := func(list []model.CatalogSeriesItem) {
+		for _, it := range list {
+			matched := -1
+			for ci := range clusters {
+				for _, existing := range clusters[ci] {
+					if mangaItemsMatch(existing, it) {
+						matched = ci
+						break
+					}
+				}
+				if matched >= 0 {
+					break
+				}
+			}
+			if matched >= 0 {
+				clusters[matched] = append(clusters[matched], it)
+			} else {
+				clusters = append(clusters, []model.CatalogSeriesItem{it})
+			}
+		}
+	}
+	addToClusters(bgmItems)
+	addToClusters(alItems)
+	addToClusters(mdItems)
+
+	prefer := cfg.PreferMangaSource
+	if prefer == "" {
+		prefer = model.MetadataSourceHybrid
+	}
+	merged := make([]model.CatalogSeriesItem, 0, len(clusters))
+	for _, cl := range clusters {
+		merged = append(merged, MergeMangaItems(cl, prefer))
+		if len(merged) >= 24 {
+			break
+		}
+	}
+	resp.Items = merged
+	resp.CacheHit = (!runBGM || (bgmErr == nil && bgmHit)) &&
+		(!runAL || (alErr == nil && alHit)) &&
+		(!runMD || (mdErr == nil && mdHit))
+	return resp, nil
+}
+
 func (p *Provider) Trending(ctx context.Context, cfg model.MetadataConfig, source string, mediaType string, tag string) (SearchResponse, error) {
 	tmdbReady := cfg.TmdbEnabled && strings.TrimSpace(cfg.TmdbAPIKey) != ""
 	doubanReady := cfg.DoubanEnabled
-
+	mType := NormalizeMediaType(mediaType)
 	src := strings.ToLower(strings.TrimSpace(source))
+
+	if mType == "manga" || src == "bangumi" || src == "anilist" || src == "mangadex" {
+		if src == "" || src == "hybrid" {
+			switch {
+			case cfg.PreferMangaSource == model.MetadataSourceAniList && cfg.AniListEnabled:
+				src = "anilist"
+			case cfg.PreferMangaSource == model.MetadataSourceMangaDex && cfg.MangaDexEnabled:
+				src = "mangadex"
+			case cfg.BangumiEnabled:
+				src = "bangumi"
+			case cfg.AniListEnabled:
+				src = "anilist"
+			case cfg.MangaDexEnabled:
+				src = "mangadex"
+			}
+		}
+		resp := p.newSearchResponse(cfg, src)
+		var (
+			items []model.CatalogSeriesItem
+			hit   bool
+			err   error
+		)
+		switch src {
+		case "anilist":
+			if !cfg.AniListEnabled {
+				return resp, nil
+			}
+			items, hit, err = p.trendingAniListWithHit(ctx, cfg, tag)
+		case "mangadex":
+			if !cfg.MangaDexEnabled {
+				return resp, nil
+			}
+			items, hit, err = p.trendingMangaDexWithHit(ctx, cfg, tag)
+		default:
+			if !cfg.BangumiEnabled {
+				return resp, nil
+			}
+			items, hit, err = p.trendingBangumiWithHit(ctx, cfg, tag)
+		}
+		if err != nil {
+			resp.Warnings = append(resp.Warnings, err.Error())
+			return resp, nil
+		}
+		resp.Items = items
+		resp.CacheHit = hit
+		return resp, nil
+	}
+
 	if src == "" || src == "hybrid" {
 		if src == "" && tmdbReady && cfg.PreferSource == model.MetadataSourceTMDB {
 			src = "tmdb"
@@ -332,19 +633,14 @@ func (p *Provider) Trending(ctx context.Context, cfg model.MetadataConfig, sourc
 		}
 	}
 
-	resp := SearchResponse{
-		Items:          []model.CatalogSeriesItem{},
-		Source:         src,
-		TmdbConfigured: tmdbReady,
-		DoubanEnabled:  doubanReady,
-	}
+	resp := p.newSearchResponse(cfg, src)
 
 	if src == "tmdb" {
 		if !tmdbReady {
 			resp.Warnings = append(resp.Warnings, "配置 TMDB API Key 后即可查看 TMDB 全球趋势榜单。")
 			return resp, nil
 		}
-		items, hit, err := p.trendingTMDBWithHit(ctx, cfg, mediaType)
+		items, hit, err := p.trendingTMDBWithHit(ctx, cfg, mType)
 		if err != nil {
 			resp.Warnings = append(resp.Warnings, err.Error())
 			return resp, nil
@@ -357,7 +653,7 @@ func (p *Provider) Trending(ctx context.Context, cfg model.MetadataConfig, sourc
 	if !doubanReady {
 		return resp, nil
 	}
-	items, hit, err := p.trendingDoubanWithHit(ctx, cfg, mediaType, tag)
+	items, hit, err := p.trendingDoubanWithHit(ctx, cfg, mType, tag)
 	if err != nil {
 		resp.Warnings = append(resp.Warnings, err.Error())
 		return resp, nil
@@ -367,22 +663,38 @@ func (p *Provider) Trending(ctx context.Context, cfg model.MetadataConfig, sourc
 	return resp, nil
 }
 
-// HydrateDetail enriches a candidate item with full TMDB seasons/episodes and Douban Chinese metadata/rating.
+// HydrateDetail enriches a candidate item with full TMDB seasons/episodes, Douban Chinese metadata, OMDb movie ratings,
+// or fused Bangumi/AniList/MangaDex manga metadata.
 func (p *Provider) HydrateDetail(ctx context.Context, cfg model.MetadataConfig, seed model.CatalogSeriesItem) (model.CatalogSeriesItem, error) {
 	item, _, err := p.hydrateDetailWithHit(ctx, cfg, seed)
 	return item, err
 }
 
+func isMangaSeed(seed model.CatalogSeriesItem) bool {
+	return NormalizeMediaType(seed.MediaType) == "manga" ||
+		seed.SeriesType == model.SeriesManga ||
+		seed.BangumiID > 0 ||
+		seed.AniListID > 0 ||
+		strings.TrimSpace(seed.MangaDexID) != ""
+}
+
 func (p *Provider) hydrateDetailWithHit(ctx context.Context, cfg model.MetadataConfig, seed model.CatalogSeriesItem) (model.CatalogSeriesItem, bool, error) {
 	tmdbReady := cfg.TmdbEnabled && strings.TrimSpace(cfg.TmdbAPIKey) != ""
 	doubanReady := cfg.DoubanEnabled
+	omdbReady := cfg.OmdbEnabled && strings.TrimSpace(cfg.OmdbAPIKey) != ""
 	cleanDoubanID := strings.TrimSpace(seed.DoubanID)
 	cleanImdbID := strings.TrimSpace(seed.ImdbID)
+	cleanMDID := strings.TrimSpace(seed.MangaDexID)
+	manga := isMangaSeed(seed)
 
-	if seed.TmdbID > 0 || cleanDoubanID != "" || cleanImdbID != "" {
+	hasExternalID := seed.TmdbID > 0 || cleanDoubanID != "" || cleanImdbID != "" ||
+		seed.BangumiID > 0 || seed.AniListID > 0 || cleanMDID != ""
+
+	if hasExternalID {
 		cacheKey := fmt.Sprintf(
-			"hydrate:%s:%s:tmdb=%t(%s,%s):db=%t(%s,%s):mt=%s:tid=%d:did=%s:iid=%s",
+			"hydrate:%s:%s:%s:tmdb=%t(%s,%s):db=%t(%s,%s):omdb=%t(%s):bgm=%t(%s):al=%t(%s):md=%t(%s,%s):mt=%s:tid=%d:did=%s:iid=%s:bid=%d:aid=%d:mid=%s",
 			cfg.PreferSource,
+			cfg.PreferMangaSource,
 			cfg.TmdbLanguage,
 			tmdbReady,
 			cfg.TmdbBaseURL,
@@ -390,27 +702,62 @@ func (p *Provider) hydrateDetailWithHit(ctx context.Context, cfg model.MetadataC
 			doubanReady,
 			cfg.DoubanBaseURL,
 			cfg.DoubanMobileURL,
-			strings.ToLower(strings.TrimSpace(seed.MediaType)),
+			omdbReady,
+			cfg.OmdbBaseURL,
+			cfg.BangumiEnabled,
+			cfg.BangumiBaseURL,
+			cfg.AniListEnabled,
+			cfg.AniListBaseURL,
+			cfg.MangaDexEnabled,
+			cfg.MangaDexBaseURL,
+			cfg.MangaDexCoverBaseURL,
+			NormalizeMediaType(seed.MediaType),
 			seed.TmdbID,
 			cleanDoubanID,
 			cleanImdbID,
+			seed.BangumiID,
+			seed.AniListID,
+			cleanMDID,
 		)
 		label := strings.TrimSpace(seed.Title)
 		if label == "" {
-			if seed.TmdbID > 0 {
+			switch {
+			case seed.BangumiID > 0:
+				label = fmt.Sprintf("Bangumi #%d", seed.BangumiID)
+			case seed.AniListID > 0:
+				label = fmt.Sprintf("AniList #%d", seed.AniListID)
+			case cleanMDID != "":
+				label = "MangaDex #" + cleanMDID
+			case seed.TmdbID > 0:
 				label = fmt.Sprintf("TMDB #%d", seed.TmdbID)
-			} else if cleanDoubanID != "" {
+			case cleanDoubanID != "":
 				label = "豆瓣 #" + cleanDoubanID
-			} else {
+			default:
 				label = "IMDb " + cleanImdbID
+			}
+		}
+		metaSource := string(cfg.PreferSource)
+		if manga {
+			metaSource = string(cfg.PreferMangaSource)
+			if metaSource == "" {
+				metaSource = string(model.MetadataSourceHybrid)
 			}
 		}
 		item, hit, err := cachedFetch(ctx, p, cfg, cacheKey, dataFetchMeta{
 			Category: "hydrate",
-			Source:   string(cfg.PreferSource),
+			Source:   metaSource,
 			Label:    label,
 		}, cacheDetailTTL(cfg), p.detailFlights, func(runCtx context.Context) (model.CatalogSeriesItem, error) {
-			hydrated, fetched, hErr := p.hydrateDetailUncached(runCtx, cfg, seed, tmdbReady, doubanReady)
+			var (
+				hydrated model.CatalogSeriesItem
+				fetched  bool
+				hErr     error
+			)
+			if manga {
+				hydrated, fetched, hErr = p.hydrateMangaDetailUncached(runCtx, cfg, seed)
+			} else {
+				hydrated, fetched, hErr = p.hydrateDetailUncached(runCtx, cfg, seed, tmdbReady, doubanReady, omdbReady)
+			}
 			if hErr != nil {
 				return model.CatalogSeriesItem{}, hErr
 			}
@@ -428,11 +775,152 @@ func (p *Provider) hydrateDetailWithHit(ctx context.Context, cfg model.MetadataC
 		return item, hit, nil
 	}
 
-	hydrated, _, err := p.hydrateDetailUncached(ctx, cfg, seed, tmdbReady, doubanReady)
+	if manga {
+		hydrated, _, err := p.hydrateMangaDetailUncached(ctx, cfg, seed)
+		return hydrated, false, err
+	}
+	hydrated, _, err := p.hydrateDetailUncached(ctx, cfg, seed, tmdbReady, doubanReady, omdbReady)
 	return hydrated, false, err
 }
 
-func (p *Provider) hydrateDetailUncached(ctx context.Context, cfg model.MetadataConfig, seed model.CatalogSeriesItem, tmdbReady bool, doubanReady bool) (model.CatalogSeriesItem, bool, error) {
+func (p *Provider) hydrateMangaDetailUncached(ctx context.Context, cfg model.MetadataConfig, seed model.CatalogSeriesItem) (model.CatalogSeriesItem, bool, error) {
+	var collected []model.CatalogSeriesItem
+	var hasBGM, hasAL, hasMD bool
+
+	// Step 1: Fetch any direct IDs present on seed
+	if seed.BangumiID > 0 && cfg.BangumiEnabled {
+		if b, err := p.GetBangumiDetail(ctx, cfg, seed.BangumiID); err == nil && b.Title != "" {
+			collected = append(collected, b)
+			hasBGM = true
+		}
+	}
+	if seed.AniListID > 0 && cfg.AniListEnabled {
+		if a, err := p.GetAniListDetail(ctx, cfg, seed.AniListID); err == nil && a.Title != "" {
+			collected = append(collected, a)
+			hasAL = true
+		}
+	}
+	if strings.TrimSpace(seed.MangaDexID) != "" && cfg.MangaDexEnabled {
+		if m, err := p.GetMangaDexDetail(ctx, cfg, seed.MangaDexID); err == nil && m.Title != "" {
+			collected = append(collected, m)
+			hasMD = true
+			if seed.AniListID == 0 && m.AniListID > 0 {
+				seed.AniListID = m.AniListID
+				if cfg.AniListEnabled && !hasAL {
+					if a, err2 := p.GetAniListDetail(ctx, cfg, m.AniListID); err2 == nil && a.Title != "" {
+						collected = append(collected, a)
+						hasAL = true
+					}
+				}
+			}
+		}
+	}
+
+	// Build reference item for cross-source matching
+	var ref model.CatalogSeriesItem
+	if len(collected) > 0 {
+		ref = collected[0]
+	} else {
+		ref = seed
+	}
+	lookupQueries := func() []string {
+		seen := map[string]bool{}
+		var qs []string
+		for _, q := range []string{ref.Title, ref.OriginalTitle, seed.Title, seed.OriginalTitle} {
+			clean := strings.TrimSpace(q)
+			if clean == "" {
+				continue
+			}
+			k := strings.ToLower(clean)
+			if !seen[k] {
+				seen[k] = true
+				qs = append(qs, clean)
+			}
+		}
+		return qs
+	}()
+
+	// Step 2: Cross-match missing manga providers when we have a reference title
+	if len(collected) > 0 && len(lookupQueries) > 0 {
+		if !hasBGM && cfg.BangumiEnabled {
+			for _, q := range lookupQueries {
+				if list, err := p.SearchBangumi(ctx, cfg, q); err == nil {
+					matched := false
+					for _, cand := range list {
+						if mangaItemsMatch(ref, cand) {
+							if full, err2 := p.GetBangumiDetail(ctx, cfg, cand.BangumiID); err2 == nil && full.Title != "" {
+								collected = append(collected, full)
+							} else {
+								collected = append(collected, cand)
+							}
+							hasBGM = true
+							matched = true
+							break
+						}
+					}
+					if matched {
+						break
+					}
+				}
+			}
+		}
+		if !hasAL && cfg.AniListEnabled {
+			for _, q := range lookupQueries {
+				if list, err := p.SearchAniList(ctx, cfg, q); err == nil {
+					matched := false
+					for _, cand := range list {
+						if mangaItemsMatch(ref, cand) {
+							if full, err2 := p.GetAniListDetail(ctx, cfg, cand.AniListID); err2 == nil && full.Title != "" {
+								collected = append(collected, full)
+							} else {
+								collected = append(collected, cand)
+							}
+							hasAL = true
+							matched = true
+							break
+						}
+					}
+					if matched {
+						break
+					}
+				}
+			}
+		}
+		if !hasMD && cfg.MangaDexEnabled {
+			for _, q := range lookupQueries {
+				if list, err := p.SearchMangaDex(ctx, cfg, q); err == nil {
+					matched := false
+					for _, cand := range list {
+						if mangaItemsMatch(ref, cand) {
+							if full, err2 := p.GetMangaDexDetail(ctx, cfg, cand.MangaDexID); err2 == nil && full.Title != "" {
+								collected = append(collected, full)
+							} else {
+								collected = append(collected, cand)
+							}
+							hasMD = true
+							matched = true
+							break
+						}
+					}
+					if matched {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	if len(collected) == 0 {
+		return seed, false, nil
+	}
+	prefer := cfg.PreferMangaSource
+	if prefer == "" {
+		prefer = model.MetadataSourceHybrid
+	}
+	return MergeMangaItems(collected, prefer), true, nil
+}
+
+func (p *Provider) hydrateDetailUncached(ctx context.Context, cfg model.MetadataConfig, seed model.CatalogSeriesItem, tmdbReady bool, doubanReady bool, omdbReady bool) (model.CatalogSeriesItem, bool, error) {
 	var (
 		doubanDetail  model.CatalogSeriesItem
 		hasDouban     bool
@@ -461,7 +949,7 @@ func (p *Provider) hydrateDetailUncached(ctx context.Context, cfg model.Metadata
 
 	// Step 2: Resolve TmdbID if missing and TMDB is configured
 	targetTmdbID := seed.TmdbID
-	targetMediaType := seed.MediaType
+	targetMediaType := NormalizeMediaType(seed.MediaType)
 	if targetTmdbID == 0 && tmdbReady {
 		if seed.ImdbID != "" {
 			if found, err := p.FindTMDBByIMDb(ctx, cfg, seed.ImdbID); err == nil && found.TmdbID > 0 {
@@ -503,7 +991,7 @@ func (p *Provider) hydrateDetailUncached(ctx context.Context, cfg model.Metadata
 		}
 	}
 
-	// Step 3: Fetch full TMDB detail (including seasons & real episode titles/airDates)
+	// Step 3: Fetch full TMDB detail (including seasons & real episode titles/airDates or rich movie info)
 	if targetTmdbID > 0 && tmdbReady {
 		if t, err := p.GetTMDBDetail(ctx, cfg, targetMediaType, targetTmdbID); err == nil && t.Title != "" {
 			tmdbDetail = t
@@ -533,14 +1021,61 @@ func (p *Provider) hydrateDetailUncached(ctx context.Context, cfg model.Metadata
 		}
 	}
 
+	var result model.CatalogSeriesItem
+	var fetched bool
 	switch {
 	case hasTMDB && hasDouban:
-		return MergeMetadataItems(tmdbDetail, doubanDetail, cfg.PreferSource), true, nil
+		result = MergeMetadataItems(tmdbDetail, doubanDetail, cfg.PreferSource)
+		fetched = true
 	case hasTMDB:
-		return tmdbDetail, true, nil
+		result = tmdbDetail
+		fetched = true
 	case hasDouban:
-		return doubanDetail, doubanFetched, nil
+		result = doubanDetail
+		fetched = doubanFetched
 	default:
-		return seed, false, nil
+		result = seed
+		fetched = false
 	}
+
+	// Step 5: Enrich movies (or IMDb-linked entries) with OMDb ratings, certification, box office, awards & writers
+	if omdbReady {
+		targetIMDb := strings.TrimSpace(result.ImdbID)
+		if targetIMDb == "" {
+			targetIMDb = strings.TrimSpace(seed.ImdbID)
+		}
+		var (
+			omdbItem model.CatalogSeriesItem
+			omdbErr  error
+			tried    bool
+		)
+		if targetIMDb != "" {
+			tried = true
+			omdbItem, omdbErr = p.GetOMDbDetailByIMDb(ctx, cfg, targetIMDb)
+		} else if NormalizeMediaType(result.MediaType) == "movie" || NormalizeMediaType(seed.MediaType) == "movie" {
+			lookupTitle := strings.TrimSpace(result.OriginalTitle)
+			if lookupTitle == "" || containsCJK(lookupTitle) {
+				if strings.TrimSpace(result.Title) != "" && !containsCJK(result.Title) {
+					lookupTitle = strings.TrimSpace(result.Title)
+				}
+			}
+			if lookupTitle == "" {
+				lookupTitle = strings.TrimSpace(result.Title)
+			}
+			if lookupTitle != "" {
+				tried = true
+				omdbItem, omdbErr = p.GetOMDbDetailByTitle(ctx, cfg, lookupTitle, result.Year)
+			}
+		}
+		if tried && omdbErr == nil && omdbItem.Title != "" {
+			if !fetched {
+				result = omdbItem
+			} else {
+				result = MergeOMDbMetadata(result, omdbItem)
+			}
+			fetched = true
+		}
+	}
+
+	return result, fetched, nil
 }

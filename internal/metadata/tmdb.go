@@ -383,7 +383,7 @@ func (p *Provider) TrendingTMDB(ctx context.Context, cfg model.MetadataConfig, m
 
 func (p *Provider) trendingTMDBWithHit(ctx context.Context, cfg model.MetadataConfig, mediaType string) ([]model.CatalogSeriesItem, bool, error) {
 	mType := strings.ToLower(strings.TrimSpace(mediaType))
-	if mType != "tv" && mType != "movie" {
+	if mType != "tv" && mType != "movie" && mType != "all" {
 		mType = "tv"
 	}
 
@@ -832,24 +832,35 @@ func (p *Provider) fetchTMDBSeasonsConcurrently(
 
 func (p *Provider) fetchTMDBMovieDetail(ctx context.Context, client *http.Client, cfg model.MetadataConfig, tmdbID int) (model.CatalogSeriesItem, error) {
 	params := url.Values{}
-	params.Set("append_to_response", "external_ids,credits")
+	params.Set("append_to_response", "external_ids,credits,release_dates")
 
 	var detail struct {
 		ID               int      `json:"id"`
 		ImdbID           string   `json:"imdb_id"`
 		Title            string   `json:"title"`
 		OriginalTitle    string   `json:"original_title"`
+		Tagline          string   `json:"tagline"`
 		Overview         string   `json:"overview"`
 		Status           string   `json:"status"`
 		ReleaseDate      string   `json:"release_date"`
 		Runtime          int      `json:"runtime"`
+		Budget           int64    `json:"budget"`
+		Revenue          int64    `json:"revenue"`
 		PosterPath       string   `json:"poster_path"`
 		BackdropPath     string   `json:"backdrop_path"`
 		VoteAverage      float64  `json:"vote_average"`
 		VoteCount        int      `json:"vote_count"`
 		OriginalLanguage string   `json:"original_language"`
 		OriginCountry    []string `json:"origin_country"`
-		Genres           []struct {
+		ProductionCountries []struct {
+			ISO3166_1 string `json:"iso_3166_1"`
+			Name      string `json:"name"`
+		} `json:"production_countries"`
+		BelongsToCollection *struct {
+			ID   int    `json:"id"`
+			Name string `json:"name"`
+		} `json:"belongs_to_collection"`
+		Genres []struct {
 			ID   int    `json:"id"`
 			Name string `json:"name"`
 		} `json:"genres"`
@@ -859,13 +870,22 @@ func (p *Provider) fetchTMDBMovieDetail(ctx context.Context, client *http.Client
 		ExternalIDs struct {
 			ImdbID string `json:"imdb_id"`
 		} `json:"external_ids"`
+		ReleaseDates struct {
+			Results []struct {
+				ISO3166_1    string `json:"iso_3166_1"`
+				ReleaseDates []struct {
+					Certification string `json:"certification"`
+				} `json:"release_dates"`
+			} `json:"results"`
+		} `json:"release_dates"`
 		Credits struct {
 			Cast []struct {
 				Name string `json:"name"`
 			} `json:"cast"`
 			Crew []struct {
-				Name string `json:"name"`
-				Job  string `json:"job"`
+				Name       string `json:"name"`
+				Job        string `json:"job"`
+				Department string `json:"department"`
 			} `json:"crew"`
 		} `json:"credits"`
 	}
@@ -934,13 +954,38 @@ func (p *Provider) fetchTMDBMovieDetail(ctx context.Context, client *http.Client
 	}
 
 	directors := make([]string, 0, 3)
+	writers := make([]string, 0, 4)
+	seenWriter := map[string]bool{}
 	for _, cr := range detail.Credits.Crew {
-		if strings.EqualFold(cr.Job, "Director") && strings.TrimSpace(cr.Name) != "" {
-			directors = append(directors, strings.TrimSpace(cr.Name))
+		name := strings.TrimSpace(cr.Name)
+		if name == "" {
+			continue
 		}
-		if len(directors) >= 3 {
-			break
+		job := strings.ToLower(strings.TrimSpace(cr.Job))
+		dept := strings.ToLower(strings.TrimSpace(cr.Department))
+		if job == "director" && len(directors) < 3 {
+			directors = append(directors, name)
 		}
+		if (dept == "writing" || job == "screenplay" || job == "writer" || job == "story") && !seenWriter[name] && len(writers) < 4 {
+			seenWriter[name] = true
+			writers = append(writers, name)
+		}
+	}
+
+	originCountries := detail.OriginCountry
+	if len(originCountries) == 0 && len(detail.ProductionCountries) > 0 {
+		originCountries = make([]string, 0, len(detail.ProductionCountries))
+		for _, pc := range detail.ProductionCountries {
+			if code := strings.TrimSpace(pc.ISO3166_1); code != "" {
+				originCountries = append(originCountries, code)
+			}
+		}
+	}
+
+	cert := pickTMDBMovieCertification(detail.ReleaseDates.Results)
+	collectionName := ""
+	if detail.BelongsToCollection != nil {
+		collectionName = strings.TrimSpace(detail.BelongsToCollection.Name)
 	}
 
 	today := time.Now().Format("2006-01-02")
@@ -986,9 +1031,16 @@ func (p *Provider) fetchTMDBMovieDetail(ctx context.Context, client *http.Client
 		BackdropURL:       buildTMDBImageURL(cfg.TmdbImageBaseURL, detail.BackdropPath, "w1280"),
 		Rating:            math.Round(detail.VoteAverage*10) / 10,
 		VoteCount:         detail.VoteCount,
+		ReleaseDate:       strings.TrimSpace(detail.ReleaseDate),
+		Tagline:           strings.TrimSpace(detail.Tagline),
+		Certification:     cert,
+		CollectionName:    collectionName,
+		Budget:            detail.Budget,
+		Revenue:           detail.Revenue,
+		Writers:           writers,
 		Cast:              cast,
 		Directors:         directors,
-		OriginCountry:     strings.Join(detail.OriginCountry, "/"),
+		OriginCountry:     strings.Join(originCountries, "/"),
 		Network:           studio,
 		Status:            serStatus,
 		SeriesType:        sType,
@@ -1000,6 +1052,40 @@ func (p *Provider) fetchTMDBMovieDetail(ctx context.Context, client *http.Client
 		EpisodesPerSeason: 1,
 		Seasons:           seasons,
 	}, nil
+}
+
+func pickTMDBMovieCertification(results []struct {
+	ISO3166_1    string `json:"iso_3166_1"`
+	ReleaseDates []struct {
+		Certification string `json:"certification"`
+	} `json:"release_dates"`
+}) string {
+	find := func(region string) string {
+		for _, r := range results {
+			if !strings.EqualFold(strings.TrimSpace(r.ISO3166_1), region) {
+				continue
+			}
+			for _, rd := range r.ReleaseDates {
+				if c := strings.TrimSpace(rd.Certification); c != "" {
+					return c
+				}
+			}
+		}
+		return ""
+	}
+	for _, pref := range []string{"US", "CN", "HK", "TW"} {
+		if c := find(pref); c != "" {
+			return c
+		}
+	}
+	for _, r := range results {
+		for _, rd := range r.ReleaseDates {
+			if c := strings.TrimSpace(rd.Certification); c != "" {
+				return c
+			}
+		}
+	}
+	return ""
 }
 
 // TestTMDB validates TMDB API connectivity and authentication credentials.

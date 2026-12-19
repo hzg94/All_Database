@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -33,6 +34,15 @@ import type {
 } from '@/types';
 import { GlassSelect } from './GlassSelect';
 
+type MetadataTestTarget =
+  | 'tmdb'
+  | 'douban'
+  | 'omdb'
+  | 'bangumi'
+  | 'anilist'
+  | 'mangadex'
+  | 'all';
+
 interface MetadataTestOutcome {
   ok: boolean;
   latencyMs: number;
@@ -46,7 +56,7 @@ interface MetadataSettingsPanelProps {
   canEdit: boolean;
   onSave: (config: MetadataConfig) => Promise<void>;
   onTest: (
-    target: 'tmdb' | 'douban' | 'all',
+    target: MetadataTestTarget,
     config: MetadataConfig
   ) => Promise<MetadataTestOutcome>;
   onBootstrapUpdated?: (bootstrap: BootstrapPayload) => void;
@@ -63,7 +73,19 @@ const DEFAULT_METADATA_CONFIG: MetadataConfig = {
   doubanBaseUrl: 'https://movie.douban.com',
   doubanMobileUrl: '',
   doubanCookie: '',
+  omdbEnabled: false,
+  omdbApiKey: '',
+  omdbBaseUrl: 'https://www.omdbapi.com',
+  bangumiEnabled: true,
+  bangumiAccessToken: '',
+  bangumiBaseUrl: 'https://api.bgm.tv',
+  anilistEnabled: true,
+  anilistBaseUrl: 'https://graphql.anilist.co',
+  mangadexEnabled: true,
+  mangadexBaseUrl: 'https://api.mangadex.org',
+  mangadexCoverBaseUrl: 'https://uploads.mangadex.org',
   preferSource: 'hybrid',
+  preferMangaSource: 'hybrid',
   enableImageProxy: true,
   httpProxy: '',
   cacheEnabled: true,
@@ -99,12 +121,14 @@ export function MetadataSettingsPanel({
   }));
   const [showTmdbKey, setShowTmdbKey] = useState(false);
   const [showDoubanToken, setShowDoubanToken] = useState(false);
+  const [showOmdbKey, setShowOmdbKey] = useState(false);
+  const [showBgmToken, setShowBgmToken] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [testingTarget, setTestingTarget] = useState<
-    'tmdb' | 'douban' | 'all' | null
-  >(null);
+  const [testingTarget, setTestingTarget] = useState<MetadataTestTarget | null>(
+    null
+  );
   const [testResults, setTestResults] = useState<
-    Partial<Record<'tmdb' | 'douban' | 'all', MetadataTestOutcome>>
+    Partial<Record<MetadataTestTarget, MetadataTestOutcome>>
   >({});
   const [cacheStats, setCacheStats] = useState<MetadataCacheStats | undefined>(
     initialCacheStats
@@ -156,7 +180,7 @@ export function MetadataSettingsPanel({
     void loadCacheStats();
   }, [loadCacheStats, metadata]);
 
-  const handleTest = async (target: 'tmdb' | 'douban' | 'all') => {
+  const handleTest = async (target: MetadataTestTarget) => {
     setTestingTarget(target);
     try {
       const res = await onTest(target, draft);
@@ -262,7 +286,7 @@ export function MetadataSettingsPanel({
     }
   };
 
-  const renderTestBadge = (target: 'tmdb' | 'douban' | 'all') => {
+  const renderTestBadge = (target: MetadataTestTarget) => {
     const res = testResults[target];
     if (!res) return null;
     return (
@@ -300,10 +324,10 @@ export function MetadataSettingsPanel({
             </div>
             <div>
               <h3 className="text-base font-semibold text-slate-900">
-                TMDB × 豆瓣双源元数据融合引擎
+                影视 × 漫画多源元数据融合引擎
               </h3>
               <p className="mt-0.5 text-xs text-slate-500 leading-relaxed max-w-3xl">
-                入库与刷新时自动并发聚合豆瓣中文译名、剧情简介、豆瓣评分演职员，以及 TMDB 精确分季/分集标题、首播排期与高清海报；内置服务端图片缓存通道。
+                剧集/电影支持 TMDB × 豆瓣 × OMDb（IMDb/烂番茄/Metacritic/票房/奖项/分级）三源增强融合；漫画支持 Bangumi × AniList × MangaDex 三源自动聚合与卷话目录。
               </p>
             </div>
           </div>
@@ -321,7 +345,7 @@ export function MetadataSettingsPanel({
                 ) : (
                   <PlugZap className="h-3.5 w-3.5" />
                 )}
-                一键检测双源连通性
+                一键检测全部元数据源
               </button>
             )}
             {isAdmin && (
@@ -709,6 +733,345 @@ export function MetadataSettingsPanel({
         </section>
       </div>
 
+      {/* OMDb Movie Ratings & Details Provider */}
+      <section className="glass-panel rounded-2xl p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/12 border border-amber-500/20 text-amber-600">
+              <Film className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h4 className="text-sm font-semibold text-slate-900">
+                  OMDb 电影增强评分 (IMDb / 烂番茄 / Metacritic)
+                </h4>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium border ${
+                    draft.omdbEnabled
+                      ? (draft.omdbApiKey ?? '').trim()
+                        ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700'
+                        : 'border-amber-500/25 bg-amber-500/10 text-amber-700'
+                      : 'border-slate-900/10 bg-slate-900/[0.04] text-slate-500'
+                  }`}
+                >
+                  {!draft.omdbEnabled
+                    ? '已停用'
+                    : (draft.omdbApiKey ?? '').trim()
+                      ? '密钥已配置'
+                      : '待填 API Key'}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-500">
+                为电影补充 IMDb、烂番茄、Metacritic 评分、MPAA 分级、北美票房、奖项与编剧信息
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                disabled={!isAdmin}
+                checked={Boolean(draft.omdbEnabled)}
+                onChange={(e) =>
+                  setDraft({ ...draft, omdbEnabled: e.target.checked })
+                }
+                className="h-4 w-4 rounded border-slate-300 accent-amber-600"
+              />
+              启用 OMDb
+            </label>
+            {canEdit && (
+              <button
+                type="button"
+                disabled={testingTarget !== null}
+                onClick={() => void handleTest('omdb')}
+                className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-amber-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50"
+              >
+                {testingTarget === 'omdb' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <PlugZap className="h-3.5 w-3.5" />
+                )}
+                测试 OMDb 连接
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <label className="block text-xs">
+            <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
+              <KeyRound className="h-3.5 w-3.5 text-amber-600" />
+              OMDb API Key
+            </span>
+            <div className="relative mt-1.5">
+              <input
+                type={showOmdbKey ? 'text' : 'password'}
+                disabled={!isAdmin}
+                value={draft.omdbApiKey ?? ''}
+                onChange={(e) =>
+                  setDraft({ ...draft, omdbApiKey: e.target.value })
+                }
+                placeholder="选填（或通过环境变量 OMDB_API_KEY 配置）"
+                className="glass-control w-full rounded-xl py-2 pl-3 pr-9 font-mono text-xs text-slate-900 placeholder:text-slate-400"
+              />
+              <button
+                type="button"
+                onClick={() => setShowOmdbKey((v) => !v)}
+                aria-label={showOmdbKey ? '隐藏密钥' : '显示密钥'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+              >
+                {showOmdbKey ? (
+                  <EyeOff className="h-3.5 w-3.5" />
+                ) : (
+                  <Eye className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+          </label>
+
+          <label className="block text-xs">
+            <span className="text-slate-600 font-medium">OMDb API 服务地址</span>
+            <input
+              type="text"
+              disabled={!isAdmin}
+              value={draft.omdbBaseUrl ?? 'https://www.omdbapi.com'}
+              onChange={(e) =>
+                setDraft({ ...draft, omdbBaseUrl: e.target.value })
+              }
+              placeholder="https://www.omdbapi.com"
+              className="glass-control mt-1.5 w-full rounded-xl px-3 py-2 font-mono text-xs text-slate-900"
+            />
+          </label>
+        </div>
+
+        {renderTestBadge('omdb')}
+      </section>
+
+      {/* Manga Metadata Providers Section */}
+      <section className="glass-panel rounded-2xl p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-500/12 border border-orange-500/20 text-orange-600">
+              <BookOpen className="h-5 w-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">
+                漫画元数据源（Bangumi × AniList × MangaDex）
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500 leading-relaxed max-w-3xl">
+                三源免密钥开箱即用：Bangumi 提供中文标题/简介/评分与出版信息，AniList 补充卷话总数与原名评分，MangaDex 提供 `/aggregate` 精确卷话目录与多语种封面。
+              </p>
+            </div>
+          </div>
+
+          <div className="w-full sm:w-64 text-xs">
+            <span className="text-slate-600 font-medium">漫画默认检索策略</span>
+            <div className="mt-1">
+              <GlassSelect
+                ariaLabel="漫画默认检索策略"
+                value={draft.preferMangaSource ?? 'hybrid'}
+                onChange={(val) => {
+                  if (!isAdmin) return;
+                  setDraft({ ...draft, preferMangaSource: val as MetadataSource });
+                }}
+                className="w-full"
+                options={[
+                  { value: 'hybrid', label: '三源智能融合（推荐）' },
+                  { value: 'bangumi', label: 'Bangumi 优先（中文信息）' },
+                  { value: 'anilist', label: 'AniList 优先（评分与卷话）' },
+                  { value: 'mangadex', label: 'MangaDex 优先（章节目录）' },
+                ]}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          {/* Bangumi Card */}
+          <div className="rounded-xl border border-slate-900/10 bg-white/55 dark:bg-white/[0.03] p-4 flex flex-col justify-between space-y-3">
+            <div className="space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-semibold text-slate-900">Bangumi 番组计划</h4>
+                  <p className="text-[11px] text-slate-500 mt-0.5">支持 `bgm:123` 快捷检索</p>
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    disabled={!isAdmin}
+                    checked={draft.bangumiEnabled ?? true}
+                    onChange={(e) =>
+                      setDraft({ ...draft, bangumiEnabled: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 rounded border-slate-300 accent-pink-600"
+                  />
+                  启用
+                </label>
+              </div>
+              <label className="block text-xs">
+                <span className="text-slate-600">API 地址</span>
+                <input
+                  type="text"
+                  disabled={!isAdmin}
+                  value={draft.bangumiBaseUrl ?? 'https://api.bgm.tv'}
+                  onChange={(e) =>
+                    setDraft({ ...draft, bangumiBaseUrl: e.target.value })
+                  }
+                  className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 font-mono text-[11px] text-slate-900"
+                />
+              </label>
+              <label className="block text-xs">
+                <span className="text-slate-600">Access Token（可选）</span>
+                <div className="relative mt-1">
+                  <input
+                    type={showBgmToken ? 'text' : 'password'}
+                    disabled={!isAdmin}
+                    value={draft.bangumiAccessToken ?? ''}
+                    onChange={(e) =>
+                      setDraft({ ...draft, bangumiAccessToken: e.target.value })
+                    }
+                    placeholder="留空免密钥（或 BANGUMI_ACCESS_TOKEN）"
+                    className="glass-control w-full rounded-xl py-1.5 pl-3 pr-8 font-mono text-[11px] text-slate-900 placeholder:text-slate-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowBgmToken((v) => !v)}
+                    aria-label={showBgmToken ? '隐藏令牌' : '显示令牌'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    {showBgmToken ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                  </button>
+                </div>
+              </label>
+              {renderTestBadge('bangumi')}
+            </div>
+            {canEdit && (
+              <button
+                type="button"
+                disabled={testingTarget !== null}
+                onClick={() => void handleTest('bangumi')}
+                className="glass-control w-full inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-pink-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50"
+              >
+                {testingTarget === 'bangumi' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
+                测试 Bangumi 连接
+              </button>
+            )}
+          </div>
+
+          {/* AniList Card */}
+          <div className="rounded-xl border border-slate-900/10 bg-white/55 dark:bg-white/[0.03] p-4 flex flex-col justify-between space-y-3">
+            <div className="space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-semibold text-slate-900">AniList GraphQL</h4>
+                  <p className="text-[11px] text-slate-500 mt-0.5">免密钥 · 支持 `anilist:123`</p>
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    disabled={!isAdmin}
+                    checked={draft.anilistEnabled ?? true}
+                    onChange={(e) =>
+                      setDraft({ ...draft, anilistEnabled: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"
+                  />
+                  启用
+                </label>
+              </div>
+              <label className="block text-xs">
+                <span className="text-slate-600">GraphQL 地址</span>
+                <input
+                  type="text"
+                  disabled={!isAdmin}
+                  value={draft.anilistBaseUrl ?? 'https://graphql.anilist.co'}
+                  onChange={(e) =>
+                    setDraft({ ...draft, anilistBaseUrl: e.target.value })
+                  }
+                  className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 font-mono text-[11px] text-slate-900"
+                />
+              </label>
+              <div className="rounded-lg border border-slate-900/6 bg-white/40 dark:bg-white/[0.02] px-2.5 py-2 text-[11px] text-slate-500 leading-relaxed">
+                提供卷数、话数、高清封面、日文原名与标准化十分制评分。
+              </div>
+              {renderTestBadge('anilist')}
+            </div>
+            {canEdit && (
+              <button
+                type="button"
+                disabled={testingTarget !== null}
+                onClick={() => void handleTest('anilist')}
+                className="glass-control w-full inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50"
+              >
+                {testingTarget === 'anilist' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
+                测试 AniList 连接
+              </button>
+            )}
+          </div>
+
+          {/* MangaDex Card */}
+          <div className="rounded-xl border border-slate-900/10 bg-white/55 dark:bg-white/[0.03] p-4 flex flex-col justify-between space-y-3">
+            <div className="space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-semibold text-slate-900">MangaDex REST v5</h4>
+                  <p className="text-[11px] text-slate-500 mt-0.5">免密钥 · 支持 `mangadex:uuid`</p>
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    disabled={!isAdmin}
+                    checked={draft.mangadexEnabled ?? true}
+                    onChange={(e) =>
+                      setDraft({ ...draft, mangadexEnabled: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 rounded border-slate-300 accent-orange-600"
+                  />
+                  启用
+                </label>
+              </div>
+              <label className="block text-xs">
+                <span className="text-slate-600">API 服务地址</span>
+                <input
+                  type="text"
+                  disabled={!isAdmin}
+                  value={draft.mangadexBaseUrl ?? 'https://api.mangadex.org'}
+                  onChange={(e) =>
+                    setDraft({ ...draft, mangadexBaseUrl: e.target.value })
+                  }
+                  className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 font-mono text-[11px] text-slate-900"
+                />
+              </label>
+              <label className="block text-xs">
+                <span className="text-slate-600">封面 CDN 地址</span>
+                <input
+                  type="text"
+                  disabled={!isAdmin}
+                  value={draft.mangadexCoverBaseUrl ?? 'https://uploads.mangadex.org'}
+                  onChange={(e) =>
+                    setDraft({ ...draft, mangadexCoverBaseUrl: e.target.value })
+                  }
+                  className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 font-mono text-[11px] text-slate-900"
+                />
+              </label>
+              {renderTestBadge('mangadex')}
+            </div>
+            {canEdit && (
+              <button
+                type="button"
+                disabled={testingTarget !== null}
+                onClick={() => void handleTest('mangadex')}
+                className="glass-control w-full inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-orange-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50"
+              >
+                {testingTarget === 'mangadex' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
+                测试 MangaDex 连接
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* Persistent Two-Tier Metadata & Poster Cache Section */}
       <section className="glass-panel rounded-2xl p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -901,6 +1264,10 @@ export function MetadataSettingsPanel({
             <p className="text-[11px] text-slate-500 truncate">
               TMDB {cacheStats?.tmdbDataEntries ?? 0} ·{' '}
               {tr('豆瓣', 'Douban')} {cacheStats?.doubanDataEntries ?? 0} ·{' '}
+              OMDb {cacheStats?.omdbDataEntries ?? 0} ·{' '}
+              BGM {cacheStats?.bangumiDataEntries ?? 0} ·{' '}
+              AL {cacheStats?.anilistDataEntries ?? 0} ·{' '}
+              MD {cacheStats?.mangadexDataEntries ?? 0} ·{' '}
               {tr('融合', 'Hybrid')} {cacheStats?.hybridDataEntries ?? 0}
             </p>
           </div>

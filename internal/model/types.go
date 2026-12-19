@@ -16,6 +16,7 @@ const (
 	SeriesStandard SeriesType = "standard"
 	SeriesAnime    SeriesType = "anime"
 	SeriesDaily    SeriesType = "daily"
+	SeriesManga    SeriesType = "manga"
 )
 
 // EpisodeStatus represents the acquisition state of an episode.
@@ -73,37 +74,69 @@ const (
 type MetadataSource string
 
 const (
-	MetadataSourceHybrid MetadataSource = "hybrid"
-	MetadataSourceTMDB   MetadataSource = "tmdb"
-	MetadataSourceDouban MetadataSource = "douban"
-	MetadataSourceLocal  MetadataSource = "local"
+	MetadataSourceHybrid   MetadataSource = "hybrid"
+	MetadataSourceTMDB     MetadataSource = "tmdb"
+	MetadataSourceDouban   MetadataSource = "douban"
+	MetadataSourceOMDb     MetadataSource = "omdb"
+	MetadataSourceBangumi  MetadataSource = "bangumi"
+	MetadataSourceAniList  MetadataSource = "anilist"
+	MetadataSourceMangaDex MetadataSource = "mangadex"
+	MetadataSourceLocal    MetadataSource = "local"
 )
 
 type MetadataConfig struct {
-	TmdbEnabled         bool           `json:"tmdbEnabled"`
-	TmdbAPIKey          string         `json:"tmdbApiKey"`
-	TmdbBaseURL         string         `json:"tmdbBaseUrl"`
-	TmdbImageBaseURL    string         `json:"tmdbImageBaseUrl"`
-	TmdbLanguage        string         `json:"tmdbLanguage"`
-	TmdbStatus          string         `json:"tmdbStatus,omitempty"`
-	TmdbLatencyMs       int            `json:"tmdbLatencyMs,omitempty"`
-	TmdbLastMessage     string         `json:"tmdbLastMessage,omitempty"`
-	TmdbLastCheckedAt   string         `json:"tmdbLastCheckedAt,omitempty"`
-	DoubanEnabled       bool           `json:"doubanEnabled"`
-	DoubanBaseURL       string         `json:"doubanBaseUrl"`
-	DoubanMobileURL     string         `json:"doubanMobileUrl"`
-	DoubanCookie        string         `json:"doubanCookie,omitempty"`
-	DoubanStatus        string         `json:"doubanStatus,omitempty"`
-	DoubanLatencyMs     int            `json:"doubanLatencyMs,omitempty"`
-	DoubanLastMessage   string         `json:"doubanLastMessage,omitempty"`
-	DoubanLastCheckedAt string         `json:"doubanLastCheckedAt,omitempty"`
-	PreferSource        MetadataSource `json:"preferSource"`
-	EnableImageProxy    bool           `json:"enableImageProxy"`
-	HttpProxy           string         `json:"httpProxy,omitempty"`
-	CacheEnabled        *bool          `json:"cacheEnabled,omitempty"`
-	CacheTTLHours       int            `json:"cacheTtlHours,omitempty"`
-	ImageCacheTTLDays   int            `json:"imageCacheTtlDays,omitempty"`
-	CacheMaxSizeMB      int            `json:"cacheMaxSizeMb,omitempty"`
+	TmdbEnabled           bool           `json:"tmdbEnabled"`
+	TmdbAPIKey            string         `json:"tmdbApiKey"`
+	TmdbBaseURL           string         `json:"tmdbBaseUrl"`
+	TmdbImageBaseURL      string         `json:"tmdbImageBaseUrl"`
+	TmdbLanguage          string         `json:"tmdbLanguage"`
+	TmdbStatus            string         `json:"tmdbStatus,omitempty"`
+	TmdbLatencyMs         int            `json:"tmdbLatencyMs,omitempty"`
+	TmdbLastMessage       string         `json:"tmdbLastMessage,omitempty"`
+	TmdbLastCheckedAt     string         `json:"tmdbLastCheckedAt,omitempty"`
+	DoubanEnabled         bool           `json:"doubanEnabled"`
+	DoubanBaseURL         string         `json:"doubanBaseUrl"`
+	DoubanMobileURL       string         `json:"doubanMobileUrl"`
+	DoubanCookie          string         `json:"doubanCookie,omitempty"`
+	DoubanStatus          string         `json:"doubanStatus,omitempty"`
+	DoubanLatencyMs       int            `json:"doubanLatencyMs,omitempty"`
+	DoubanLastMessage     string         `json:"doubanLastMessage,omitempty"`
+	DoubanLastCheckedAt   string         `json:"doubanLastCheckedAt,omitempty"`
+	OmdbEnabled           bool           `json:"omdbEnabled"`
+	OmdbAPIKey            string         `json:"omdbApiKey,omitempty"`
+	OmdbBaseURL           string         `json:"omdbBaseUrl,omitempty"`
+	OmdbStatus            string         `json:"omdbStatus,omitempty"`
+	OmdbLatencyMs         int            `json:"omdbLatencyMs,omitempty"`
+	OmdbLastMessage       string         `json:"omdbLastMessage,omitempty"`
+	OmdbLastCheckedAt     string         `json:"omdbLastCheckedAt,omitempty"`
+	BangumiEnabled        bool           `json:"bangumiEnabled"`
+	BangumiAccessToken    string         `json:"bangumiAccessToken,omitempty"`
+	BangumiBaseURL        string         `json:"bangumiBaseUrl,omitempty"`
+	BangumiStatus         string         `json:"bangumiStatus,omitempty"`
+	BangumiLatencyMs      int            `json:"bangumiLatencyMs,omitempty"`
+	BangumiLastMessage    string         `json:"bangumiLastMessage,omitempty"`
+	BangumiLastCheckedAt  string         `json:"bangumiLastCheckedAt,omitempty"`
+	AniListEnabled        bool           `json:"anilistEnabled"`
+	AniListBaseURL        string         `json:"anilistBaseUrl,omitempty"`
+	AniListStatus         string         `json:"anilistStatus,omitempty"`
+	AniListLatencyMs      int            `json:"anilistLatencyMs,omitempty"`
+	AniListLastMessage    string         `json:"anilistLastMessage,omitempty"`
+	AniListLastCheckedAt  string         `json:"anilistLastCheckedAt,omitempty"`
+	MangaDexEnabled       bool           `json:"mangadexEnabled"`
+	MangaDexBaseURL       string         `json:"mangadexBaseUrl,omitempty"`
+	MangaDexCoverBaseURL  string         `json:"mangadexCoverBaseUrl,omitempty"`
+	MangaDexStatus        string         `json:"mangadexStatus,omitempty"`
+	MangaDexLatencyMs     int            `json:"mangadexLatencyMs,omitempty"`
+	MangaDexLastMessage   string         `json:"mangadexLastMessage,omitempty"`
+	MangaDexLastCheckedAt string         `json:"mangadexLastCheckedAt,omitempty"`
+	PreferSource          MetadataSource `json:"preferSource"`
+	PreferMangaSource     MetadataSource `json:"preferMangaSource,omitempty"`
+	EnableImageProxy      bool           `json:"enableImageProxy"`
+	HttpProxy             string         `json:"httpProxy,omitempty"`
+	CacheEnabled          *bool          `json:"cacheEnabled,omitempty"`
+	CacheTTLHours         int            `json:"cacheTtlHours,omitempty"`
+	ImageCacheTTLDays     int            `json:"imageCacheTtlDays,omitempty"`
+	CacheMaxSizeMB        int            `json:"cacheMaxSizeMb,omitempty"`
 }
 
 // MetadataCacheEntryInfo describes a single cached metadata payload or image artifact.
@@ -138,9 +171,13 @@ type MetadataCacheStats struct {
 	ImageSizeBytes     int64                    `json:"imageSizeBytes"`
 	TotalSizeBytes     int64                    `json:"totalSizeBytes"`
 	ExpiredEntries     int                      `json:"expiredEntries"`
-	TmdbDataEntries    int                      `json:"tmdbDataEntries"`
-	DoubanDataEntries  int                      `json:"doubanDataEntries"`
-	HybridDataEntries  int                      `json:"hybridDataEntries"`
+	TmdbDataEntries     int                      `json:"tmdbDataEntries"`
+	DoubanDataEntries   int                      `json:"doubanDataEntries"`
+	OmdbDataEntries     int                      `json:"omdbDataEntries,omitempty"`
+	BangumiDataEntries  int                      `json:"bangumiDataEntries,omitempty"`
+	AniListDataEntries  int                      `json:"anilistDataEntries,omitempty"`
+	MangaDexDataEntries int                      `json:"mangadexDataEntries,omitempty"`
+	HybridDataEntries   int                      `json:"hybridDataEntries"`
 	Hits               int64                    `json:"hits"`
 	MemoryHits         int64                    `json:"memoryHits"`
 	DiskHits           int64                    `json:"diskHits"`
@@ -210,38 +247,62 @@ type Season struct {
 }
 
 type Series struct {
-	ID               string         `json:"id"`
-	Title            string         `json:"title"`
-	OriginalTitle    string         `json:"originalTitle"`
-	Year             int            `json:"year"`
-	MediaType        string         `json:"mediaType,omitempty"` // "tv" | "movie"
-	Source           MetadataSource `json:"source,omitempty"`
-	TmdbID           int            `json:"tmdbId,omitempty"`
-	ImdbID           string         `json:"imdbId,omitempty"`
-	DoubanID         string         `json:"doubanId,omitempty"`
-	PosterURL        string         `json:"posterUrl,omitempty"`
-	BackdropURL      string         `json:"backdropUrl,omitempty"`
-	Rating           float64        `json:"rating,omitempty"`
-	DoubanRating     float64        `json:"doubanRating,omitempty"`
-	VoteCount        int            `json:"voteCount,omitempty"`
-	Cast             []string       `json:"cast,omitempty"`
-	Directors        []string       `json:"directors,omitempty"`
-	OriginCountry    string         `json:"originCountry,omitempty"`
-	Network          string         `json:"network"`
-	Status           SeriesStatus   `json:"status"`
-	SeriesType       SeriesType     `json:"seriesType"`
-	Monitored        bool           `json:"monitored"`
-	QualityProfileID string         `json:"qualityProfileId"`
-	RootFolder       string         `json:"rootFolder"`
-	RuntimeMinutes   int            `json:"runtimeMinutes"`
-	Genres           []string       `json:"genres"`
-	Tags             []string       `json:"tags,omitempty"`
-	Overview         string         `json:"overview"`
-	PosterKey        string         `json:"posterKey"`
-	AccentHue        string         `json:"accentHue"`
-	AddedAt          string         `json:"addedAt"`
-	LastRefreshedAt  string         `json:"lastRefreshedAt,omitempty"`
-	Seasons          []Season       `json:"seasons"`
+	ID                   string         `json:"id"`
+	Title                string         `json:"title"`
+	OriginalTitle        string         `json:"originalTitle"`
+	Year                 int            `json:"year"`
+	MediaType            string         `json:"mediaType,omitempty"` // "tv" | "movie" | "manga"
+	Source               MetadataSource `json:"source,omitempty"`
+	TmdbID               int            `json:"tmdbId,omitempty"`
+	ImdbID               string         `json:"imdbId,omitempty"`
+	DoubanID             string         `json:"doubanId,omitempty"`
+	BangumiID            int            `json:"bangumiId,omitempty"`
+	AniListID            int            `json:"anilistId,omitempty"`
+	MangaDexID           string         `json:"mangadexId,omitempty"`
+	MalID                int            `json:"malId,omitempty"`
+	PosterURL            string         `json:"posterUrl,omitempty"`
+	BackdropURL          string         `json:"backdropUrl,omitempty"`
+	Rating               float64        `json:"rating,omitempty"`
+	DoubanRating         float64        `json:"doubanRating,omitempty"`
+	ImdbRating           float64        `json:"imdbRating,omitempty"`
+	RottenTomatoesRating int            `json:"rottenTomatoesRating,omitempty"`
+	MetacriticScore      int            `json:"metacriticScore,omitempty"`
+	BangumiRating        float64        `json:"bangumiRating,omitempty"`
+	AniListRating        float64        `json:"anilistRating,omitempty"`
+	VoteCount            int            `json:"voteCount,omitempty"`
+	ReleaseDate          string         `json:"releaseDate,omitempty"`
+	Tagline              string         `json:"tagline,omitempty"`
+	Certification        string         `json:"certification,omitempty"`
+	CollectionName       string         `json:"collectionName,omitempty"`
+	Budget               int64          `json:"budget,omitempty"`
+	Revenue              int64          `json:"revenue,omitempty"`
+	BoxOffice            string         `json:"boxOffice,omitempty"`
+	Awards               string         `json:"awards,omitempty"`
+	Writers              []string       `json:"writers,omitempty"`
+	Authors              []string       `json:"authors,omitempty"`
+	Publisher            string         `json:"publisher,omitempty"`
+	Demographic          string         `json:"demographic,omitempty"`
+	VolumesCount         int            `json:"volumesCount,omitempty"`
+	ChaptersCount        int            `json:"chaptersCount,omitempty"`
+	ISBN                 string         `json:"isbn,omitempty"`
+	Cast                 []string       `json:"cast,omitempty"`
+	Directors            []string       `json:"directors,omitempty"`
+	OriginCountry        string         `json:"originCountry,omitempty"`
+	Network              string         `json:"network"`
+	Status               SeriesStatus   `json:"status"`
+	SeriesType           SeriesType     `json:"seriesType"`
+	Monitored            bool           `json:"monitored"`
+	QualityProfileID     string         `json:"qualityProfileId"`
+	RootFolder           string         `json:"rootFolder"`
+	RuntimeMinutes       int            `json:"runtimeMinutes"`
+	Genres               []string       `json:"genres"`
+	Tags                 []string       `json:"tags,omitempty"`
+	Overview             string         `json:"overview"`
+	PosterKey            string         `json:"posterKey"`
+	AccentHue            string         `json:"accentHue"`
+	AddedAt              string         `json:"addedAt"`
+	LastRefreshedAt      string         `json:"lastRefreshedAt,omitempty"`
+	Seasons              []Season       `json:"seasons"`
 }
 
 type QualityProfile struct {
@@ -368,6 +429,10 @@ const (
 	DefaultSeriesFolderFormat    = "{Title Initial}/{Series Title}({Year})"
 	DefaultSeasonFolderFormat    = "Season {season:00}"
 	DefaultEpisodeFormat         = "{Series Title}({Year}) - S{season:00}E{episode:00} - {Resolution}"
+	DefaultMovieFolderFormat     = "{Title Initial}/{Series Title}({Year})"
+	DefaultMovieFileFormat       = "{Series Title}({Year}) - {Resolution}"
+	DefaultMangaFolderFormat     = "{Title Initial}/{Series Title}({Year})"
+	DefaultMangaChapterFormat    = "{Series Title} - Vol.{volume:00} Ch.{chapter:000}"
 	DefaultFolderCleanMaxDepth   = 5
 	MaxFolderCleanDepthLimit     = 5
 	DefaultFolderCleanArchiveDir = "archiver"
@@ -378,16 +443,30 @@ type MediaNamingConfig struct {
 	AutoRenameOnUpdate       bool   `json:"autoRenameOnUpdate"`
 	AutoRenameOnScan         bool   `json:"autoRenameOnScan"`
 	RenameSidecarFiles       bool   `json:"renameSidecarFiles"`
+	AutoWriteMetadataFiles   bool   `json:"autoWriteMetadataFiles,omitempty"`
 	SeriesFolderFormat       string `json:"seriesFolderFormat"`
 	StandardEpisodeFormat    string `json:"standardEpisodeFormat"`
 	AnimeEpisodeFormat       string `json:"animeEpisodeFormat"`
 	DailyEpisodeFormat       string `json:"dailyEpisodeFormat"`
 	SeasonFolderFormat       string `json:"seasonFolderFormat"`
+	MovieFolderFormat        string `json:"movieFolderFormat,omitempty"`
+	MovieFileFormat          string `json:"movieFileFormat,omitempty"`
+	MangaFolderFormat        string `json:"mangaFolderFormat,omitempty"`
+	MangaChapterFormat       string `json:"mangaChapterFormat,omitempty"`
 	ReplaceIllegalCharacters bool   `json:"replaceIllegalCharacters"`
 	CreateEmptySeriesFolders bool   `json:"createEmptySeriesFolders"`
 	AutoCleanFolders         bool   `json:"autoCleanFolders"`
 	CleanMaxDepth            int    `json:"cleanMaxDepth,omitempty"`
 	CleanArchiveDir          string `json:"cleanArchiveDir,omitempty"`
+}
+
+// MetadataExportResult reports sidecar NFO / ComicInfo.xml / series.json files written for a library work.
+type MetadataExportResult struct {
+	SeriesID     string   `json:"seriesId"`
+	MediaType    string   `json:"mediaType"`
+	Directory    string   `json:"directory"`
+	FilesWritten []string `json:"filesWritten"`
+	Message      string   `json:"message"`
 }
 
 type AutomationConfig struct {
@@ -508,34 +587,58 @@ type IndexerQueryDiag struct {
 }
 
 type CatalogSeriesItem struct {
-	CatalogID         string         `json:"catalogId"`
-	Title             string         `json:"title"`
-	OriginalTitle     string         `json:"originalTitle"`
-	Year              int            `json:"year"`
-	MediaType         string         `json:"mediaType,omitempty"` // "tv" | "movie"
-	Source            MetadataSource `json:"source,omitempty"`
-	TmdbID            int            `json:"tmdbId,omitempty"`
-	ImdbID            string         `json:"imdbId,omitempty"`
-	DoubanID          string         `json:"doubanId,omitempty"`
-	PosterURL         string         `json:"posterUrl,omitempty"`
-	BackdropURL       string         `json:"backdropUrl,omitempty"`
-	Rating            float64        `json:"rating,omitempty"`
-	DoubanRating      float64        `json:"doubanRating,omitempty"`
-	VoteCount         int            `json:"voteCount,omitempty"`
-	Cast              []string       `json:"cast,omitempty"`
-	Directors         []string       `json:"directors,omitempty"`
-	OriginCountry     string         `json:"originCountry,omitempty"`
-	Network           string         `json:"network"`
-	Status            SeriesStatus   `json:"status"`
-	SeriesType        SeriesType     `json:"seriesType"`
-	RuntimeMinutes    int            `json:"runtimeMinutes"`
-	Genres            []string       `json:"genres"`
-	Overview          string         `json:"overview"`
-	AccentHue         string         `json:"accentHue"`
-	PosterKey         string         `json:"posterKey,omitempty"`
-	SeasonsCount      int            `json:"seasonsCount"`
-	EpisodesPerSeason int            `json:"episodesPerSeason"`
-	Seasons           []Season       `json:"seasons,omitempty"`
+	CatalogID            string         `json:"catalogId"`
+	Title                string         `json:"title"`
+	OriginalTitle        string         `json:"originalTitle"`
+	Year                 int            `json:"year"`
+	MediaType            string         `json:"mediaType,omitempty"` // "tv" | "movie" | "manga"
+	Source               MetadataSource `json:"source,omitempty"`
+	TmdbID               int            `json:"tmdbId,omitempty"`
+	ImdbID               string         `json:"imdbId,omitempty"`
+	DoubanID             string         `json:"doubanId,omitempty"`
+	BangumiID            int            `json:"bangumiId,omitempty"`
+	AniListID            int            `json:"anilistId,omitempty"`
+	MangaDexID           string         `json:"mangadexId,omitempty"`
+	MalID                int            `json:"malId,omitempty"`
+	PosterURL            string         `json:"posterUrl,omitempty"`
+	BackdropURL          string         `json:"backdropUrl,omitempty"`
+	Rating               float64        `json:"rating,omitempty"`
+	DoubanRating         float64        `json:"doubanRating,omitempty"`
+	ImdbRating           float64        `json:"imdbRating,omitempty"`
+	RottenTomatoesRating int            `json:"rottenTomatoesRating,omitempty"`
+	MetacriticScore      int            `json:"metacriticScore,omitempty"`
+	BangumiRating        float64        `json:"bangumiRating,omitempty"`
+	AniListRating        float64        `json:"anilistRating,omitempty"`
+	VoteCount            int            `json:"voteCount,omitempty"`
+	ReleaseDate          string         `json:"releaseDate,omitempty"`
+	Tagline              string         `json:"tagline,omitempty"`
+	Certification        string         `json:"certification,omitempty"`
+	CollectionName       string         `json:"collectionName,omitempty"`
+	Budget               int64          `json:"budget,omitempty"`
+	Revenue              int64          `json:"revenue,omitempty"`
+	BoxOffice            string         `json:"boxOffice,omitempty"`
+	Awards               string         `json:"awards,omitempty"`
+	Writers              []string       `json:"writers,omitempty"`
+	Authors              []string       `json:"authors,omitempty"`
+	Publisher            string         `json:"publisher,omitempty"`
+	Demographic          string         `json:"demographic,omitempty"`
+	VolumesCount         int            `json:"volumesCount,omitempty"`
+	ChaptersCount        int            `json:"chaptersCount,omitempty"`
+	ISBN                 string         `json:"isbn,omitempty"`
+	Cast                 []string       `json:"cast,omitempty"`
+	Directors            []string       `json:"directors,omitempty"`
+	OriginCountry        string         `json:"originCountry,omitempty"`
+	Network              string         `json:"network"`
+	Status               SeriesStatus   `json:"status"`
+	SeriesType           SeriesType     `json:"seriesType"`
+	RuntimeMinutes       int            `json:"runtimeMinutes"`
+	Genres               []string       `json:"genres"`
+	Overview             string         `json:"overview"`
+	AccentHue            string         `json:"accentHue"`
+	PosterKey            string         `json:"posterKey,omitempty"`
+	SeasonsCount         int            `json:"seasonsCount"`
+	EpisodesPerSeason    int            `json:"episodesPerSeason"`
+	Seasons              []Season       `json:"seasons,omitempty"`
 }
 
 type NotificationItem struct {

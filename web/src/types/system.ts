@@ -19,7 +19,12 @@ export interface MediaNamingConfig {
   autoRenameOnUpdate?: boolean;
   autoRenameOnScan?: boolean;
   renameSidecarFiles?: boolean;
+  autoWriteMetadataFiles?: boolean;
   seriesFolderFormat?: string;
+  movieFolderFormat?: string;
+  movieFileFormat?: string;
+  mangaFolderFormat?: string;
+  mangaChapterFormat?: string;
   standardEpisodeFormat: string;
   animeEpisodeFormat: string;
   dailyEpisodeFormat: string;

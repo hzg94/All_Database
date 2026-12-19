@@ -79,7 +79,19 @@ func (s *Server) registerMetadataRoutes() {
 			ctx = metadata.WithBypassCache(ctx)
 		}
 		tmdbID, _ := strconv.Atoi(q.Get("tmdbId"))
-		item, err := s.svc.GetMetadataDetail(ctx, q.Get("source"), q.Get("mediaType"), tmdbID, q.Get("doubanId"))
+		bangumiID, _ := strconv.Atoi(q.Get("bangumiId"))
+		anilistID, _ := strconv.Atoi(q.Get("anilistId"))
+		item, err := s.svc.GetMetadataDetail(
+			ctx,
+			q.Get("source"),
+			q.Get("mediaType"),
+			tmdbID,
+			q.Get("doubanId"),
+			bangumiID,
+			anilistID,
+			q.Get("mangadexId"),
+			q.Get("imdbId"),
+		)
 		if err != nil {
 			writeError(w, err)
 			return

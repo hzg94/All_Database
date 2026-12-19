@@ -1115,7 +1115,7 @@ function AppShell() {
                         onSaveMetadata={async (cfg) => {
                           const res = await api.updateMetadataConfig(cfg);
                           setData(res.bootstrap);
-                          notify('TMDB 与豆瓣影视元数据配置已持久化保存');
+                          notify('影视与漫画元数据配置已持久化保存');
                         }}
                         onTestMetadata={async (target, cfg) => {
                           const res = await api.testMetadataProvider({

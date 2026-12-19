@@ -87,6 +87,41 @@ func ParseSeasonEpisodeFromPath(filePath string, defaultSeason int) (season int,
 			return sn, en, "parsed"
 		}
 	}
+	// Comic volume/chapter patterns (e.g. Vol.02 Ch.015 / 第2卷 第15话 / Vol.02 / Ch.015)
+	if m := reComicVolChap.FindStringSubmatch(stem); len(m) == 3 {
+		vn, _ := strconv.Atoi(m[1])
+		cn, _ := strconv.Atoi(m[2])
+		if cn > 0 {
+			return maxInt(1, vn), cn, "parsed"
+		}
+	}
+	if m := reComicChineseVC.FindStringSubmatch(stem); len(m) == 3 {
+		vn, _ := strconv.Atoi(m[1])
+		cn, _ := strconv.Atoi(m[2])
+		if cn > 0 {
+			return maxInt(1, vn), cn, "parsed"
+		}
+	}
+	if IsMediaComicExt(ext) {
+		if m := reComicChapOnly.FindStringSubmatch(stem); len(m) == 3 {
+			raw := m[1]
+			if raw == "" {
+				raw = m[2]
+			}
+			if cn, err := strconv.Atoi(raw); err == nil && cn > 0 {
+				return defaultSeason, cn, "parsed"
+			}
+		}
+		if m := reComicVolOnly.FindStringSubmatch(stem); len(m) == 3 {
+			raw := m[1]
+			if raw == "" {
+				raw = m[2]
+			}
+			if vn, err := strconv.Atoi(raw); err == nil && vn > 0 {
+				return vn, 1, "parsed"
+			}
+		}
+	}
 	if m := reManualSeasonEpX.FindStringSubmatch(stem); len(m) == 3 {
 		sn, _ := strconv.Atoi(m[1])
 		en, _ := strconv.Atoi(m[2])
@@ -343,7 +378,7 @@ func collectMediaFilesFromDir(rootDir string, recursive bool, mediaOnly bool, ma
 				}
 				continue
 			}
-			if mediaOnly && !IsMediaVideoFile(name) {
+			if mediaOnly && !IsMediaFile(name) {
 				continue
 			}
 			out = append(out, full)
@@ -527,7 +562,7 @@ func (s *Service) PreviewManualBind(req model.ManualBindPreviewRequest) ([]model
 			FileName:          fileName,
 			SizeBytes:         sizeBytes,
 			SizeGB:            computeFileSizeGB(sizeBytes),
-			IsMediaFile:       IsMediaVideoFile(fileName),
+			IsMediaFile:       IsMediaFile(fileName),
 			DetectedQuality:   qual,
 			DetectedGroup:     grp,
 			MatchedSeriesID:   matchedSeriesID,
@@ -805,7 +840,14 @@ func (s *Service) manualBindFilesWithSource(req model.ManualBindRequest, sourceL
 			if targetEpIdx == -1 {
 				epTitle := strings.TrimSpace(pl.item.EpisodeTitle)
 				if epTitle == "" {
-					epTitle = fmt.Sprintf("第 %d 集", en)
+					switch {
+					case strings.EqualFold(strings.TrimSpace(ser.MediaType), "manga") || ser.SeriesType == model.SeriesManga:
+						epTitle = fmt.Sprintf("第 %d 话", en)
+					case strings.EqualFold(strings.TrimSpace(ser.MediaType), "movie"):
+						epTitle = ser.Title + " (正片)"
+					default:
+						epTitle = fmt.Sprintf("第 %d 集", en)
+					}
 				}
 				epID := fmt.Sprintf("ep-%s-s%de%d", ser.ID, sn, en)
 				// Ensure unique episode ID

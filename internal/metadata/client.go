@@ -114,6 +114,17 @@ func IsAllowedImageURL(rawURL string, cfg model.MetadataConfig) bool {
 		"douban.com",
 		"tmdb.org",
 		"themoviedb.org",
+		"m.media-amazon.com",
+		"ia.media-imdb.com",
+		"img.omdbapi.com",
+		"lain.bgm.tv",
+		"bgm.tv",
+		"bangumi.tv",
+		"chii.in",
+		"s4.anilist.co",
+		"anilist.co",
+		"uploads.mangadex.org",
+		"mangadex.org",
 	}
 	for _, sfx := range allowedSuffixes {
 		if host == sfx || strings.HasSuffix(host, "."+sfx) {
@@ -121,7 +132,17 @@ func IsAllowedImageURL(rawURL string, cfg model.MetadataConfig) bool {
 		}
 	}
 	// Allow custom hosts explicitly configured by admin (e.g. self-hosted reverse proxy or local test server)
-	for _, customBase := range []string{cfg.TmdbImageBaseURL, cfg.TmdbBaseURL, cfg.DoubanBaseURL, cfg.DoubanMobileURL} {
+	for _, customBase := range []string{
+		cfg.TmdbImageBaseURL,
+		cfg.TmdbBaseURL,
+		cfg.DoubanBaseURL,
+		cfg.DoubanMobileURL,
+		cfg.OmdbBaseURL,
+		cfg.BangumiBaseURL,
+		cfg.AniListBaseURL,
+		cfg.MangaDexBaseURL,
+		cfg.MangaDexCoverBaseURL,
+	} {
 		if cu, err := url.Parse(strings.TrimSpace(customBase)); err == nil && cu.Hostname() != "" {
 			if strings.EqualFold(host, cu.Hostname()) {
 				return true
@@ -232,8 +253,13 @@ func (p *Provider) FetchImageEx(ctx context.Context, cfg model.MetadataConfig, t
 		req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
 
 		lowerURL := strings.ToLower(cleanURL)
-		if strings.Contains(lowerURL, "doubanio.com") || strings.Contains(lowerURL, "douban.com") {
+		switch {
+		case strings.Contains(lowerURL, "doubanio.com") || strings.Contains(lowerURL, "douban.com"):
 			req.Header.Set("Referer", "https://movie.douban.com/")
+		case strings.Contains(lowerURL, "bgm.tv") || strings.Contains(lowerURL, "bangumi.tv") || strings.Contains(lowerURL, "chii.in"):
+			req.Header.Set("Referer", "https://bgm.tv/")
+		case strings.Contains(lowerURL, "mangadex.org"):
+			req.Header.Set("Referer", "https://mangadex.org/")
 		}
 
 		resp, err := client.Do(req)
@@ -279,6 +305,19 @@ func (p *Provider) FetchImageEx(ctx context.Context, cfg model.MetadataConfig, t
 }
 
 func pickAccentHue(seriesType model.SeriesType, genres []string) string {
+	if seriesType == model.SeriesManga {
+		joined := strings.Join(genres, ",")
+		switch {
+		case strings.Contains(joined, "奇幻") || strings.Contains(joined, "Fantasy") || strings.Contains(joined, "魔法"):
+			return "#8B5CF6"
+		case strings.Contains(joined, "悬疑") || strings.Contains(joined, "Mystery") || strings.Contains(joined, "恐怖") || strings.Contains(joined, "Horror"):
+			return "#4F46E5"
+		case strings.Contains(joined, "恋爱") || strings.Contains(joined, "爱情") || strings.Contains(joined, "Romance"):
+			return "#F43F5E"
+		default:
+			return "#F97316"
+		}
+	}
 	if seriesType == model.SeriesAnime {
 		return "#6366F1"
 	}

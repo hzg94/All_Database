@@ -10,9 +10,42 @@ import type {
 import { formatResolutionLabel, getTitleInitial } from './pinyin';
 
 export const DEFAULT_SERIES_FOLDER_FORMAT = '{Title Initial}/{Series Title}({Year})';
+export const DEFAULT_MOVIE_FOLDER_FORMAT = '{Title Initial}/{Series Title}({Year})';
+export const DEFAULT_MOVIE_FILE_FORMAT = '{Series Title}({Year}) - {Resolution}';
+export const DEFAULT_MANGA_FOLDER_FORMAT = '{Title Initial}/{Series Title}({Year})';
+export const DEFAULT_MANGA_CHAPTER_FORMAT = '{Series Title} - Vol.{volume:00} Ch.{chapter:000}';
 export const DEFAULT_SEASON_FOLDER_FORMAT = 'Season {season:00}';
 export const DEFAULT_EPISODE_FORMAT =
   '{Series Title}({Year}) - S{season:00}E{episode:00} - {Resolution}';
+
+export function formatItemEpisodeCode(
+  series: Pick<Series, 'mediaType' | 'seriesType'>,
+  seasonNumber: number,
+  episodeNumber: number
+): string {
+  if (series.mediaType === 'movie') return '正片';
+  if (series.mediaType === 'manga' || series.seriesType === 'manga') {
+    const v = String(seasonNumber).padStart(2, '0');
+    const c = String(episodeNumber).padStart(3, '0');
+    return `V${v}C${c}`;
+  }
+  return formatEpisodeCode(seasonNumber, episodeNumber);
+}
+
+export function getBestSeriesRating(
+  item: Pick<
+    Series,
+    'doubanRating' | 'rating' | 'imdbRating' | 'bangumiRating' | 'anilistRating'
+  >
+): number {
+  return Math.max(
+    item.doubanRating || 0,
+    item.rating || 0,
+    item.imdbRating || 0,
+    item.bangumiRating || 0,
+    item.anilistRating || 0
+  );
+}
 
 export const QUALITY_RANK: Record<QualityTier, number> = {
   SDTV: 1,
@@ -80,20 +113,23 @@ export function filterAndSortSeries(
   const genreFilter = (options.genreFilter ?? 'all').trim();
 
   const filtered = seriesList.filter((item) => {
+    const isManga = item.mediaType === 'manga' || item.seriesType === 'manga';
     if (q) {
-      const haystack = `${item.title} ${item.originalTitle} ${item.network} ${item.year} ${(item.genres ?? []).join(' ')} ${(item.tags ?? []).join(' ')} ${(item.directors ?? []).join(' ')} ${(item.cast ?? []).join(' ')}`.toLowerCase();
+      const haystack = `${item.title} ${item.originalTitle} ${item.network} ${item.year} ${(item.genres ?? []).join(' ')} ${(item.tags ?? []).join(' ')} ${(item.directors ?? []).join(' ')} ${(item.writers ?? []).join(' ')} ${(item.cast ?? []).join(' ')} ${(item.authors ?? []).join(' ')} ${item.publisher ?? ''} ${item.collectionName ?? ''} ${item.tagline ?? ''} ${item.isbn ?? ''}`.toLowerCase();
       if (!haystack.includes(q)) return false;
     }
 
     if (genreFilter && genreFilter !== 'all') {
       if (genreFilter === '__movie__') {
         if (item.mediaType !== 'movie') return false;
+      } else if (genreFilter === '__manga__') {
+        if (!isManga) return false;
       } else if (genreFilter === '__tv__') {
-        if (item.mediaType === 'movie' || item.seriesType === 'anime') return false;
+        if (item.mediaType === 'movie' || isManga || item.seriesType === 'anime') return false;
       } else if (genreFilter === '__anime__') {
-        if (item.seriesType !== 'anime') return false;
+        if (isManga || item.seriesType !== 'anime') return false;
       } else if (genreFilter === '__standard__') {
-        if (item.seriesType !== 'standard') return false;
+        if (isManga || item.seriesType !== 'standard') return false;
       } else if (!(item.genres ?? []).includes(genreFilter)) {
         return false;
       }
@@ -118,8 +154,8 @@ export function filterAndSortSeries(
   return [...filtered].sort((a, b) => {
     const sa = computeSeriesStats(a);
     const sb = computeSeriesStats(b);
-    const ra = a.doubanRating || a.rating || 0;
-    const rb = b.doubanRating || b.rating || 0;
+    const ra = getBestSeriesRating(a);
+    const rb = getBestSeriesRating(b);
     switch (options.sortBy) {
       case 'year':
         return b.year - a.year || a.title.localeCompare(b.title, 'zh-CN');
@@ -216,15 +252,35 @@ const RECOGNIZED_VIDEO_EXTS = new Set([
   '.iso',
 ]);
 
-export function extractVideoExtension(pathOrName?: string): string {
+export const RECOGNIZED_COMIC_EXTS = new Set([
+  '.cbz',
+  '.cbr',
+  '.cb7',
+  '.cbt',
+  '.pdf',
+  '.epub',
+  '.mobi',
+  '.azw3',
+]);
+
+export function isComicExtension(ext?: string): boolean {
+  return RECOGNIZED_COMIC_EXTS.has((ext ?? '').trim().toLowerCase());
+}
+
+export function extractVideoExtension(
+  pathOrName?: string,
+  defaultExt = '.mkv'
+): string {
   const clean = (pathOrName ?? '').trim();
-  if (!clean) return '.mkv';
+  if (!clean) return defaultExt;
   const dotIdx = clean.lastIndexOf('.');
   if (dotIdx !== -1) {
     const ext = clean.slice(dotIdx).toLowerCase();
-    if (RECOGNIZED_VIDEO_EXTS.has(ext)) return ext;
+    if (RECOGNIZED_VIDEO_EXTS.has(ext) || RECOGNIZED_COMIC_EXTS.has(ext)) {
+      return ext;
+    }
   }
-  return '.mkv';
+  return defaultExt;
 }
 
 function sanitizePathTokenValue(
@@ -257,7 +313,14 @@ export function formatSeriesFolder(
   template: string | undefined,
   series: Pick<
     Series,
-    'title' | 'originalTitle' | 'year' | 'tmdbId' | 'imdbId'
+    | 'title'
+    | 'originalTitle'
+    | 'year'
+    | 'tmdbId'
+    | 'imdbId'
+    | 'authors'
+    | 'bangumiId'
+    | 'anilistId'
   >,
   replaceIllegalCharacters = true
 ): string {
@@ -271,6 +334,14 @@ export function formatSeriesFolder(
   const yearStr = series.year > 0 ? String(series.year) : '';
   const tmdbStr =
     series.tmdbId && series.tmdbId > 0 ? String(series.tmdbId) : '';
+  const author = sanitizePathTokenValue(
+    series.authors?.[0],
+    replaceIllegalCharacters
+  );
+  const bangumiStr =
+    series.bangumiId && series.bangumiId > 0 ? String(series.bangumiId) : '';
+  const anilistStr =
+    series.anilistId && series.anilistId > 0 ? String(series.anilistId) : '';
   const replaced = tmpl
     .replaceAll('{Title Initial}', initial)
     .replaceAll('{Initial}', initial)
@@ -282,7 +353,10 @@ export function formatSeriesFolder(
     .replaceAll(
       '{ImdbId}',
       sanitizePathTokenValue(series.imdbId, replaceIllegalCharacters)
-    );
+    )
+    .replaceAll('{Author}', author)
+    .replaceAll('{BangumiId}', bangumiStr)
+    .replaceAll('{AniListId}', anilistStr);
 
   const segments = replaced
     .split('/')
@@ -316,6 +390,9 @@ export function formatEpisodeFilename(
     year?: number;
     tmdbId?: number;
     imdbId?: string;
+    author?: string;
+    bangumiId?: number;
+    anilistId?: number;
     seasonNumber: number;
     episodeNumber: number;
     episodeTitle: string;
@@ -339,6 +416,10 @@ export function formatEpisodeFilename(
   const yearStr = sample.year && sample.year > 0 ? String(sample.year) : '';
   const tmdbStr =
     sample.tmdbId && sample.tmdbId > 0 ? String(sample.tmdbId) : '';
+  const bangumiStr =
+    sample.bangumiId && sample.bangumiId > 0 ? String(sample.bangumiId) : '';
+  const anilistStr =
+    sample.anilistId && sample.anilistId > 0 ? String(sample.anilistId) : '';
   const cleanExt = ext.startsWith('.') ? ext : `.${ext}`;
   const quality = sample.quality || 'WEBDL-1080p';
   const resolution = formatResolutionLabel(quality);
@@ -358,10 +439,22 @@ export function formatEpisodeFilename(
       '{ImdbId}',
       sanitizePathTokenValue(sample.imdbId, replaceIllegalCharacters)
     )
+    .replaceAll(
+      '{Author}',
+      sanitizePathTokenValue(sample.author, replaceIllegalCharacters)
+    )
+    .replaceAll('{BangumiId}', bangumiStr)
+    .replaceAll('{AniListId}', anilistStr)
     .replaceAll('{season:00}', String(sample.seasonNumber).padStart(2, '0'))
     .replaceAll('{season}', String(sample.seasonNumber))
+    .replaceAll('{volume:00}', String(sample.seasonNumber).padStart(2, '0'))
+    .replaceAll('{volume}', String(sample.seasonNumber))
+    .replaceAll('{episode:000}', String(sample.episodeNumber).padStart(3, '0'))
     .replaceAll('{episode:00}', String(sample.episodeNumber).padStart(2, '0'))
     .replaceAll('{episode}', String(sample.episodeNumber))
+    .replaceAll('{chapter:000}', String(sample.episodeNumber).padStart(3, '0'))
+    .replaceAll('{chapter:00}', String(sample.episodeNumber).padStart(2, '0'))
+    .replaceAll('{chapter}', String(sample.episodeNumber))
     .replaceAll(
       '{Episode Title}',
       sanitizePathTokenValue(sample.episodeTitle, replaceIllegalCharacters)
@@ -382,24 +475,39 @@ export function buildExpectedEpisodePath(
   episode: Episode,
   naming: MediaNamingConfig
 ): string {
+  const isMovie = series.mediaType === 'movie';
+  const isManga = series.mediaType === 'manga' || series.seriesType === 'manga';
   const root = series.rootFolder.replace(/\/+$/, '');
+  const folderTmpl = isMovie
+    ? naming.movieFolderFormat?.trim() || naming.seriesFolderFormat
+    : isManga
+      ? naming.mangaFolderFormat?.trim() || naming.seriesFolderFormat
+      : naming.seriesFolderFormat;
   const seriesDir = formatSeriesFolder(
-    naming.seriesFolderFormat,
+    folderTmpl,
     series,
     naming.replaceIllegalCharacters
   );
-  const seasonDir = formatSeasonFolder(
-    naming.seasonFolderFormat,
-    episode.seasonNumber,
-    naming.replaceIllegalCharacters
-  );
-  const ext = extractVideoExtension(episode.filePath);
+  const folderPath =
+    isMovie || isManga
+      ? `${root}/${seriesDir}`
+      : `${root}/${seriesDir}/${formatSeasonFolder(
+          naming.seasonFolderFormat,
+          episode.seasonNumber,
+          naming.replaceIllegalCharacters
+        )}`;
+
+  const ext = extractVideoExtension(episode.filePath, isManga ? '.cbz' : '.mkv');
   if (!naming.renameEpisodes && episode.filePath) {
     const base = episode.filePath.split('/').pop() || '';
-    return `${root}/${seriesDir}/${seasonDir}/${base}`;
+    return `${folderPath}/${base}`;
   }
   let tmpl = naming.standardEpisodeFormat || DEFAULT_EPISODE_FORMAT;
-  if (series.seriesType === 'anime' && naming.animeEpisodeFormat?.trim()) {
+  if (isMovie) {
+    tmpl = naming.movieFileFormat?.trim() || DEFAULT_MOVIE_FILE_FORMAT;
+  } else if (isManga) {
+    tmpl = naming.mangaChapterFormat?.trim() || DEFAULT_MANGA_CHAPTER_FORMAT;
+  } else if (series.seriesType === 'anime' && naming.animeEpisodeFormat?.trim()) {
     tmpl = naming.animeEpisodeFormat;
   } else if (
     series.seriesType === 'daily' &&
@@ -415,6 +523,9 @@ export function buildExpectedEpisodePath(
       year: series.year,
       tmdbId: series.tmdbId,
       imdbId: series.imdbId,
+      author: series.authors?.[0],
+      bangumiId: series.bangumiId,
+      anilistId: series.anilistId,
       seasonNumber: episode.seasonNumber,
       episodeNumber: episode.episodeNumber,
       episodeTitle: episode.title,
@@ -425,5 +536,5 @@ export function buildExpectedEpisodePath(
     naming.replaceIllegalCharacters,
     ext
   );
-  return `${root}/${seriesDir}/${seasonDir}/${fileName}`;
+  return `${folderPath}/${fileName}`;
 }

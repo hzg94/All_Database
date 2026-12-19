@@ -1,5 +1,5 @@
 export type SeriesStatus = 'continuing' | 'ended' | 'upcoming';
-export type SeriesType = 'standard' | 'anime' | 'daily';
+export type SeriesType = 'standard' | 'anime' | 'daily' | 'manga';
 
 export type EpisodeStatus =
   | 'downloaded'
@@ -28,7 +28,15 @@ export const ALL_QUALITIES: QualityTier[] = [
 
 export type MonitorStrategy = 'all' | 'future' | 'missing' | 'none';
 
-export type MetadataSource = 'hybrid' | 'tmdb' | 'douban' | 'local';
+export type MetadataSource =
+  | 'hybrid'
+  | 'tmdb'
+  | 'douban'
+  | 'omdb'
+  | 'bangumi'
+  | 'anilist'
+  | 'mangadex'
+  | 'local';
 
 export interface MetadataConfig {
   tmdbEnabled: boolean;
@@ -48,13 +56,49 @@ export interface MetadataConfig {
   doubanLatencyMs?: number;
   doubanLastMessage?: string;
   doubanLastCheckedAt?: string;
+  omdbEnabled?: boolean;
+  omdbApiKey?: string;
+  omdbBaseUrl?: string;
+  omdbStatus?: 'online' | 'offline' | string;
+  omdbLatencyMs?: number;
+  omdbLastMessage?: string;
+  omdbLastCheckedAt?: string;
+  bangumiEnabled?: boolean;
+  bangumiAccessToken?: string;
+  bangumiBaseUrl?: string;
+  bangumiStatus?: 'online' | 'offline' | string;
+  bangumiLatencyMs?: number;
+  bangumiLastMessage?: string;
+  bangumiLastCheckedAt?: string;
+  anilistEnabled?: boolean;
+  anilistBaseUrl?: string;
+  anilistStatus?: 'online' | 'offline' | string;
+  anilistLatencyMs?: number;
+  anilistLastMessage?: string;
+  anilistLastCheckedAt?: string;
+  mangadexEnabled?: boolean;
+  mangadexBaseUrl?: string;
+  mangadexCoverBaseUrl?: string;
+  mangadexStatus?: 'online' | 'offline' | string;
+  mangadexLatencyMs?: number;
+  mangadexLastMessage?: string;
+  mangadexLastCheckedAt?: string;
   preferSource: MetadataSource;
+  preferMangaSource?: MetadataSource;
   enableImageProxy: boolean;
   httpProxy?: string;
   cacheEnabled?: boolean;
   cacheTtlHours?: number;
   imageCacheTtlDays?: number;
   cacheMaxSizeMb?: number;
+}
+
+export interface MetadataExportResult {
+  seriesId: string;
+  mediaType: string;
+  directory: string;
+  filesWritten: string[];
+  message: string;
 }
 
 export interface MetadataCacheEntryInfo {
@@ -89,6 +133,10 @@ export interface MetadataCacheStats {
   expiredEntries: number;
   tmdbDataEntries: number;
   doubanDataEntries: number;
+  omdbDataEntries?: number;
+  bangumiDataEntries?: number;
+  anilistDataEntries?: number;
+  mangadexDataEntries?: number;
   hybridDataEntries: number;
   hits: number;
   memoryHits: number;
@@ -132,6 +180,10 @@ export interface MetadataSearchResponse {
   source: MetadataSource | string;
   items: CatalogSeriesItem[];
   cacheHit?: boolean;
+  omdbConfigured?: boolean;
+  bangumiEnabled?: boolean;
+  anilistEnabled?: boolean;
+  mangadexEnabled?: boolean;
   warnings?: string[];
 }
 
@@ -173,13 +225,37 @@ export interface Series {
   tmdbId?: number;
   imdbId?: string;
   doubanId?: string;
+  bangumiId?: number;
+  anilistId?: number;
+  mangadexId?: string;
+  malId?: number;
   posterUrl?: string;
   backdropUrl?: string;
   rating?: number;
   doubanRating?: number;
+  imdbRating?: number;
+  rottenTomatoesRating?: number;
+  metacriticScore?: number;
+  bangumiRating?: number;
+  anilistRating?: number;
   voteCount?: number;
   cast?: string[];
   directors?: string[];
+  writers?: string[];
+  authors?: string[];
+  publisher?: string;
+  demographic?: string;
+  volumesCount?: number;
+  chaptersCount?: number;
+  isbn?: string;
+  releaseDate?: string;
+  tagline?: string;
+  certification?: string;
+  collectionName?: string;
+  budget?: number;
+  revenue?: number;
+  boxOffice?: string;
+  awards?: string;
   originCountry?: string;
   network: string;
   status: SeriesStatus;
@@ -218,13 +294,37 @@ export interface CatalogSeriesItem {
   tmdbId?: number;
   imdbId?: string;
   doubanId?: string;
+  bangumiId?: number;
+  anilistId?: number;
+  mangadexId?: string;
+  malId?: number;
   posterUrl?: string;
   backdropUrl?: string;
   rating?: number;
   doubanRating?: number;
+  imdbRating?: number;
+  rottenTomatoesRating?: number;
+  metacriticScore?: number;
+  bangumiRating?: number;
+  anilistRating?: number;
   voteCount?: number;
   cast?: string[];
   directors?: string[];
+  writers?: string[];
+  authors?: string[];
+  publisher?: string;
+  demographic?: string;
+  volumesCount?: number;
+  chaptersCount?: number;
+  isbn?: string;
+  releaseDate?: string;
+  tagline?: string;
+  certification?: string;
+  collectionName?: string;
+  budget?: number;
+  revenue?: number;
+  boxOffice?: string;
+  awards?: string;
   originCountry?: string;
   network: string;
   status: SeriesStatus;

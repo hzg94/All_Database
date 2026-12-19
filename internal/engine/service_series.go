@@ -34,11 +34,17 @@ func (s *Service) AddSeries(input AddSeriesInput) (model.Series, int, error) {
 }
 
 func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, error) {
-	if strings.TrimSpace(input.CatalogItem.Title) == "" && input.CatalogItem.TmdbID <= 0 && strings.TrimSpace(input.CatalogItem.DoubanID) == "" {
+	hasExtID := input.CatalogItem.TmdbID > 0 ||
+		strings.TrimSpace(input.CatalogItem.DoubanID) != "" ||
+		strings.TrimSpace(input.CatalogItem.ImdbID) != "" ||
+		input.CatalogItem.BangumiID > 0 ||
+		input.CatalogItem.AniListID > 0 ||
+		strings.TrimSpace(input.CatalogItem.MangaDexID) != ""
+	if strings.TrimSpace(input.CatalogItem.Title) == "" && !hasExtID {
 		return model.Series{}, 0, "", fmt.Errorf("%w: 剧集标题不能为空", ErrValidation)
 	}
 
-	// Perform TMDB / Douban detail & episode hydration outside s.mu lock
+	// Perform metadata provider detail & episode/chapter hydration outside s.mu lock
 	cat := s.hydrateCatalogItemForAdd(input.CatalogItem)
 
 	s.mu.Lock()
@@ -61,10 +67,35 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 			s.mu.Unlock()
 			return model.Series{}, 0, "", fmt.Errorf("%w: 《%s》(豆瓣 #%s) 已在剧集库中，无需重复添加", ErrValidation, existing.Title, cat.DoubanID)
 		}
+		if cat.ImdbID != "" && existing.ImdbID != "" && strings.EqualFold(existing.ImdbID, cat.ImdbID) {
+			s.mu.Unlock()
+			return model.Series{}, 0, "", fmt.Errorf("%w: 《%s》(IMDb %s) 已在媒体库中，无需重复添加", ErrValidation, existing.Title, cat.ImdbID)
+		}
+		if cat.BangumiID > 0 && existing.BangumiID == cat.BangumiID {
+			s.mu.Unlock()
+			return model.Series{}, 0, "", fmt.Errorf("%w: 《%s》(Bangumi #%d) 已在媒体库中，无需重复添加", ErrValidation, existing.Title, cat.BangumiID)
+		}
+		if cat.AniListID > 0 && existing.AniListID == cat.AniListID {
+			s.mu.Unlock()
+			return model.Series{}, 0, "", fmt.Errorf("%w: 《%s》(AniList #%d) 已在媒体库中，无需重复添加", ErrValidation, existing.Title, cat.AniListID)
+		}
+		if cat.MangaDexID != "" && existing.MangaDexID != "" && strings.EqualFold(existing.MangaDexID, cat.MangaDexID) {
+			s.mu.Unlock()
+			return model.Series{}, 0, "", fmt.Errorf("%w: 《%s》(MangaDex) 已在媒体库中，无需重复添加", ErrValidation, existing.Title)
+		}
 		if cat.TmdbID > 0 && existing.TmdbID > 0 && existing.TmdbID != cat.TmdbID {
 			continue
 		}
 		if cat.DoubanID != "" && existing.DoubanID != "" && existing.DoubanID != cat.DoubanID {
+			continue
+		}
+		if cat.BangumiID > 0 && existing.BangumiID > 0 && existing.BangumiID != cat.BangumiID {
+			continue
+		}
+		if cat.AniListID > 0 && existing.AniListID > 0 && existing.AniListID != cat.AniListID {
+			continue
+		}
+		if cat.MangaDexID != "" && existing.MangaDexID != "" && !strings.EqualFold(existing.MangaDexID, cat.MangaDexID) {
 			continue
 		}
 		if isConflictingAnimeSeriesType(cat.SeriesType, existing.SeriesType, cat.MediaType) {
@@ -76,6 +107,9 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 		}
 	}
 
+	isManga := strings.EqualFold(strings.TrimSpace(cat.MediaType), "manga") || cat.SeriesType == model.SeriesManga
+	isMovie := strings.EqualFold(strings.TrimSpace(cat.MediaType), "movie")
+
 	if cat.CatalogID == "" {
 		cat.CatalogID = security.GenerateID("cat")
 	}
@@ -86,26 +120,53 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 		cat.Year = time.Now().Year()
 	}
 	if cat.Network == "" {
-		cat.Network = "Streaming"
+		if isManga {
+			if strings.TrimSpace(cat.Publisher) != "" {
+				cat.Network = cat.Publisher
+			} else {
+				cat.Network = "漫画连载"
+			}
+		} else if isMovie {
+			cat.Network = "院线电影"
+		} else {
+			cat.Network = "Streaming"
+		}
 	}
 	if cat.Status == "" {
 		cat.Status = model.SeriesContinuing
 	}
-	if cat.SeriesType == "" {
+	if isManga {
+		cat.MediaType = "manga"
+		cat.SeriesType = model.SeriesManga
+	} else if cat.SeriesType == "" {
 		cat.SeriesType = model.SeriesStandard
 	}
 	if cat.RuntimeMinutes <= 0 {
-		if cat.SeriesType == model.SeriesAnime {
+		if isManga {
+			cat.RuntimeMinutes = 0
+		} else if isMovie {
+			cat.RuntimeMinutes = 115
+		} else if cat.SeriesType == model.SeriesAnime {
 			cat.RuntimeMinutes = 24
 		} else {
 			cat.RuntimeMinutes = 50
 		}
 	}
 	if len(cat.Genres) == 0 {
-		cat.Genres = []string{"剧情"}
+		if isManga {
+			cat.Genres = []string{"漫画"}
+		} else if isMovie {
+			cat.Genres = []string{"电影"}
+		} else {
+			cat.Genres = []string{"剧情"}
+		}
 	}
 	if cat.AccentHue == "" {
-		cat.AccentHue = "#0EA5E9"
+		if isManga {
+			cat.AccentHue = "#F97316"
+		} else {
+			cat.AccentHue = "#0EA5E9"
+		}
 	}
 	if cat.SeasonsCount <= 0 {
 		cat.SeasonsCount = 1
@@ -115,9 +176,13 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 			cat.SeasonsCount = 12
 		}
 		if cat.EpisodesPerSeason <= 0 {
-			cat.EpisodesPerSeason = 6
+			if isMovie {
+				cat.EpisodesPerSeason = 1
+			} else {
+				cat.EpisodesPerSeason = 6
+			}
 		}
-		if cat.EpisodesPerSeason > 36 {
+		if cat.EpisodesPerSeason > 36 && !isManga {
 			cat.EpisodesPerSeason = 36
 		}
 	}
@@ -125,7 +190,12 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 	if input.SaveToCatalog {
 		existsInCat := false
 		for _, c := range s.state.Workspace.Catalog {
-			if strings.EqualFold(c.Title, cat.Title) || (cat.TmdbID > 0 && c.TmdbID == cat.TmdbID) || (cat.DoubanID != "" && c.DoubanID == cat.DoubanID) {
+			if strings.EqualFold(c.Title, cat.Title) ||
+				(cat.TmdbID > 0 && c.TmdbID == cat.TmdbID) ||
+				(cat.DoubanID != "" && c.DoubanID == cat.DoubanID) ||
+				(cat.BangumiID > 0 && c.BangumiID == cat.BangumiID) ||
+				(cat.AniListID > 0 && c.AniListID == cat.AniListID) ||
+				(cat.MangaDexID != "" && strings.EqualFold(c.MangaDexID, cat.MangaDexID)) {
 				existsInCat = true
 				break
 			}
@@ -152,9 +222,9 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 			eps := make([]model.Episode, 0, cat.EpisodesPerSeason)
 			for en := 1; en <= cat.EpisodesPerSeason; en++ {
 				isPastYear := cat.Year > 0 && cat.Year < now.Year()
-				isFuture := !isPastYear && sn == cat.SeasonsCount && en == cat.EpisodesPerSeason && cat.Status == model.SeriesContinuing
+				isFuture := !isMovie && !isManga && !isPastYear && sn == cat.SeasonsCount && en == cat.EpisodesPerSeason && cat.Status == model.SeriesContinuing
 				airDate := ""
-				if !isPastYear && cat.Source != model.MetadataSourceDouban && cat.Source != model.MetadataSourceLocal {
+				if !isManga && !isPastYear && cat.Source != model.MetadataSourceDouban && cat.Source != model.MetadataSourceLocal {
 					if isFuture {
 						airDate = FormatTodayISO(now.AddDate(0, 0, 4))
 					} else {
@@ -177,18 +247,31 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 				if isFuture {
 					epStatus = model.EpisodeUpcoming
 				}
+				epTitle := fmt.Sprintf("第 %d 集", en)
+				if isMovie {
+					epTitle = title + " (正片)"
+				} else if isManga {
+					epTitle = fmt.Sprintf("第 %d 话", en)
+				}
 				eps = append(eps, model.Episode{
 					ID:            fmt.Sprintf("ep-%s-s%de%d", seriesID, sn, en),
 					SeasonNumber:  sn,
 					EpisodeNumber: en,
-					Title:         fmt.Sprintf("第 %d 集", en),
+					Title:         epTitle,
 					AirDate:       airDate,
 					Monitored:     monitored,
 					Status:        epStatus,
 				})
 			}
+			seasonTitle := ""
+			if isMovie {
+				seasonTitle = "正片"
+			} else if isManga {
+				seasonTitle = fmt.Sprintf("第 %d 卷", sn)
+			}
 			seasons = append(seasons, model.Season{
 				SeasonNumber: sn,
+				Title:        seasonTitle,
 				Monitored:    input.MonitorStrategy != model.MonitorNone,
 				Episodes:     eps,
 			})
@@ -233,7 +316,7 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 		LastRefreshedAt:  FormatLocalTimestamp(now),
 		Seasons:          seasons,
 	}
-
+	applyCatalogExtendedFields(&created, cat, false)
 	normalizeSeriesSlices(&created)
 	s.state.Workspace.Series = append([]model.Series{created}, s.state.Workspace.Series...)
 	if created.Monitored {
@@ -244,6 +327,7 @@ func (s *Service) AddSeriesEx(input AddSeriesInput) (model.Series, int, string, 
 		s.executeRenameLocked(map[string]bool{seriesID: true}, nil, nil, true, false, "新增剧集目录自动识别重命名")
 	}
 	s.ensureEmptySeriesFoldersLocked(map[string]bool{seriesID: true})
+	s.writeSeriesMetadataSidecarsLocked(s.state.Workspace.Series[0])
 	created = s.state.Workspace.Series[0]
 
 	if err := s.persistLocked(); err != nil {
@@ -299,6 +383,20 @@ type UpdateSeriesInput struct {
 	TmdbID           *int                `json:"tmdbId,omitempty"`
 	DoubanID         *string             `json:"doubanId,omitempty"`
 	ImdbID           *string             `json:"imdbId,omitempty"`
+	BangumiID        *int                `json:"bangumiId,omitempty"`
+	AniListID        *int                `json:"anilistId,omitempty"`
+	MangaDexID       *string             `json:"mangadexId,omitempty"`
+	MalID            *int                `json:"malId,omitempty"`
+	Authors          *[]string           `json:"authors,omitempty"`
+	Publisher        *string             `json:"publisher,omitempty"`
+	Demographic      *string             `json:"demographic,omitempty"`
+	ISBN             *string             `json:"isbn,omitempty"`
+	VolumesCount     *int                `json:"volumesCount,omitempty"`
+	ChaptersCount    *int                `json:"chaptersCount,omitempty"`
+	ReleaseDate      *string             `json:"releaseDate,omitempty"`
+	Tagline          *string             `json:"tagline,omitempty"`
+	Certification    *string             `json:"certification,omitempty"`
+	CollectionName   *string             `json:"collectionName,omitempty"`
 }
 
 func (s *Service) UpdateSeries(seriesID string, input UpdateSeriesInput) (model.Series, error) {
@@ -399,6 +497,55 @@ func (s *Service) UpdateSeries(seriesID string, input UpdateSeriesInput) (model.
 				ser.ImdbID = nextImdb
 				pathRelevantChanged = true
 			}
+		}
+		if input.BangumiID != nil && *input.BangumiID >= 0 {
+			if ser.BangumiID != *input.BangumiID {
+				ser.BangumiID = *input.BangumiID
+				pathRelevantChanged = true
+			}
+		}
+		if input.AniListID != nil && *input.AniListID >= 0 {
+			if ser.AniListID != *input.AniListID {
+				ser.AniListID = *input.AniListID
+				pathRelevantChanged = true
+			}
+		}
+		if input.MangaDexID != nil {
+			ser.MangaDexID = strings.TrimSpace(*input.MangaDexID)
+		}
+		if input.MalID != nil && *input.MalID >= 0 {
+			ser.MalID = *input.MalID
+		}
+		if input.Authors != nil {
+			ser.Authors = cleanStringList(*input.Authors)
+			pathRelevantChanged = true
+		}
+		if input.Publisher != nil {
+			ser.Publisher = strings.TrimSpace(*input.Publisher)
+		}
+		if input.Demographic != nil {
+			ser.Demographic = strings.TrimSpace(*input.Demographic)
+		}
+		if input.ISBN != nil {
+			ser.ISBN = strings.TrimSpace(*input.ISBN)
+		}
+		if input.VolumesCount != nil && *input.VolumesCount >= 0 {
+			ser.VolumesCount = *input.VolumesCount
+		}
+		if input.ChaptersCount != nil && *input.ChaptersCount >= 0 {
+			ser.ChaptersCount = *input.ChaptersCount
+		}
+		if input.ReleaseDate != nil {
+			ser.ReleaseDate = strings.TrimSpace(*input.ReleaseDate)
+		}
+		if input.Tagline != nil {
+			ser.Tagline = strings.TrimSpace(*input.Tagline)
+		}
+		if input.Certification != nil {
+			ser.Certification = strings.TrimSpace(*input.Certification)
+		}
+		if input.CollectionName != nil {
+			ser.CollectionName = strings.TrimSpace(*input.CollectionName)
 		}
 		normalizeSeriesSlices(ser)
 		if pathRelevantChanged && s.state.Workspace.Naming.RenameEpisodes && s.state.Workspace.Naming.AutoRenameOnUpdate {
@@ -926,6 +1073,10 @@ func (s *Service) hydrateLinkedSeriesBatch(seriesID string) map[string]model.Cat
 	cfg := store.NormalizeMetadataConfig(s.state.Workspace.Metadata)
 	tmdbReady := cfg.TmdbEnabled && strings.TrimSpace(cfg.TmdbAPIKey) != ""
 	doubanReady := cfg.DoubanEnabled
+	omdbReady := cfg.OmdbEnabled && strings.TrimSpace(cfg.OmdbAPIKey) != ""
+	bangumiReady := cfg.BangumiEnabled
+	anilistReady := cfg.AniListEnabled
+	mangadexReady := cfg.MangaDexEnabled
 	var targets []linkedSeriesHydrateTarget
 	for _, ser := range s.state.Workspace.Series {
 		if seriesID != "" {
@@ -937,7 +1088,11 @@ func (s *Service) hydrateLinkedSeriesBatch(seriesID string) map[string]model.Cat
 		}
 		canHydrateTMDB := ser.TmdbID > 0 && tmdbReady
 		canHydrateDouban := strings.TrimSpace(ser.DoubanID) != "" && doubanReady
-		if !canHydrateTMDB && !canHydrateDouban {
+		canHydrateOMDb := strings.TrimSpace(ser.ImdbID) != "" && omdbReady
+		canHydrateBangumi := ser.BangumiID > 0 && bangumiReady
+		canHydrateAniList := ser.AniListID > 0 && anilistReady
+		canHydrateMangaDex := strings.TrimSpace(ser.MangaDexID) != "" && mangadexReady
+		if !canHydrateTMDB && !canHydrateDouban && !canHydrateOMDb && !canHydrateBangumi && !canHydrateAniList && !canHydrateMangaDex {
 			continue
 		}
 		targets = append(targets, linkedSeriesHydrateTarget{
@@ -951,6 +1106,10 @@ func (s *Service) hydrateLinkedSeriesBatch(seriesID string) map[string]model.Cat
 				TmdbID:        ser.TmdbID,
 				DoubanID:      ser.DoubanID,
 				ImdbID:        ser.ImdbID,
+				BangumiID:     ser.BangumiID,
+				AniListID:     ser.AniListID,
+				MangaDexID:    ser.MangaDexID,
+				MalID:         ser.MalID,
 			},
 		})
 	}
@@ -1058,6 +1217,13 @@ func (s *Service) RefreshSeriesMetadata(seriesID string) (updatedEpisodes int, e
 		updatedEpisodes += renameRes.RenamedCount + renameRes.ImportedCount
 	}
 	s.ensureEmptySeriesFoldersLocked(scope)
+	if s.state.Workspace.Naming.AutoWriteMetadataFiles {
+		for i := range s.state.Workspace.Series {
+			if len(scope) == 0 || scope[s.state.Workspace.Series[i].ID] {
+				s.writeSeriesMetadataSidecarsLocked(s.state.Workspace.Series[i])
+			}
+		}
+	}
 	for i := range s.state.Workspace.RootFolders {
 		s.state.Workspace.RootFolders[i] = ProbeRootFolder(s.state.Workspace.RootFolders[i], s.state.Workspace.Series)
 	}

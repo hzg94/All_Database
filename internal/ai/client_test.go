@@ -151,3 +151,48 @@ func TestIdentifyMediaFilesAcrossProviders(t *testing.T) {
 		t.Fatalf("expected Gemini TestConnection to succeed, got: %s", detail)
 	}
 }
+
+func TestIdentifyMangaComicFiles(t *testing.T) {
+	SetCustomTransport(mockAITransport(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(rec).Encode(map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]any{
+						"content": `{"items":[{"idx":0,"ignore":false,"mediaType":"comic","seriesType":"standard","title":"迷宫饭","originalTitle":"ダンジョン飯","searchQuery":"迷宫饭","year":2014,"seasonNumber":2,"episodeNumber":15,"confidence":"high","reason":"CBZ 漫画章节"},{"idx":1,"ignore":false,"mediaType":"manga","seriesType":"manga","title":"葬送的芙莉莲","originalTitle":"葬送のフリーレン","searchQuery":"葬送的芙莉莲","year":2020,"seasonNumber":0,"episodeNumber":1,"confidence":"high","reason":"漫画单行本"}]}`,
+					},
+				},
+			},
+		})
+		return rec.Result(), nil
+	}))
+	t.Cleanup(func() { SetCustomTransport(nil) })
+
+	client := NewClient()
+	cfg := model.AIConfig{
+		Enabled:   true,
+		Provider:  model.AIProviderOpenAI,
+		BaseURL:   "https://openai.test/v1",
+		APIKey:    "sk-test",
+		Model:     "gpt-4o-mini",
+		BatchSize: 10,
+	}
+	files := []FilePromptItem{
+		{Index: 0, RelPath: "Manga/迷宫饭 Vol.02 Ch.015.cbz", FileName: "迷宫饭 Vol.02 Ch.015.cbz", SizeGB: 0.04},
+		{Index: 1, RelPath: "Manga/葬送的芙莉莲 Vol.01.epub", FileName: "葬送的芙莉莲 Vol.01.epub", SizeGB: 0.08},
+	}
+	res, warnings, err := client.IdentifyMediaFiles(context.Background(), cfg, files, nil)
+	if err != nil {
+		t.Fatalf("IdentifyMediaFiles manga failed: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if res[0].MediaType != "manga" || res[0].SeriesType != model.SeriesManga || res[0].SeasonNumber != 2 || res[0].EpisodeNumber != 15 {
+		t.Fatalf("expected comic normalized to manga S02E15, got %+v", res[0])
+	}
+	if res[1].MediaType != "manga" || res[1].SeriesType != model.SeriesManga || res[1].SeasonNumber != 1 || res[1].EpisodeNumber != 1 {
+		t.Fatalf("expected manga season 0 clamped to 1, got %+v", res[1])
+	}
+}

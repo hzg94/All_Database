@@ -6,6 +6,7 @@ import type {
   MetadataCacheStats,
   MetadataCacheWarmResult,
   MetadataConfig,
+  MetadataExportResult,
   MetadataSearchResponse,
   MonitorStrategy,
   Series,
@@ -56,6 +57,10 @@ export const seriesApi = {
     mediaType?: string;
     tmdbId?: number;
     doubanId?: string;
+    bangumiId?: number;
+    anilistId?: number;
+    mangadexId?: string;
+    imdbId?: string;
     refresh?: boolean;
   }) => {
     const qs = new URLSearchParams();
@@ -63,6 +68,10 @@ export const seriesApi = {
     if (params.mediaType) qs.set('mediaType', params.mediaType);
     if (params.tmdbId) qs.set('tmdbId', String(params.tmdbId));
     if (params.doubanId) qs.set('doubanId', params.doubanId);
+    if (params.bangumiId) qs.set('bangumiId', String(params.bangumiId));
+    if (params.anilistId) qs.set('anilistId', String(params.anilistId));
+    if (params.mangadexId) qs.set('mangadexId', params.mangadexId);
+    if (params.imdbId) qs.set('imdbId', params.imdbId);
     if (params.refresh) qs.set('refresh', 'true');
     return request<{ ok: boolean; item: CatalogSeriesItem }>(
       `/api/v3/metadata/detail?${qs.toString()}`
@@ -131,7 +140,7 @@ export const seriesApi = {
     }),
 
   testMetadataProvider: (payload: {
-    target: 'tmdb' | 'douban' | 'all';
+    target: 'tmdb' | 'douban' | 'omdb' | 'bangumi' | 'anilist' | 'mangadex' | 'all';
     config?: MetadataConfig;
   }) =>
     request<{ ok: boolean; latencyMs: number; detail: string }>(
@@ -203,11 +212,31 @@ export const seriesApi = {
       tmdbId?: number;
       doubanId?: string;
       imdbId?: string;
+      bangumiId?: number;
+      anilistId?: number;
+      mangadexId?: string;
+      malId?: number;
+      authors?: string[];
+      publisher?: string;
+      demographic?: string;
+      isbn?: string;
+      volumesCount?: number;
+      chaptersCount?: number;
+      releaseDate?: string;
+      tagline?: string;
+      certification?: string;
+      collectionName?: string;
     }
   ) =>
     request<{ ok: boolean; series: Series; bootstrap: BootstrapPayload }>(
       `/api/v3/series/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: JSON.stringify(updates) }
+    ),
+
+  exportSeriesMetadata: (seriesId: string) =>
+    request<{ ok: boolean; result: MetadataExportResult }>(
+      `/api/v3/series/${encodeURIComponent(seriesId)}/export-metadata`,
+      { method: 'POST' }
     ),
 
   uploadPoster: async (file: File, seriesId?: string) => {

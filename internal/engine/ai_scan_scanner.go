@@ -19,20 +19,25 @@ var (
 	reNfoTagYear      = regexp.MustCompile(`(?is)<year>\s*(\d{4})\s*</year>`)
 	reNfoTagTMDB      = regexp.MustCompile(`(?is)<(?:tmdbid|uniqueid[^>]*type=["']tmdb["'][^>]*)>\s*(\d+)\s*</(?:tmdbid|uniqueid)>`)
 	reNfoTagIMDb      = regexp.MustCompile(`(?is)<(?:imdbid|id|uniqueid[^>]*type=["']imdb["'][^>]*)>\s*(tt\d{5,10})\s*</(?:imdbid|id|uniqueid)>`)
+	reNfoTagDouban    = regexp.MustCompile(`(?is)<(?:doubanid|uniqueid[^>]*type=["']douban["'][^>]*)>\s*(\d{5,12})\s*</(?:doubanid|uniqueid)>`)
+	reNfoTagTagline   = regexp.MustCompile(`(?is)<tagline>\s*([^<]+?)\s*</tagline>`)
 	reNormalizeGroup  = regexp.MustCompile(`[\s·:：\-—_!！?？,，.。'’"“”()（）\[\]【】]+`)
 )
 
 type scannedLocalMedia struct {
-	filePath  string
-	relPath   string
-	fileName  string
-	scanRoot  string
-	sizeBytes int64
-	sizeGB    float64
-	nfoHint   string
-	nfoTmdbID int
-	nfoImdbID string
-	boundTo   string
+	filePath      string
+	relPath       string
+	fileName      string
+	scanRoot      string
+	sizeBytes     int64
+	sizeGB        float64
+	nfoHint       string
+	nfoTmdbID     int
+	nfoImdbID     string
+	nfoBangumiID  int
+	nfoAniListID  int
+	nfoMangaDexID string
+	boundTo       string
 }
 
 type boundFileIndex struct {
@@ -121,6 +126,12 @@ func extractNfoHint(videoPath, scanRoot string) (string, int, string) {
 			nfoImdbID = strings.TrimSpace(m[1])
 			parts = append(parts, "imdb="+nfoImdbID)
 		}
+		if m := reNfoTagDouban.FindStringSubmatch(text); len(m) == 2 {
+			parts = append(parts, "douban="+strings.TrimSpace(m[1]))
+		}
+		if m := reNfoTagTagline.FindStringSubmatch(text); len(m) == 2 {
+			parts = append(parts, "tagline="+strings.TrimSpace(m[1]))
+		}
 		if len(parts) > 0 {
 			return strings.Join(parts, "; "), nfoTmdbID, nfoImdbID
 		}
@@ -181,9 +192,10 @@ func collectMediaFilesForAIScan(
 			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "._") {
 				return
 			}
-			if !IsMediaVideoFile(name) {
+			if !IsMediaFile(name) {
 				return
 			}
+			isComic := IsMediaComicFile(name)
 			totalFound++
 			rel, rErr := filepath.Rel(cleanRoot, fullPath)
 			if rErr != nil || rel == "." {
@@ -213,7 +225,7 @@ func collectMediaFilesForAIScan(
 				emitDiscover("skipped_sample")
 				return
 			}
-			if minSizeMB > 0 && float64(st.Size())/(1024*1024) < minSizeMB {
+			if !isComic && minSizeMB > 0 && float64(st.Size())/(1024*1024) < minSizeMB {
 				skippedSamples++
 				emitDiscover("skipped_sample")
 				return
@@ -238,18 +250,27 @@ func collectMediaFilesForAIScan(
 				return
 			}
 			seen[fullPath] = true
-			nfoHint, nfoTmdbID, nfoImdbID := extractNfoHint(fullPath, cleanRoot)
+			var nfoHint, nfoImdbID, nfoMangaDexID string
+			var nfoTmdbID, nfoBangumiID, nfoAniListID int
+			if isComic {
+				nfoHint, nfoBangumiID, nfoAniListID, nfoMangaDexID = ExtractComicInfoHint(fullPath, cleanRoot)
+			} else {
+				nfoHint, nfoTmdbID, nfoImdbID = extractNfoHint(fullPath, cleanRoot)
+			}
 			files = append(files, scannedLocalMedia{
-				filePath:  fullPath,
-				relPath:   relSlash,
-				fileName:  name,
-				scanRoot:  cleanRoot,
-				sizeBytes: st.Size(),
-				sizeGB:    computeFileSizeGB(st.Size()),
-				nfoHint:   nfoHint,
-				nfoTmdbID: nfoTmdbID,
-				nfoImdbID: nfoImdbID,
-				boundTo:   boundLabel,
+				filePath:      fullPath,
+				relPath:       relSlash,
+				fileName:      name,
+				scanRoot:      cleanRoot,
+				sizeBytes:     st.Size(),
+				sizeGB:        computeFileSizeGB(st.Size()),
+				nfoHint:       nfoHint,
+				nfoTmdbID:     nfoTmdbID,
+				nfoImdbID:     nfoImdbID,
+				nfoBangumiID:  nfoBangumiID,
+				nfoAniListID:  nfoAniListID,
+				nfoMangaDexID: nfoMangaDexID,
+				boundTo:       boundLabel,
 			})
 			emitDiscover("candidate")
 		}

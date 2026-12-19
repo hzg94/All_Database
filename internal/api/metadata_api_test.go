@@ -584,3 +584,262 @@ func jsonNumberString(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
+
+func TestMetadataMovieAndMangaAPIEndToEnd(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	recSetup := doReq(t, srv, http.MethodPost, "/api/v3/auth/setup", "", "", map[string]any{
+		"username":        "owner2",
+		"displayName":     "Owner",
+		"email":           "owner2@jumai.local",
+		"password":        "jumai2026",
+		"confirmPassword": "jumai2026",
+	})
+	if recSetup.Code != http.StatusOK {
+		t.Fatalf("owner setup failed: %s", recSetup.Body.String())
+	}
+	var auth struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(recSetup.Body).Decode(&auth)
+
+	// Create viewer account to test secret redaction
+	recViewer := doReq(t, srv, http.MethodPost, "/api/v3/members", auth.Token, "", map[string]any{
+		"username":    "viewer2",
+		"displayName": "Viewer",
+		"email":       "viewer2@jumai.local",
+		"password":    "jumai2026",
+		"role":        "viewer",
+	})
+	if recViewer.Code != http.StatusOK {
+		t.Fatalf("create viewer failed (%d): %s", recViewer.Code, recViewer.Body.String())
+	}
+	recViewerLogin := doReq(t, srv, http.MethodPost, "/api/v3/auth/login", "", "", map[string]any{
+		"identifier": "viewer2",
+		"password":   "jumai2026",
+	})
+	if recViewerLogin.Code != http.StatusOK {
+		t.Fatalf("viewer login failed (%d): %s", recViewerLogin.Code, recViewerLogin.Body.String())
+	}
+	var viewerAuth struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(recViewerLogin.Body).Decode(&viewerAuth)
+
+	const (
+		tmdbBase     = "https://mock-tmdb.test"
+		doubanBase   = "https://mock-douban.test"
+		omdbBase     = "https://mock-omdb.test"
+		bangumiBase  = "https://mock-bgm.test"
+		anilistBase  = "https://mock-anilist.test"
+		mangadexBase = "https://mock-md.test"
+		mdCoverBase  = "https://mock-md-uploads.test"
+		imgBase      = "https://mock-img.test"
+		mdUUID       = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	)
+
+	metadata.SetCustomTransport(mockMetaTransport(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch strings.ToLower(r.URL.Hostname()) {
+		case "mock-tmdb.test":
+			switch r.URL.Path {
+			case "/configuration":
+				_ = json.NewEncoder(rec).Encode(map[string]any{"images": map[string]any{"secure_base_url": imgBase + "/"}})
+			case "/movie/693134":
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"id":                    693134,
+					"title":                 "沙丘2",
+					"original_title":        "Dune: Part Two",
+					"tagline":               "Long live the fighters.",
+					"release_date":          "2024-02-27",
+					"status":                "Released",
+					"runtime":               166,
+					"revenue":               714000000,
+					"imdb_id":               "tt15239678",
+					"belongs_to_collection": map[string]any{"name": "Dune Collection"},
+					"vote_average":          8.2,
+					"release_dates":         map[string]any{"results": []map[string]any{{"iso_3166_1": "US", "release_dates": []map[string]any{{"certification": "PG-13"}}}}},
+					"credits":               map[string]any{"crew": []map[string]any{{"name": "Jon Spaihts", "job": "Screenplay"}}},
+				})
+			default:
+				http.NotFound(rec, r)
+			}
+			return rec.Result(), nil
+		case "mock-omdb.test":
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"Response":   "True",
+				"Title":      "Dune: Part Two",
+				"Year":       "2024",
+				"Rated":      "PG-13",
+				"imdbID":     "tt15239678",
+				"imdbRating": "8.5",
+				"BoxOffice":  "$282M",
+				"Awards":     "Won 2 Oscars",
+				"Type":       "movie",
+				"Ratings":    []map[string]any{{"Source": "Rotten Tomatoes", "Value": "92%"}, {"Source": "Metacritic", "Value": "79/100"}},
+			})
+			return rec.Result(), nil
+		case "mock-bgm.test":
+			subject := map[string]any{
+				"id": 127700, "type": 1, "name": "ダンジョン飯", "name_cn": "迷宫饭",
+				"date": "2014-02-15", "volumes": 14, "eps": 97,
+				"rating":  map[string]any{"score": 8.8, "total": 9000},
+				"infobox": []map[string]any{{"key": "作者", "value": "九井諒子"}, {"key": "出版社", "value": "KADOKAWA"}},
+			}
+			if strings.HasPrefix(r.URL.Path, "/v0/search/") {
+				_ = json.NewEncoder(rec).Encode(map[string]any{"data": []any{subject}})
+			} else {
+				_ = json.NewEncoder(rec).Encode(subject)
+			}
+			return rec.Result(), nil
+		case "mock-anilist.test":
+			mediaObj := map[string]any{
+				"id": 86082, "idMal": 85781,
+				"title":        map[string]any{"native": "ダンジョン飯", "english": "Delicious in Dungeon"},
+				"averageScore": 86, "volumes": 14, "chapters": 97, "status": "FINISHED",
+				"startDate": map[string]any{"year": 2014},
+			}
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"data": map[string]any{
+					"Media": mediaObj,
+					"Page":  map[string]any{"media": []any{mediaObj}},
+				},
+			})
+			return rec.Result(), nil
+		case "mock-md.test":
+			if strings.HasSuffix(r.URL.Path, "/aggregate") {
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"result": "ok",
+					"volumes": map[string]any{
+						"1": map[string]any{"volume": "1", "chapters": map[string]any{"1": map[string]any{"chapter": "1"}}},
+					},
+				})
+				return rec.Result(), nil
+			}
+			entry := map[string]any{
+				"id": mdUUID,
+				"attributes": map[string]any{
+					"title":     map[string]any{"en": "Delicious in Dungeon"},
+					"altTitles": []map[string]string{{"zh": "迷宫饭"}},
+					"status":    "completed", "year": 2014,
+					"links": map[string]string{"al": "86082"},
+				},
+				"relationships": []map[string]any{{"type": "author", "attributes": map[string]any{"name": "Ryoko Kui"}}},
+			}
+			if r.URL.Path == "/manga" {
+				_ = json.NewEncoder(rec).Encode(map[string]any{"data": []any{entry}})
+			} else {
+				_ = json.NewEncoder(rec).Encode(map[string]any{"data": entry})
+			}
+			return rec.Result(), nil
+		case "mock-douban.test":
+			_ = json.NewEncoder(rec).Encode(map[string]any{"subjects": map[string]any{"items": []any{}}})
+			return rec.Result(), nil
+		}
+		http.NotFound(rec, r)
+		return rec.Result(), nil
+	}))
+	t.Cleanup(func() { metadata.SetCustomTransport(nil) })
+
+	// 1. Save metadata config with OMDb & Manga providers
+	cfg := model.MetadataConfig{
+		PreferSource:         model.MetadataSourceHybrid,
+		PreferMangaSource:    model.MetadataSourceHybrid,
+		TmdbEnabled:          true,
+		TmdbAPIKey:           "tmdb-secret-123",
+		TmdbBaseURL:          tmdbBase,
+		TmdbImageBaseURL:     imgBase,
+		DoubanEnabled:        true,
+		DoubanBaseURL:        doubanBase,
+		DoubanMobileURL:      doubanBase,
+		OmdbEnabled:          true,
+		OmdbAPIKey:           "omdb-secret-xyz",
+		OmdbBaseURL:          omdbBase,
+		BangumiEnabled:       true,
+		BangumiAccessToken:   "bgm-token-xyz",
+		BangumiBaseURL:       bangumiBase,
+		AniListEnabled:       true,
+		AniListBaseURL:       anilistBase,
+		MangaDexEnabled:      true,
+		MangaDexBaseURL:      mangadexBase,
+		MangaDexCoverBaseURL: mdCoverBase,
+		EnableImageProxy:     true,
+	}
+	if rec := doReq(t, srv, http.MethodPut, "/api/v3/settings/metadata", auth.Token, "", cfg); rec.Code != http.StatusOK {
+		t.Fatalf("update metadata config failed (%d): %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify non-admin secret redaction
+	recBoot := doReq(t, srv, http.MethodGet, "/api/v3/bootstrap", viewerAuth.Token, "", nil)
+	if recBoot.Code != http.StatusOK {
+		t.Fatalf("viewer bootstrap failed: %s", recBoot.Body.String())
+	}
+	bodyStr := recBoot.Body.String()
+	if strings.Contains(bodyStr, "omdb-secret-xyz") || strings.Contains(bodyStr, "bgm-token-xyz") {
+		t.Fatalf("expected OMDb API key and Bangumi token redacted for viewer")
+	}
+
+	// 2. Test connectivity endpoints
+	for _, target := range []string{"omdb", "bangumi", "anilist", "mangadex"} {
+		rec := doReq(t, srv, http.MethodPost, "/api/v3/settings/metadata/test", auth.Token, "", map[string]any{"target": target})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("test metadata %s failed (%d): %s", target, rec.Code, rec.Body.String())
+		}
+		var out struct{ OK bool `json:"ok"` }
+		_ = json.NewDecoder(rec.Body).Decode(&out)
+		if !out.OK {
+			t.Fatalf("expected test %s ok=true, body=%s", target, rec.Body.String())
+		}
+	}
+
+	// 3. GET /api/v3/metadata/detail with new ID params
+	recDetail := doReq(t, srv, http.MethodGet, "/api/v3/metadata/detail?source=bangumi&mediaType=manga&bangumiId=127700&anilistId=86082&mangadexId="+url.QueryEscape(mdUUID), auth.Token, "", nil)
+	if recDetail.Code != http.StatusOK {
+		t.Fatalf("manga detail failed (%d): %s", recDetail.Code, recDetail.Body.String())
+	}
+	var detailResp struct {
+		Item model.CatalogSeriesItem `json:"item"`
+	}
+	_ = json.NewDecoder(recDetail.Body).Decode(&detailResp)
+	if detailResp.Item.BangumiID != 127700 || detailResp.Item.AniListID != 86082 || detailResp.Item.MangaDexID != mdUUID {
+		t.Fatalf("unexpected manga detail response: %+v", detailResp.Item)
+	}
+
+	// 4. Add movie (virtual /media/movies) and manga (virtual /media/manga)
+	recMovie := doReq(t, srv, http.MethodPost, "/api/v3/series", auth.Token, "", map[string]any{
+		"catalogItem":      map[string]any{"title": "沙丘2", "mediaType": "movie", "source": "tmdb", "tmdbId": 693134},
+		"qualityProfileId": "qp-1080-web",
+		"rootFolder":       "/media/movies",
+		"monitorStrategy":  "all",
+	})
+	if recMovie.Code != http.StatusCreated {
+		t.Fatalf("add movie failed (%d): %s", recMovie.Code, recMovie.Body.String())
+	}
+	var movieResp struct{ CreatedSeries model.Series `json:"createdSeries"` }
+	_ = json.NewDecoder(recMovie.Body).Decode(&movieResp)
+	if movieResp.CreatedSeries.ImdbRating != 8.5 || movieResp.CreatedSeries.Certification != "PG-13" {
+		t.Fatalf("expected OMDb/TMDB movie fields saved, got %+v", movieResp.CreatedSeries)
+	}
+
+	recManga := doReq(t, srv, http.MethodPost, "/api/v3/series", auth.Token, "", map[string]any{
+		"catalogItem":      map[string]any{"title": "迷宫饭", "mediaType": "manga", "source": "bangumi", "bangumiId": 127700},
+		"qualityProfileId": "qp-1080-web",
+		"rootFolder":       "/media/manga",
+		"monitorStrategy":  "all",
+	})
+	if recManga.Code != http.StatusCreated {
+		t.Fatalf("add manga failed (%d): %s", recManga.Code, recManga.Body.String())
+	}
+	var mangaResp struct{ CreatedSeries model.Series `json:"createdSeries"` }
+	_ = json.NewDecoder(recManga.Body).Decode(&mangaResp)
+	if mangaResp.CreatedSeries.MediaType != "manga" || mangaResp.CreatedSeries.SeriesType != model.SeriesManga || mangaResp.CreatedSeries.BangumiID != 127700 {
+		t.Fatalf("expected manga fields saved, got %+v", mangaResp.CreatedSeries)
+	}
+
+	// 5. Export metadata on virtual unmounted root returns validation error (400), never panics or bypasses path checks
+	recExport := doReq(t, srv, http.MethodPost, "/api/v3/series/"+movieResp.CreatedSeries.ID+"/export-metadata", auth.Token, "", nil)
+	if recExport.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 exporting metadata to unmounted virtual root, got (%d): %s", recExport.Code, recExport.Body.String())
+	}
+}

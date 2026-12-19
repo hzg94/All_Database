@@ -223,7 +223,7 @@ func (s *Service) BrowseFileSystem(rawPath string, includeFiles, showHidden bool
 			entryType = "directory"
 			entryWritable = isPathWritable(entryPath)
 		} else {
-			isMedia = IsMediaVideoFile(name)
+			isMedia = IsMediaFile(name)
 			if boundMap != nil {
 				bMeta = boundMap[filepath.Clean(entryPath)]
 			}
@@ -865,7 +865,7 @@ func directoryHasOnlyScrapMetadata(dirPath string) bool {
 		if d.IsDir() {
 			return nil
 		}
-		if IsMediaVideoFile(d.Name()) || !isScrapOrArtworkSidecarFile(d.Name()) {
+		if IsMediaFile(d.Name()) || !isScrapOrArtworkSidecarFile(d.Name()) {
 			onlyScrap = false
 			return filepath.SkipAll
 		}
@@ -880,7 +880,7 @@ func countMediaVideosInDir(dirPath string) int {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		if IsMediaVideoFile(d.Name()) {
+		if IsMediaFile(d.Name()) {
 			count++
 		}
 		return nil
@@ -1290,9 +1290,17 @@ func (s *Service) ensureEmptySeriesFoldersLocked(seriesIDSet map[string]bool) in
 			continue
 		}
 
+		isMovie := strings.EqualFold(strings.TrimSpace(ser.MediaType), "movie")
+		isManga := strings.EqualFold(strings.TrimSpace(ser.MediaType), "manga") || ser.SeriesType == model.SeriesManga
 		seriesDir := resolveAnchoredInPlaceSeriesDir(ser, cleanRoot)
 		if seriesDir == "" {
-			relSeries := strings.TrimSpace(FormatSeriesFolder(naming.SeriesFolderFormat, ser, naming.ReplaceIllegalCharacters))
+			folderTmpl := naming.SeriesFolderFormat
+			if isMovie && strings.TrimSpace(naming.MovieFolderFormat) != "" {
+				folderTmpl = naming.MovieFolderFormat
+			} else if isManga && strings.TrimSpace(naming.MangaFolderFormat) != "" {
+				folderTmpl = naming.MangaFolderFormat
+			}
+			relSeries := strings.TrimSpace(FormatSeriesFolder(folderTmpl, ser, naming.ReplaceIllegalCharacters))
 			if relSeries == "" || relSeries == "." || relSeries == ".." {
 				continue
 			}
@@ -1309,7 +1317,7 @@ func (s *Service) ensureEmptySeriesFoldersLocked(seriesIDSet map[string]bool) in
 			created++
 		}
 
-		if strings.EqualFold(strings.TrimSpace(ser.MediaType), "movie") {
+		if isMovie || isManga {
 			continue
 		}
 

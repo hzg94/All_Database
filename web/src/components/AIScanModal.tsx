@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
+  BookOpen,
   Bot,
   Check,
   CheckCircle2,
@@ -636,6 +637,8 @@ export function AIScanModal({
                     >
                       {g.mediaType === 'movie' ? (
                         <Film className="h-3 w-3 text-indigo-600" />
+                      ) : g.mediaType === 'manga' ? (
+                        <BookOpen className="h-3 w-3 text-orange-600" />
                       ) : (
                         <Tv className="h-3 w-3 text-sky-600" />
                       )}
@@ -1178,14 +1181,20 @@ export function AIScanModal({
                                     className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium border ${
                                       grp.mediaType === 'movie'
                                         ? 'border-indigo-500/25 bg-indigo-500/10 text-indigo-700'
-                                        : grp.seriesType === 'anime'
-                                          ? 'border-violet-500/25 bg-violet-500/10 text-violet-700'
-                                          : 'border-sky-500/25 bg-sky-500/10 text-sky-700'
+                                        : grp.mediaType === 'manga' || grp.seriesType === 'manga'
+                                          ? 'border-orange-500/25 bg-orange-500/10 text-orange-700'
+                                          : grp.seriesType === 'anime'
+                                            ? 'border-violet-500/25 bg-violet-500/10 text-violet-700'
+                                            : 'border-sky-500/25 bg-sky-500/10 text-sky-700'
                                     }`}
                                   >
                                     {grp.mediaType === 'movie' ? (
                                       <>
                                         <Film className="h-3 w-3" /> 电影
+                                      </>
+                                    ) : grp.mediaType === 'manga' || grp.seriesType === 'manga' ? (
+                                      <>
+                                        <BookOpen className="h-3 w-3" /> 漫画
                                       </>
                                     ) : grp.seriesType === 'anime' ? (
                                       <>
@@ -1213,6 +1222,9 @@ export function AIScanModal({
                                       {cat.doubanId
                                         ? ` · 豆瓣 #${cat.doubanId}`
                                         : ''}
+                                      {cat.bangumiId ? ` · BGM #${cat.bangumiId}` : ''}
+                                      {cat.anilistId ? ` · AL #${cat.anilistId}` : ''}
+                                      {cat.mangadexId ? ` · MD ${cat.mangadexId.slice(0, 8)}` : ''}
                                     </span>
                                   ) : (
                                     <span className="rounded-full border border-slate-900/10 bg-slate-900/[0.04] px-2.5 py-0.5 text-[11px] text-slate-600">
@@ -1229,14 +1241,16 @@ export function AIScanModal({
                                       updateGroup(grp.groupKey, (cur) => ({
                                         ...cur,
                                         mediaType: v,
+                                        seriesType: v === 'manga' ? 'manga' : cur.seriesType === 'manga' ? 'standard' : cur.seriesType,
                                       }))
                                     }
                                     options={[
                                       { value: 'tv', label: '电视剧 / 番剧' },
                                       { value: 'movie', label: '电影' },
+                                      { value: 'manga', label: '漫画' },
                                     ]}
                                   />
-                                  {grp.mediaType !== 'movie' && (
+                                  {grp.mediaType !== 'movie' && grp.mediaType !== 'manga' && (
                                     <GlassSelect
                                       size="sm"
                                       value={grp.seriesType}
@@ -1259,7 +1273,7 @@ export function AIScanModal({
                                     className="glass-control inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium text-sky-700 hover:bg-white dark:hover:bg-white/[0.08]"
                                   >
                                     <Search className="h-3 w-3" />
-                                    重新匹配 TMDB/豆瓣
+                                    {grp.mediaType === 'manga' ? '重新匹配漫画库' : '重新匹配 TMDB/豆瓣'}
                                   </button>
                                   <button
                                     type="button"
@@ -1328,7 +1342,9 @@ export function AIScanModal({
                                                 ({item.year}) ·{' '}
                                                 {item.mediaType === 'movie'
                                                   ? '电影'
-                                                  : '剧集'}
+                                                  : item.mediaType === 'manga' || item.seriesType === 'manga'
+                                                    ? '漫画'
+                                                    : '剧集'}
                                               </span>
                                             </span>
                                             <span className="shrink-0 text-sky-600 font-medium inline-flex items-center gap-1">
@@ -1422,7 +1438,7 @@ export function AIScanModal({
                                       {grp.mediaType !== 'movie' && (
                                         <div className="inline-flex items-center gap-1 font-mono text-[11px]">
                                           <span className="text-slate-400">
-                                            S
+                                            {grp.mediaType === 'manga' || grp.seriesType === 'manga' ? 'Vol' : 'S'}
                                           </span>
                                           <input
                                             type="number"
@@ -1456,7 +1472,7 @@ export function AIScanModal({
                                             className="glass-control w-12 rounded-lg px-1.5 py-1 text-center font-mono text-xs"
                                           />
                                           <span className="text-slate-400">
-                                            E
+                                            {grp.mediaType === 'manga' || grp.seriesType === 'manga' ? 'Ch' : 'E'}
                                           </span>
                                           <input
                                             type="number"

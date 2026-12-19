@@ -90,7 +90,7 @@ func isRealVideoFileForCleanup(name string) bool {
 	if isIgnorableOSJunkFile(name) {
 		return false
 	}
-	if IsMediaVideoFile(name) {
+	if IsMediaVideoFile(name) || IsMediaComicFile(name) {
 		return true
 	}
 	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(name)))

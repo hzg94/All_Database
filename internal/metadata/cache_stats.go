@@ -249,6 +249,14 @@ func (p *Provider) CacheStats(cfg model.MetadataConfig, includeEntries bool) mod
 					stats.TmdbDataEntries++
 				case "douban":
 					stats.DoubanDataEntries++
+				case "omdb":
+					stats.OmdbDataEntries++
+				case "bangumi":
+					stats.BangumiDataEntries++
+				case "anilist":
+					stats.AniListDataEntries++
+				case "mangadex":
+					stats.MangaDexDataEntries++
 				case "hybrid":
 					stats.HybridDataEntries++
 				}
@@ -303,6 +311,14 @@ func (p *Provider) CacheStats(cfg model.MetadataConfig, includeEntries bool) mod
 			stats.TmdbDataEntries++
 		case "douban":
 			stats.DoubanDataEntries++
+		case "omdb":
+			stats.OmdbDataEntries++
+		case "bangumi":
+			stats.BangumiDataEntries++
+		case "anilist":
+			stats.AniListDataEntries++
+		case "mangadex":
+			stats.MangaDexDataEntries++
 		case "hybrid":
 			stats.HybridDataEntries++
 		}

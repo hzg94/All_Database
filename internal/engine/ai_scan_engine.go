@@ -37,6 +37,9 @@ func matchExistingSeriesForAI(
 	tmdbID int,
 	doubanID string,
 	imdbID string,
+	bangumiID int,
+	anilistID int,
+	mangadexID string,
 ) *model.Series {
 	for i := range seriesList {
 		ser := &seriesList[i]
@@ -47,6 +50,15 @@ func matchExistingSeriesForAI(
 			return ser
 		}
 		if imdbID != "" && ser.ImdbID != "" && strings.EqualFold(ser.ImdbID, imdbID) {
+			return ser
+		}
+		if bangumiID > 0 && ser.BangumiID == bangumiID {
+			return ser
+		}
+		if anilistID > 0 && ser.AniListID == anilistID {
+			return ser
+		}
+		if mangadexID != "" && ser.MangaDexID != "" && strings.EqualFold(ser.MangaDexID, mangadexID) {
 			return ser
 		}
 	}
@@ -66,6 +78,15 @@ func matchExistingSeriesForAI(
 			continue
 		}
 		if doubanID != "" && ser.DoubanID != "" && ser.DoubanID != doubanID {
+			continue
+		}
+		if bangumiID > 0 && ser.BangumiID > 0 && ser.BangumiID != bangumiID {
+			continue
+		}
+		if anilistID > 0 && ser.AniListID > 0 && ser.AniListID != anilistID {
+			continue
+		}
+		if mangadexID != "" && ser.MangaDexID != "" && !strings.EqualFold(ser.MangaDexID, mangadexID) {
 			continue
 		}
 		if isConflictingAnimeSeriesType(seriesType, ser.SeriesType, mediaType) {
@@ -110,7 +131,7 @@ func scoreCatalogCandidateForAI(group model.AIScanWorkGroup, cand model.CatalogS
 	}
 
 	// Isolate anime vs live-action TV works sharing identical titles (e.g. 全职高手 2017 anime vs 2019 40-ep live-action drama)
-	if !strings.EqualFold(group.MediaType, "movie") && metadata.HasDefinitiveGenreInfo(cand) {
+	if !strings.EqualFold(group.MediaType, "movie") && !strings.EqualFold(group.MediaType, "manga") && metadata.HasDefinitiveGenreInfo(cand) {
 		candIsAnime := metadata.IsAnimeCatalogItem(cand)
 		switch group.SeriesType {
 		case model.SeriesAnime:
@@ -189,6 +210,15 @@ func scoreCatalogCandidateForAI(group model.AIScanWorkGroup, cand model.CatalogS
 	if cand.DoubanID != "" {
 		score += 8
 	}
+	if cand.BangumiID > 0 {
+		score += 10
+	}
+	if cand.AniListID > 0 {
+		score += 8
+	}
+	if cand.MangaDexID != "" {
+		score += 6
+	}
 	if cand.PosterURL != "" {
 		score += 5
 	}
@@ -200,13 +230,17 @@ func (s *Service) matchGroupWithMetadata(
 	metaCfg model.MetadataConfig,
 	group model.AIScanWorkGroup,
 ) *model.CatalogSeriesItem {
-	// If NFO already supplied a TMDB ID, hydrate directly by TMDB ID first
-	if group.MatchedCatalogItem != nil && group.MatchedCatalogItem.TmdbID > 0 {
+	// If NFO / ComicInfo.xml already supplied an external ID, hydrate directly first
+	if group.MatchedCatalogItem != nil && (group.MatchedCatalogItem.TmdbID > 0 ||
+		group.MatchedCatalogItem.BangumiID > 0 ||
+		group.MatchedCatalogItem.AniListID > 0 ||
+		strings.TrimSpace(group.MatchedCatalogItem.MangaDexID) != "") {
 		seed := *group.MatchedCatalogItem
 		if seed.MediaType == "" {
 			seed.MediaType = group.MediaType
 		}
-		if hydrated, err := s.meta.HydrateDetail(ctx, metaCfg, seed); err == nil && hydrated.Title != "" && hydrated.TmdbID > 0 {
+		if hydrated, err := s.meta.HydrateDetail(ctx, metaCfg, seed); err == nil && hydrated.Title != "" &&
+			(hydrated.TmdbID > 0 || hydrated.BangumiID > 0 || hydrated.AniListID > 0 || hydrated.MangaDexID != "") {
 			return &hydrated
 		}
 	}
@@ -233,21 +267,29 @@ func (s *Service) matchGroupWithMetadata(
 		return nil
 	}
 
+	isDirectQuery := func(q string) bool {
+		lq := strings.ToLower(q)
+		return strings.HasPrefix(lq, "tmdb:") || strings.HasPrefix(lq, "tt") ||
+			strings.HasPrefix(lq, "bgm:") || strings.HasPrefix(lq, "bangumi:") ||
+			strings.HasPrefix(lq, "anilist:") || strings.HasPrefix(lq, "al:") ||
+			strings.HasPrefix(lq, "mangadex:") || strings.HasPrefix(lq, "md:")
+	}
+
 	var allCandidates []model.CatalogSeriesItem
 	var matchedDirectID bool
 	for _, q := range queries {
 		resp, err := s.meta.Search(ctx, metaCfg, q, "", group.MediaType)
 		if err == nil && len(resp.Items) > 0 {
 			allCandidates = resp.Items
-			matchedDirectID = strings.HasPrefix(strings.ToLower(q), "tmdb:") || strings.HasPrefix(strings.ToLower(q), "tt")
+			matchedDirectID = isDirectQuery(q)
 			break
 		}
-		// Fallback to searching across all mediaTypes if strict mediaType filter returned empty
-		if group.MediaType != "" {
+		// Fallback to searching across all mediaTypes if strict mediaType filter returned empty (except manga)
+		if group.MediaType != "" && !strings.EqualFold(group.MediaType, "manga") {
 			respAll, errAll := s.meta.Search(ctx, metaCfg, q, "", "all")
 			if errAll == nil && len(respAll.Items) > 0 {
 				allCandidates = respAll.Items
-				matchedDirectID = strings.HasPrefix(strings.ToLower(q), "tmdb:") || strings.HasPrefix(strings.ToLower(q), "tt")
+				matchedDirectID = isDirectQuery(q)
 				break
 			}
 		}
@@ -279,6 +321,7 @@ func (s *Service) matchGroupWithMetadata(
 
 func pickDefaultRootForGroup(
 	filePaths []string,
+	mediaType string,
 	seriesType model.SeriesType,
 	explicitRoot string,
 	rootFolders []model.RootFolder,
@@ -297,7 +340,23 @@ func pickDefaultRootForGroup(
 			}
 		}
 	}
-	// 2. Match anime folder for anime series
+	// 2. Match media-specific folders (manga / movie / anime)
+	if seriesType == model.SeriesManga || strings.EqualFold(mediaType, "manga") {
+		for _, rf := range rootFolders {
+			lower := strings.ToLower(rf.Path)
+			if strings.Contains(lower, "manga") || strings.Contains(lower, "comic") || strings.Contains(rf.Path, "漫画") {
+				return filepath.Clean(rf.Path)
+			}
+		}
+	}
+	if strings.EqualFold(mediaType, "movie") {
+		for _, rf := range rootFolders {
+			lower := strings.ToLower(rf.Path)
+			if strings.Contains(lower, "movie") || strings.Contains(lower, "film") || strings.Contains(rf.Path, "电影") {
+				return filepath.Clean(rf.Path)
+			}
+		}
+	}
 	if seriesType == model.SeriesAnime {
 		for _, rf := range rootFolders {
 			lower := strings.ToLower(rf.Path)
@@ -468,6 +527,8 @@ func normalizeGroupMediaTypeForID(mt string) string {
 	switch strings.ToLower(strings.TrimSpace(mt)) {
 	case "movie":
 		return "movie"
+	case "manga", "comic", "comics":
+		return "manga"
 	case "tv", "anime":
 		return "tv"
 	default:
@@ -475,8 +536,8 @@ func normalizeGroupMediaTypeForID(mt string) string {
 	}
 }
 
-func externalGroupIDKeys(mediaType string, tmdbID int, doubanID, imdbID string) []string {
-	keys := make([]string, 0, 3)
+func externalGroupIDKeys(mediaType string, tmdbID int, doubanID, imdbID string, bangumiID, anilistID int, mangadexID string) []string {
+	keys := make([]string, 0, 6)
 	if tmdbID > 0 {
 		mt := normalizeGroupMediaTypeForID(mediaType)
 		if mt != "" {
@@ -490,6 +551,15 @@ func externalGroupIDKeys(mediaType string, tmdbID int, doubanID, imdbID string) 
 	}
 	if im := strings.ToLower(strings.TrimSpace(imdbID)); im != "" {
 		keys = append(keys, "imdb:"+im)
+	}
+	if bangumiID > 0 {
+		keys = append(keys, fmt.Sprintf("bangumi:%d", bangumiID))
+	}
+	if anilistID > 0 {
+		keys = append(keys, fmt.Sprintf("anilist:%d", anilistID))
+	}
+	if md := strings.ToLower(strings.TrimSpace(mangadexID)); md != "" {
+		keys = append(keys, "mangadex:"+md)
 	}
 	return keys
 }
@@ -586,6 +656,15 @@ func mergeWorkGroups(dst, src *model.AIScanWorkGroup) {
 			}
 			if dst.MatchedCatalogItem.ImdbID == "" && src.MatchedCatalogItem.ImdbID != "" {
 				dst.MatchedCatalogItem.ImdbID = src.MatchedCatalogItem.ImdbID
+			}
+			if dst.MatchedCatalogItem.BangumiID == 0 && src.MatchedCatalogItem.BangumiID > 0 {
+				dst.MatchedCatalogItem.BangumiID = src.MatchedCatalogItem.BangumiID
+			}
+			if dst.MatchedCatalogItem.AniListID == 0 && src.MatchedCatalogItem.AniListID > 0 {
+				dst.MatchedCatalogItem.AniListID = src.MatchedCatalogItem.AniListID
+			}
+			if dst.MatchedCatalogItem.MangaDexID == "" && src.MatchedCatalogItem.MangaDexID != "" {
+				dst.MatchedCatalogItem.MangaDexID = src.MatchedCatalogItem.MangaDexID
 			}
 		}
 	}
@@ -690,13 +769,14 @@ func (s *Service) ScanPathsWithAIStream(
 			if strings.TrimSpace(grp.MatchedCatalogItem.MediaType) != "" {
 				mt = grp.MatchedCatalogItem.MediaType
 			}
-			for _, ek := range externalGroupIDKeys(mt, grp.MatchedCatalogItem.TmdbID, grp.MatchedCatalogItem.DoubanID, grp.MatchedCatalogItem.ImdbID) {
+			c := grp.MatchedCatalogItem
+			for _, ek := range externalGroupIDKeys(mt, c.TmdbID, c.DoubanID, c.ImdbID, c.BangumiID, c.AniListID, c.MangaDexID) {
 				extIDToCanonical[ek] = canonicalKey
 			}
 		}
 		if matchedExisting != nil {
 			existingSeriesToCanonical[matchedExisting.ID] = canonicalKey
-			for _, ek := range externalGroupIDKeys(matchedExisting.MediaType, matchedExisting.TmdbID, matchedExisting.DoubanID, matchedExisting.ImdbID) {
+			for _, ek := range externalGroupIDKeys(matchedExisting.MediaType, matchedExisting.TmdbID, matchedExisting.DoubanID, matchedExisting.ImdbID, matchedExisting.BangumiID, matchedExisting.AniListID, matchedExisting.MangaDexID) {
 				extIDToCanonical[ek] = canonicalKey
 			}
 		}
@@ -721,12 +801,12 @@ func (s *Service) ScanPathsWithAIStream(
 			if strings.TrimSpace(catCopy.MediaType) != "" {
 				mt = catCopy.MediaType
 			}
-			for _, ek := range externalGroupIDKeys(mt, catCopy.TmdbID, catCopy.DoubanID, catCopy.ImdbID) {
+			for _, ek := range externalGroupIDKeys(mt, catCopy.TmdbID, catCopy.DoubanID, catCopy.ImdbID, catCopy.BangumiID, catCopy.AniListID, catCopy.MangaDexID) {
 				resolvedMetaByExtID[ek] = entry
 			}
 		}
 		if matchedExisting != nil {
-			for _, ek := range externalGroupIDKeys(matchedExisting.MediaType, matchedExisting.TmdbID, matchedExisting.DoubanID, matchedExisting.ImdbID) {
+			for _, ek := range externalGroupIDKeys(matchedExisting.MediaType, matchedExisting.TmdbID, matchedExisting.DoubanID, matchedExisting.ImdbID, matchedExisting.BangumiID, matchedExisting.AniListID, matchedExisting.MangaDexID) {
 				resolvedMetaByExtID[ek] = entry
 			}
 		}
@@ -749,10 +829,11 @@ func (s *Service) ScanPathsWithAIStream(
 			if strings.TrimSpace(grp.MatchedCatalogItem.MediaType) != "" {
 				mt = grp.MatchedCatalogItem.MediaType
 			}
-			keys = append(keys, externalGroupIDKeys(mt, grp.MatchedCatalogItem.TmdbID, grp.MatchedCatalogItem.DoubanID, grp.MatchedCatalogItem.ImdbID)...)
+			c := grp.MatchedCatalogItem
+			keys = append(keys, externalGroupIDKeys(mt, c.TmdbID, c.DoubanID, c.ImdbID, c.BangumiID, c.AniListID, c.MangaDexID)...)
 		}
 		if matchedExisting != nil {
-			keys = append(keys, externalGroupIDKeys(matchedExisting.MediaType, matchedExisting.TmdbID, matchedExisting.DoubanID, matchedExisting.ImdbID)...)
+			keys = append(keys, externalGroupIDKeys(matchedExisting.MediaType, matchedExisting.TmdbID, matchedExisting.DoubanID, matchedExisting.ImdbID, matchedExisting.BangumiID, matchedExisting.AniListID, matchedExisting.MangaDexID)...)
 		}
 		for _, ek := range keys {
 			if canon, ok := extIDToCanonical[ek]; ok {
@@ -887,12 +968,15 @@ func (s *Service) ScanPathsWithAIStream(
 			filePaths[idx] = f.FilePath
 		}
 
-		var tmdbID int
-		var doubanID, imdbID string
+		var tmdbID, bangumiID, anilistID int
+		var doubanID, imdbID, mangadexID string
 		if grp.MatchedCatalogItem != nil {
 			tmdbID = grp.MatchedCatalogItem.TmdbID
 			doubanID = grp.MatchedCatalogItem.DoubanID
 			imdbID = grp.MatchedCatalogItem.ImdbID
+			bangumiID = grp.MatchedCatalogItem.BangumiID
+			anilistID = grp.MatchedCatalogItem.AniListID
+			mangadexID = grp.MatchedCatalogItem.MangaDexID
 		}
 
 		matchedExisting := matchExistingSeriesForAI(
@@ -906,6 +990,9 @@ func (s *Service) ScanPathsWithAIStream(
 			tmdbID,
 			doubanID,
 			imdbID,
+			bangumiID,
+			anilistID,
+			mangadexID,
 		)
 		if matchedExisting != nil {
 			grp.ExistingSeriesID = matchedExisting.ID
@@ -913,12 +1000,12 @@ func (s *Service) ScanPathsWithAIStream(
 			grp.TargetRootFolder = matchedExisting.RootFolder
 			grp.QualityProfileID = matchedExisting.QualityProfileID
 			if strings.TrimSpace(grp.TargetRootFolder) == "" {
-				grp.TargetRootFolder = pickDefaultRootForGroup(filePaths, grp.SeriesType, req.TargetRootFolder, prep.rootFolders, groupScanRoots[key])
+				grp.TargetRootFolder = pickDefaultRootForGroup(filePaths, grp.MediaType, grp.SeriesType, req.TargetRootFolder, prep.rootFolders, groupScanRoots[key])
 			}
 		} else {
 			grp.ExistingSeriesID = ""
 			grp.ExistingSeriesTitle = ""
-			grp.TargetRootFolder = pickDefaultRootForGroup(filePaths, grp.SeriesType, req.TargetRootFolder, prep.rootFolders, groupScanRoots[key])
+			grp.TargetRootFolder = pickDefaultRootForGroup(filePaths, grp.MediaType, grp.SeriesType, req.TargetRootFolder, prep.rootFolders, groupScanRoots[key])
 			grp.QualityProfileID = pickDefaultProfileForGroup(grp.SeriesType, grp.Files, req.QualityProfileID, prep.profiles)
 		}
 		return matchedExisting
@@ -976,7 +1063,9 @@ func (s *Service) ScanPathsWithAIStream(
 			normKeyTitle = normalizeGroupTitleKey(idRes.OriginalTitle)
 		}
 		subKind := "std"
-		if idRes.MediaType != "movie" && idRes.SeriesType == model.SeriesAnime {
+		if idRes.MediaType == "manga" || idRes.SeriesType == model.SeriesManga {
+			subKind = "manga"
+		} else if idRes.MediaType != "movie" && idRes.SeriesType == model.SeriesAnime {
 			subKind = "anime"
 		}
 		baseKey := fmt.Sprintf("%s:%s::%s", idRes.MediaType, subKind, normKeyTitle)
@@ -985,7 +1074,10 @@ func (s *Service) ScanPathsWithAIStream(
 			nfoSameExt := false
 			if existingG.MatchedCatalogItem != nil {
 				if (sc.nfoTmdbID > 0 && existingG.MatchedCatalogItem.TmdbID == sc.nfoTmdbID) ||
-					(sc.nfoImdbID != "" && strings.EqualFold(existingG.MatchedCatalogItem.ImdbID, sc.nfoImdbID)) {
+					(sc.nfoImdbID != "" && strings.EqualFold(existingG.MatchedCatalogItem.ImdbID, sc.nfoImdbID)) ||
+					(sc.nfoBangumiID > 0 && existingG.MatchedCatalogItem.BangumiID == sc.nfoBangumiID) ||
+					(sc.nfoAniListID > 0 && existingG.MatchedCatalogItem.AniListID == sc.nfoAniListID) ||
+					(sc.nfoMangaDexID != "" && strings.EqualFold(existingG.MatchedCatalogItem.MangaDexID, sc.nfoMangaDexID)) {
 					nfoSameExt = true
 				}
 			}
@@ -995,7 +1087,7 @@ func (s *Service) ScanPathsWithAIStream(
 			}
 		}
 
-		nfoExtKeys := externalGroupIDKeys(idRes.MediaType, sc.nfoTmdbID, "", sc.nfoImdbID)
+		nfoExtKeys := externalGroupIDKeys(idRes.MediaType, sc.nfoTmdbID, "", sc.nfoImdbID, sc.nfoBangumiID, sc.nfoAniListID, sc.nfoMangaDexID)
 		for _, ek := range nfoExtKeys {
 			if mappedCanon, ok := extIDToCanonical[ek]; ok {
 				mappedCanon = resolveCanonicalKey(mappedCanon)
@@ -1042,7 +1134,7 @@ func (s *Service) ScanPathsWithAIStream(
 					}
 				}
 			}
-			if grp.MatchedCatalogItem == nil && (sc.nfoTmdbID > 0 || sc.nfoImdbID != "") {
+			if grp.MatchedCatalogItem == nil && (sc.nfoTmdbID > 0 || sc.nfoImdbID != "" || sc.nfoBangumiID > 0 || sc.nfoAniListID > 0 || sc.nfoMangaDexID != "") {
 				grp.MatchedCatalogItem = &model.CatalogSeriesItem{
 					Title:         idRes.Title,
 					OriginalTitle: idRes.OriginalTitle,
@@ -1051,6 +1143,9 @@ func (s *Service) ScanPathsWithAIStream(
 					SeriesType:    idRes.SeriesType,
 					TmdbID:        sc.nfoTmdbID,
 					ImdbID:        sc.nfoImdbID,
+					BangumiID:     sc.nfoBangumiID,
+					AniListID:     sc.nfoAniListID,
+					MangaDexID:    sc.nfoMangaDexID,
 				}
 			}
 
@@ -1074,7 +1169,7 @@ func (s *Service) ScanPathsWithAIStream(
 			if grp.SeriesType != model.SeriesAnime && idRes.SeriesType == model.SeriesAnime {
 				grp.SeriesType = model.SeriesAnime
 			}
-			if grp.MatchedCatalogItem == nil && (sc.nfoTmdbID > 0 || sc.nfoImdbID != "") {
+			if grp.MatchedCatalogItem == nil && (sc.nfoTmdbID > 0 || sc.nfoImdbID != "" || sc.nfoBangumiID > 0 || sc.nfoAniListID > 0 || sc.nfoMangaDexID != "") {
 				grp.MatchedCatalogItem = &model.CatalogSeriesItem{
 					Title:         grp.Title,
 					OriginalTitle: grp.OriginalTitle,
@@ -1083,6 +1178,9 @@ func (s *Service) ScanPathsWithAIStream(
 					SeriesType:    grp.SeriesType,
 					TmdbID:        sc.nfoTmdbID,
 					ImdbID:        sc.nfoImdbID,
+					BangumiID:     sc.nfoBangumiID,
+					AniListID:     sc.nfoAniListID,
+					MangaDexID:    sc.nfoMangaDexID,
 				}
 				if req.MatchMetadata && grp.ExistingSeriesID == "" {
 					groupMetaChecked[targetKey] = false
@@ -1148,6 +1246,8 @@ func (s *Service) ScanPathsWithAIStream(
 		epLabel := fmt.Sprintf("S%02dE%02d", cand.SeasonNumber, cand.EpisodeNumber)
 		if grp.MediaType == "movie" {
 			epLabel = "电影正片"
+		} else if grp.MediaType == "manga" || grp.SeriesType == model.SeriesManga {
+			epLabel = fmt.Sprintf("V%02dC%03d", cand.SeasonNumber, cand.EpisodeNumber)
 		}
 		emit(model.AIScanStreamEvent{
 			Type:              "file_identified",

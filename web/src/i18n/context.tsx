@@ -294,6 +294,8 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
           return tr('番剧 / 动漫', 'Anime', '番劇 / 動漫');
         case 'daily':
           return tr('日播节目', 'Daily Show', '日播節目');
+        case 'manga':
+          return tr('漫画', 'Manga', '漫畫');
         default:
           return tr('标准剧集', 'Standard Series', '標準劇集');
       }

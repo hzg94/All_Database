@@ -42,7 +42,35 @@ func buildFallbackCatalogFromAIGroup(g model.AIScanApplyGroup) model.CatalogSeri
 	if cat.SeriesType == "" {
 		cat.SeriesType = model.SeriesStandard
 	}
-	if cat.MediaType == "movie" {
+	if cat.MediaType == "manga" || cat.SeriesType == model.SeriesManga {
+		cat.MediaType = "manga"
+		cat.SeriesType = model.SeriesManga
+		if cat.Network == "" {
+			cat.Network = "漫画连载"
+		}
+		if len(cat.Genres) == 0 {
+			cat.Genres = []string{"漫画"}
+		}
+		maxVol := 1
+		maxCh := 1
+		for _, f := range g.Files {
+			if f.SeasonNumber > maxVol {
+				maxVol = f.SeasonNumber
+			}
+			if f.EpisodeNumber > maxCh {
+				maxCh = f.EpisodeNumber
+			}
+		}
+		if cat.SeasonsCount <= 0 {
+			cat.SeasonsCount = minInt(maxVol, 12)
+		}
+		if cat.EpisodesPerSeason <= 0 {
+			cat.EpisodesPerSeason = minInt(maxCh, 50)
+		}
+		if cat.Overview == "" {
+			cat.Overview = "由 AI 智能扫描路径自动识别入库的漫画作品。"
+		}
+	} else if cat.MediaType == "movie" {
 		if cat.Network == "" {
 			cat.Network = "院线电影"
 		}
@@ -189,6 +217,9 @@ func (s *Service) ApplyAIScan(ctx context.Context, req model.AIScanApplyRequest)
 				cat.TmdbID,
 				cat.DoubanID,
 				cat.ImdbID,
+				cat.BangumiID,
+				cat.AniListID,
+				cat.MangaDexID,
 			); matched != nil {
 				targetSeriesID = matched.ID
 				targetSeriesTitle = matched.Title
@@ -199,8 +230,9 @@ func (s *Service) ApplyAIScan(ctx context.Context, req model.AIScanApplyRequest)
 		}
 
 		if targetSeriesID == "" {
-			// Hydrate from TMDB/Douban if external ID is available and seasons aren't hydrated yet
-			if (cat.TmdbID > 0 || cat.DoubanID != "") && len(cat.Seasons) == 0 {
+			// Hydrate from external metadata providers if an external ID is available and seasons aren't hydrated yet
+			hasExtID := cat.TmdbID > 0 || cat.DoubanID != "" || cat.BangumiID > 0 || cat.AniListID > 0 || cat.MangaDexID != ""
+			if hasExtID && len(cat.Seasons) == 0 {
 				hCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 				if hydrated, err := s.meta.HydrateDetail(hCtx, metaCfg, cat); err == nil && hydrated.Title != "" {
 					cat = hydrated
@@ -402,10 +434,31 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 		if cat.DoubanID != "" && existing.DoubanID == cat.DoubanID {
 			return existing, nil
 		}
+		if cat.ImdbID != "" && existing.ImdbID != "" && strings.EqualFold(existing.ImdbID, cat.ImdbID) {
+			return existing, nil
+		}
+		if cat.BangumiID > 0 && existing.BangumiID == cat.BangumiID {
+			return existing, nil
+		}
+		if cat.AniListID > 0 && existing.AniListID == cat.AniListID {
+			return existing, nil
+		}
+		if cat.MangaDexID != "" && existing.MangaDexID != "" && strings.EqualFold(existing.MangaDexID, cat.MangaDexID) {
+			return existing, nil
+		}
 		if cat.TmdbID > 0 && existing.TmdbID > 0 && existing.TmdbID != cat.TmdbID {
 			continue
 		}
 		if cat.DoubanID != "" && existing.DoubanID != "" && existing.DoubanID != cat.DoubanID {
+			continue
+		}
+		if cat.BangumiID > 0 && existing.BangumiID > 0 && existing.BangumiID != cat.BangumiID {
+			continue
+		}
+		if cat.AniListID > 0 && existing.AniListID > 0 && existing.AniListID != cat.AniListID {
+			continue
+		}
+		if cat.MangaDexID != "" && existing.MangaDexID != "" && !strings.EqualFold(existing.MangaDexID, cat.MangaDexID) {
 			continue
 		}
 		if isConflictingAnimeSeriesType(cat.SeriesType, existing.SeriesType, cat.MediaType) {
@@ -435,7 +488,9 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 		cat.SeriesType = model.SeriesStandard
 	}
 	if cat.RuntimeMinutes <= 0 {
-		if cat.SeriesType == model.SeriesAnime {
+		if cat.MediaType == "manga" || cat.SeriesType == model.SeriesManga {
+			cat.RuntimeMinutes = 0
+		} else if cat.SeriesType == model.SeriesAnime {
 			cat.RuntimeMinutes = 24
 		} else if cat.MediaType == "movie" {
 			cat.RuntimeMinutes = 115
@@ -444,7 +499,9 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 		}
 	}
 	if len(cat.Genres) == 0 {
-		if cat.MediaType == "movie" {
+		if cat.MediaType == "manga" || cat.SeriesType == model.SeriesManga {
+			cat.Genres = []string{"漫画"}
+		} else if cat.MediaType == "movie" {
 			cat.Genres = []string{"电影"}
 		} else {
 			cat.Genres = []string{"剧情"}
@@ -471,7 +528,12 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 	if input.SaveToCatalog {
 		existsInCat := false
 		for _, c := range s.state.Workspace.Catalog {
-			if strings.EqualFold(c.Title, cat.Title) || (cat.TmdbID > 0 && c.TmdbID == cat.TmdbID) || (cat.DoubanID != "" && c.DoubanID == cat.DoubanID) {
+			if strings.EqualFold(c.Title, cat.Title) ||
+				(cat.TmdbID > 0 && c.TmdbID == cat.TmdbID) ||
+				(cat.DoubanID != "" && c.DoubanID == cat.DoubanID) ||
+				(cat.BangumiID > 0 && c.BangumiID == cat.BangumiID) ||
+				(cat.AniListID > 0 && c.AniListID == cat.AniListID) ||
+				(cat.MangaDexID != "" && strings.EqualFold(c.MangaDexID, cat.MangaDexID)) {
 				existsInCat = true
 				break
 			}
@@ -500,6 +562,8 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 				epTitle := fmt.Sprintf("第 %d 集", en)
 				if cat.MediaType == "movie" {
 					epTitle = title + " (正片)"
+				} else if cat.MediaType == "manga" || cat.SeriesType == model.SeriesManga {
+					epTitle = fmt.Sprintf("第 %d 话", en)
 				}
 				eps = append(eps, model.Episode{
 					ID:            fmt.Sprintf("ep-%s-s%de%d", seriesID, sn, en),
@@ -514,6 +578,8 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 			seasonTitle := ""
 			if cat.MediaType == "movie" {
 				seasonTitle = "正片"
+			} else if cat.MediaType == "manga" || cat.SeriesType == model.SeriesManga {
+				seasonTitle = fmt.Sprintf("第 %d 卷", sn)
 			}
 			seasons = append(seasons, model.Season{
 				SeasonNumber: sn,
@@ -562,11 +628,14 @@ func (s *Service) createSeriesDirect(input AddSeriesInput) (model.Series, error)
 		LastRefreshedAt:  FormatLocalTimestamp(now),
 		Seasons:          seasons,
 	}
+	applyCatalogExtendedFields(&created, cat, false)
+	normalizeSeriesSlices(&created)
 
 	s.state.Workspace.Series = append([]model.Series{created}, s.state.Workspace.Series...)
 	if created.Monitored {
 		s.bumpRssLibraryMonitorVersionLocked()
 	}
+	s.writeSeriesMetadataSidecarsLocked(created)
 	if err := s.persistLocked(); err != nil {
 		return model.Series{}, err
 	}

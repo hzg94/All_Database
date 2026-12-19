@@ -150,6 +150,8 @@ function PosterWallTile({
 
   let badgeLabel = '';
   let badgeClass = '';
+  const isManga = item.mediaType === 'manga' || item.seriesType === 'manga';
+  const isMovie = item.mediaType === 'movie';
   if (!item.monitored) {
     badgeLabel = tr('未监控', 'Paused');
     badgeClass = 'glass-poster-pill text-white/80';
@@ -163,9 +165,10 @@ function PosterWallTile({
     badgeLabel = tr(`缺 ${stats.missingEpisodes}`, `Miss ${stats.missingEpisodes}`);
     badgeClass = 'glass-poster-pill !border-amber-300/45 text-amber-200';
   } else if (isComplete) {
-    badgeLabel =
-      item.mediaType === 'movie'
-        ? tr('已入库', 'Ready')
+    badgeLabel = isMovie
+      ? tr('已入库', 'Ready')
+      : isManga
+        ? tr('全话', 'Complete')
         : tr('全集', 'Complete');
     badgeClass = 'glass-poster-pill !border-emerald-300/45 text-emerald-200';
   }
@@ -173,14 +176,22 @@ function PosterWallTile({
   const compactStatusText = !item.monitored
     ? tr('已暂停', 'Paused')
     : stats.missingEpisodes > 0
-      ? tr(`缺 ${stats.missingEpisodes} 集`, `${stats.missingEpisodes} missing`)
+      ? isManga
+        ? tr(`缺 ${stats.missingEpisodes} 话`, `${stats.missingEpisodes} missing`)
+        : tr(`缺 ${stats.missingEpisodes} 集`, `${stats.missingEpisodes} missing`)
       : stats.downloadingEpisodes > 0
         ? tr('下载中', 'Downloading')
         : isComplete
-          ? item.mediaType === 'movie'
+          ? isMovie
             ? tr('已入库', 'Downloaded')
-            : tr(`全 ${stats.totalEpisodes} 集`, `All ${stats.totalEpisodes}`)
-          : `${stats.downloadedEpisodes}/${stats.totalEpisodes}`;
+            : isManga
+              ? tr(`全 ${stats.totalEpisodes} 话`, `All ${stats.totalEpisodes}`)
+              : tr(`全 ${stats.totalEpisodes} 集`, `All ${stats.totalEpisodes}`)
+          : isManga
+            ? item.volumesCount && item.chaptersCount
+              ? `${item.volumesCount}卷/${item.chaptersCount}话`
+              : `${stats.downloadedEpisodes}/${stats.totalEpisodes}`
+            : `${stats.downloadedEpisodes}/${stats.totalEpisodes}`;
 
   const statusTextColor = !item.monitored
     ? 'text-slate-400'
@@ -192,12 +203,28 @@ function PosterWallTile({
           ? 'text-emerald-600'
           : 'text-slate-500';
 
-  const displayRating = item.doubanRating || item.rating || 0;
-  const isDoubanScore = Boolean(item.doubanRating);
+  const displayRating =
+    item.doubanRating ||
+    item.bangumiRating ||
+    item.anilistRating ||
+    item.imdbRating ||
+    item.rating ||
+    0;
+  const ratingSourceLabel = item.doubanRating
+    ? '豆瓣'
+    : item.bangumiRating
+      ? 'BGM'
+      : item.anilistRating
+        ? 'AL'
+        : item.imdbRating
+          ? 'IMDb'
+          : '';
+  const isDoubanScore = Boolean(ratingSourceLabel);
 
-  const shortType =
-    item.mediaType === 'movie'
-      ? tr('电影', 'Movie')
+  const shortType = isMovie
+    ? tr('电影', 'Movie')
+    : isManga
+      ? tr('漫画', 'Manga')
       : item.seriesType === 'anime'
         ? tr('动漫', 'Anime')
         : item.seriesType === 'daily'
@@ -292,10 +319,7 @@ function PosterWallTile({
               <div
                 title={
                   isDoubanScore
-                    ? tr(
-                        `豆瓣评分 ${displayRating.toFixed(1)}`,
-                        `Douban ${displayRating.toFixed(1)}`
-                      )
+                    ? `${ratingSourceLabel} ${displayRating.toFixed(1)}`
                     : `TMDB ${displayRating.toFixed(1)}`
                 }
                 className="glass-poster-pill pointer-events-none absolute left-2 top-2 inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-300"
@@ -543,11 +567,14 @@ export function SeriesLibraryView({
     let tvCount = 0;
     let movieCount = 0;
     let animeCount = 0;
+    let mangaCount = 0;
     const genreCounts = new Map<string, number>();
 
     for (const item of series) {
       if (item.mediaType === 'movie') {
         movieCount += 1;
+      } else if (item.mediaType === 'manga' || item.seriesType === 'manga') {
+        mangaCount += 1;
       } else if (item.seriesType === 'anime') {
         animeCount += 1;
       } else {
@@ -566,7 +593,7 @@ export function SeriesLibraryView({
       .slice(0, 8)
       .map(([name]) => name);
 
-    return { tvCount, movieCount, animeCount, topGenres };
+    return { tvCount, movieCount, animeCount, mangaCount, topGenres };
   }, [series]);
 
   const filteredSeries = useMemo(
@@ -967,6 +994,22 @@ export function SeriesLibraryView({
                 {tr(
                   `电影 (${categorySummary.movieCount})`,
                   `Movies (${categorySummary.movieCount})`
+                )}
+              </button>
+            )}
+            {categorySummary.mangaCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setGenreFilter('__manga__')}
+                className={`rounded-full px-3 py-1 text-xs transition-colors whitespace-nowrap shrink-0 ${
+                  genreFilter === '__manga__'
+                    ? 'glass-nav-active text-orange-700 font-semibold'
+                    : 'glass-control text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tr(
+                  `漫画 (${categorySummary.mangaCount})`,
+                  `Manga (${categorySummary.mangaCount})`
                 )}
               </button>
             )}
@@ -1426,6 +1469,18 @@ export function SeriesLibraryView({
                           {item.doubanRating ? (
                             <span className="text-emerald-600 font-semibold">
                               {tr('豆瓣', 'Douban')} {item.doubanRating.toFixed(1)}
+                            </span>
+                          ) : item.bangumiRating ? (
+                            <span className="text-pink-600 font-semibold">
+                              BGM {item.bangumiRating.toFixed(1)}
+                            </span>
+                          ) : item.anilistRating ? (
+                            <span className="text-indigo-600 font-semibold">
+                              AL {item.anilistRating.toFixed(1)}
+                            </span>
+                          ) : item.imdbRating ? (
+                            <span className="text-amber-600 font-semibold">
+                              IMDb {item.imdbRating.toFixed(1)}
                             </span>
                           ) : item.rating ? (
                             <span className="text-sky-600 font-semibold">

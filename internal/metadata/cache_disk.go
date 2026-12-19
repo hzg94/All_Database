@@ -83,6 +83,12 @@ func cloneCatalogItem(it model.CatalogSeriesItem) model.CatalogSeriesItem {
 	if it.Directors != nil {
 		out.Directors = append([]string(nil), it.Directors...)
 	}
+	if it.Writers != nil {
+		out.Writers = append([]string(nil), it.Writers...)
+	}
+	if it.Authors != nil {
+		out.Authors = append([]string(nil), it.Authors...)
+	}
 	if it.Seasons != nil {
 		out.Seasons = make([]model.Season, len(it.Seasons))
 		for i, sea := range it.Seasons {

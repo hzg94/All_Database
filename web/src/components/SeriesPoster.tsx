@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Film, Tv } from 'lucide-react';
+import { BookOpen, Film, Tv } from 'lucide-react';
 import { resolveMediaImageUrl } from '@/api/client';
 
 export const BUILTIN_POSTERS: Array<{
@@ -120,7 +120,8 @@ export function SeriesPoster({
     );
   }
 
-  const FallbackIcon = mediaType === 'movie' ? Film : Tv;
+  const FallbackIcon =
+    mediaType === 'manga' ? BookOpen : mediaType === 'movie' ? Film : Tv;
 
   return (
     <div
@@ -135,7 +136,14 @@ export function SeriesPoster({
       />
       {showFallbackCaption ? (
         <div className="relative flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-white/55">
-          <span className="truncate pr-2">{network || (mediaType === 'movie' ? 'CINEMA' : 'SERIES')}</span>
+          <span className="truncate pr-2">
+            {network ||
+              (mediaType === 'manga'
+                ? 'MANGA'
+                : mediaType === 'movie'
+                  ? 'CINEMA'
+                  : 'SERIES')}
+          </span>
           <span className="shrink-0 tabular-nums">{year || ''}</span>
         </div>
       ) : (

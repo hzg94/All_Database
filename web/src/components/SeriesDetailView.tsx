@@ -4,8 +4,10 @@ import {
   ArrowLeft,
   Bookmark,
   BookmarkCheck,
+  BookOpen,
   ChevronDown,
   ChevronRight,
+  Download,
   ExternalLink,
   FileVideo,
   FileX,
@@ -23,7 +25,7 @@ import {
   UserSearch,
   Users,
 } from 'lucide-react';
-import { resolveMediaImageUrl } from '@/api/client';
+import { api, resolveMediaImageUrl } from '@/api/client';
 import type {
   CatalogSeriesItem,
   Episode,
@@ -38,7 +40,7 @@ import type {
 import {
   buildExpectedEpisodePath,
   computeSeriesStats,
-  formatEpisodeCode,
+  formatItemEpisodeCode,
   formatSeriesFolder,
 } from '@/lib/helpers';
 import { convertEpisodeAirSlot, normalizeTimezone } from '@/lib/timezone';
@@ -93,6 +95,14 @@ interface SeriesDetailViewProps {
       overview: string;
       posterUrl?: string;
       tags?: string[];
+      bangumiId?: number;
+      anilistId?: number;
+      mangadexId?: string;
+      authors?: string[];
+      publisher?: string;
+      tagline?: string;
+      certification?: string;
+      collectionName?: string;
     }
   ) => void;
   onDeleteSeries: (
@@ -142,6 +152,11 @@ export function SeriesDetailView({
   const [deletingSeries, setDeletingSeries] = useState(false);
   const [deletingEpId, setDeletingEpId] = useState<string | null>(null);
   const [renamingEpId, setRenamingEpId] = useState<string | null>(null);
+  const [exportingMeta, setExportingMeta] = useState(false);
+  const [exportNotice, setExportNotice] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [editProfileId, setEditProfileId] = useState(series.qualityProfileId);
   const [editRootFolder, setEditRootFolder] = useState(series.rootFolder);
   const [editSeriesType, setEditSeriesType] = useState<SeriesType>(
@@ -154,6 +169,24 @@ export function SeriesDetailView({
     (series.tags ?? []).join(', ')
   );
   const [editMonitored, setEditMonitored] = useState(series.monitored);
+  const [editBangumiId, setEditBangumiId] = useState(
+    series.bangumiId ? String(series.bangumiId) : ''
+  );
+  const [editAniListId, setEditAniListId] = useState(
+    series.anilistId ? String(series.anilistId) : ''
+  );
+  const [editMangaDexId, setEditMangaDexId] = useState(series.mangadexId ?? '');
+  const [editAuthorsInput, setEditAuthorsInput] = useState(
+    (series.authors ?? []).join(', ')
+  );
+  const [editPublisher, setEditPublisher] = useState(series.publisher ?? '');
+  const [editTagline, setEditTagline] = useState(series.tagline ?? '');
+  const [editCertification, setEditCertification] = useState(
+    series.certification ?? ''
+  );
+  const [editCollectionName, setEditCollectionName] = useState(
+    series.collectionName ?? ''
+  );
 
   const enableImageProxy = metadataConfig?.enableImageProxy ?? true;
   const [backdropFailed, setBackdropFailed] = useState(false);
@@ -203,10 +236,17 @@ export function SeriesDetailView({
     );
   };
 
+  const isMovie = series.mediaType === 'movie';
+  const isManga = series.mediaType === 'manga' || series.seriesType === 'manga';
+
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
     const parsedTags = editTagsInput
       .split(/[,，]/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const parsedAuthors = editAuthorsInput
+      .split(/[,，/]/)
       .map((t) => t.trim())
       .filter(Boolean);
     onUpdateSettings(series.id, {
@@ -218,8 +258,40 @@ export function SeriesDetailView({
       overview: editOverview,
       posterUrl: editPosterUrl,
       tags: Array.from(new Set(parsedTags)),
+      ...(isManga
+        ? {
+            bangumiId: editBangumiId.trim() ? Number(editBangumiId) || 0 : undefined,
+            anilistId: editAniListId.trim() ? Number(editAniListId) || 0 : undefined,
+            mangadexId: editMangaDexId.trim() || undefined,
+            authors: parsedAuthors.length > 0 ? parsedAuthors : undefined,
+            publisher: editPublisher.trim() || undefined,
+          }
+        : {}),
+      ...(isMovie
+        ? {
+            tagline: editTagline.trim() || undefined,
+            certification: editCertification.trim() || undefined,
+            collectionName: editCollectionName.trim() || undefined,
+          }
+        : {}),
     });
     setEditing(false);
+  };
+
+  const handleExportMetadata = async () => {
+    setExportingMeta(true);
+    setExportNotice(null);
+    try {
+      const res = await api.exportSeriesMetadata(series.id);
+      setExportNotice({ ok: true, message: res.result.message });
+    } catch (err) {
+      setExportNotice({
+        ok: false,
+        message: err instanceof Error ? err.message : tr('导出元数据失败', 'Export failed'),
+      });
+    } finally {
+      setExportingMeta(false);
+    }
   };
 
   const displayTitle =
@@ -227,9 +299,10 @@ export function SeriesDetailView({
       ? series.originalTitle
       : series.title;
 
-  const typeLabel =
-    series.mediaType === 'movie'
-      ? tr('院线电影', 'Feature Film')
+  const typeLabel = isMovie
+    ? tr('院线电影', 'Feature Film')
+    : isManga
+      ? tr('漫画', 'Manga')
       : series.seriesType === 'anime'
         ? tr('动漫番剧', 'Anime')
         : series.seriesType === 'daily'
@@ -237,7 +310,7 @@ export function SeriesDetailView({
           : tr('标准剧集', 'Standard Series');
 
   const tmdbLink = series.tmdbId
-    ? `https://www.themoviedb.org/${series.mediaType === 'movie' ? 'movie' : 'tv'}/${series.tmdbId}`
+    ? `https://www.themoviedb.org/${isMovie ? 'movie' : 'tv'}/${series.tmdbId}`
     : null;
   const doubanLink = series.doubanId
     ? `https://movie.douban.com/subject/${series.doubanId}/`
@@ -245,6 +318,33 @@ export function SeriesDetailView({
   const imdbLink = series.imdbId
     ? `https://www.imdb.com/title/${series.imdbId}/`
     : null;
+  const bangumiLink = series.bangumiId
+    ? `https://bgm.tv/subject/${series.bangumiId}`
+    : null;
+  const anilistLink = series.anilistId
+    ? `https://anilist.co/manga/${series.anilistId}`
+    : null;
+  const mangadexLink = series.mangadexId
+    ? `https://mangadex.org/title/${series.mangadexId}`
+    : null;
+  const malLink = series.malId
+    ? `https://myanimelist.net/manga/${series.malId}`
+    : null;
+  const hasAnyExternalLinkOrRating =
+    Boolean(series.doubanRating) ||
+    Boolean(series.rating) ||
+    Boolean(series.imdbRating) ||
+    Boolean(series.rottenTomatoesRating) ||
+    Boolean(series.metacriticScore) ||
+    Boolean(series.bangumiRating) ||
+    Boolean(series.anilistRating) ||
+    Boolean(doubanLink) ||
+    Boolean(tmdbLink) ||
+    Boolean(imdbLink) ||
+    Boolean(bangumiLink) ||
+    Boolean(anilistLink) ||
+    Boolean(mangadexLink) ||
+    Boolean(malLink);
 
   return (
     <div className="space-y-6">
@@ -322,11 +422,35 @@ export function SeriesDetailView({
                 className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-sky-700 hover:bg-white dark:hover:bg-white/[0.08] transition-colors whitespace-nowrap"
               >
                 <Link2 className="h-3.5 w-3.5" />
-                {series.tmdbId || series.doubanId
-                  ? tr('重新匹配 TMDB·豆瓣', 'Re-match Metadata')
-                  : tr('匹配 TMDB·豆瓣', 'Match Metadata')}
+                {series.tmdbId || series.doubanId || series.bangumiId || series.anilistId || series.mangadexId
+                  ? tr('重新匹配元数据', 'Re-match Metadata')
+                  : tr('匹配元数据', 'Match Metadata')}
               </button>
             )}
+            <button
+              type="button"
+              disabled={exportingMeta}
+              onClick={() => void handleExportMetadata()}
+              title={
+                isMovie
+                  ? tr('导出 movie.nfo 到影片目录', 'Export movie.nfo')
+                  : isManga
+                    ? tr('导出 ComicInfo.xml 与 series.json 到漫画目录', 'Export ComicInfo.xml & series.json')
+                    : tr('导出 tvshow.nfo 到剧集目录', 'Export tvshow.nfo')
+              }
+              className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-white dark:hover:bg-white/[0.08] disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              {exportingMeta ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {isMovie
+                ? tr('导出 movie.nfo', 'Export NFO')
+                : isManga
+                  ? tr('导出 ComicInfo', 'Export ComicInfo')
+                  : tr('导出 tvshow.nfo', 'Export NFO')}
+            </button>
             <button
               type="button"
               onClick={() => onRefreshMetadata(series.id)}
@@ -358,6 +482,14 @@ export function SeriesDetailView({
                 setEditPosterUrl(series.posterUrl ?? '');
                 setEditTagsInput((series.tags ?? []).join(', '));
                 setEditMonitored(series.monitored);
+                setEditBangumiId(series.bangumiId ? String(series.bangumiId) : '');
+                setEditAniListId(series.anilistId ? String(series.anilistId) : '');
+                setEditMangaDexId(series.mangadexId ?? '');
+                setEditAuthorsInput((series.authors ?? []).join(', '));
+                setEditPublisher(series.publisher ?? '');
+                setEditTagline(series.tagline ?? '');
+                setEditCertification(series.certification ?? '');
+                setEditCollectionName(series.collectionName ?? '');
                 setEditing((prev) => !prev);
               }}
               className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:hover:bg-white/[0.08] hover:text-slate-900 transition-colors whitespace-nowrap"
@@ -380,6 +512,25 @@ export function SeriesDetailView({
           </div>
         )}
       </div>
+
+      {exportNotice && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs ${
+            exportNotice.ok
+              ? 'border-emerald-200 bg-emerald-50/85 text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/12 dark:text-emerald-200'
+              : 'border-amber-200 bg-amber-50/85 text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/12 dark:text-amber-200'
+          }`}
+        >
+          <span>{exportNotice.message}</span>
+          <button
+            type="button"
+            onClick={() => setExportNotice(null)}
+            className="text-[11px] opacity-75 hover:opacity-100"
+          >
+            {tr('关闭', 'Dismiss')}
+          </button>
+        </div>
+      )}
 
       <AnimatePresence>
         {confirmingDelete && (
@@ -559,11 +710,7 @@ export function SeriesDetailView({
                 )}
               </div>
 
-              {(Boolean(series.doubanRating) ||
-                Boolean(series.rating) ||
-                Boolean(doubanLink) ||
-                Boolean(tmdbLink) ||
-                Boolean(imdbLink)) && (
+              {hasAnyExternalLinkOrRating && (
                 <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
                   {series.doubanRating ? (
                     <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/12 px-2.5 py-1 font-mono font-semibold text-emerald-700 dark:text-emerald-300">
@@ -571,12 +718,43 @@ export function SeriesDetailView({
                       {tr('豆瓣', 'Douban')} {series.doubanRating.toFixed(1)}
                     </span>
                   ) : null}
-                  {series.rating ? (
+                  {series.rating && !isManga ? (
                     <span className="inline-flex items-center gap-1 rounded-lg border border-sky-500/25 bg-sky-500/12 px-2.5 py-1 font-mono font-semibold text-sky-700 dark:text-sky-300">
                       <Star className="h-3 w-3 fill-current" />
                       TMDB {series.rating.toFixed(1)}
                     </span>
                   ) : null}
+                  {series.imdbRating ? (
+                    <span className="inline-flex items-center gap-1 rounded-lg border border-amber-500/25 bg-amber-500/15 px-2.5 py-1 font-mono font-semibold text-amber-800 dark:text-amber-300">
+                      IMDb {series.imdbRating.toFixed(1)}
+                    </span>
+                  ) : null}
+                  {series.rottenTomatoesRating ? (
+                    <span className="inline-flex items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-500/12 px-2.5 py-1 font-mono font-semibold text-rose-700 dark:text-rose-300">
+                      RT {series.rottenTomatoesRating}%
+                    </span>
+                  ) : null}
+                  {series.metacriticScore ? (
+                    <span className="inline-flex items-center gap-1 rounded-lg border border-lime-500/25 bg-lime-500/12 px-2.5 py-1 font-mono font-semibold text-lime-700 dark:text-lime-300">
+                      MC {series.metacriticScore}
+                    </span>
+                  ) : null}
+                  {series.bangumiRating ? (
+                    <span className="inline-flex items-center gap-1 rounded-lg border border-pink-500/25 bg-pink-500/12 px-2.5 py-1 font-mono font-semibold text-pink-700 dark:text-pink-300">
+                      <BookOpen className="h-3 w-3" />
+                      BGM {series.bangumiRating.toFixed(1)}
+                    </span>
+                  ) : null}
+                  {series.anilistRating ? (
+                    <span className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/25 bg-indigo-500/12 px-2.5 py-1 font-mono font-semibold text-indigo-700 dark:text-indigo-300">
+                      AL {series.anilistRating.toFixed(1)}
+                    </span>
+                  ) : null}
+                  {series.certification && (
+                    <span className="rounded-lg border border-slate-900/15 bg-slate-900/[0.05] px-2 py-1 font-mono text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                      {series.certification}
+                    </span>
+                  )}
                   {doubanLink && (
                     <a
                       href={doubanLink}
@@ -610,7 +788,57 @@ export function SeriesDetailView({
                       <ExternalLink className="h-3 w-3" />
                     </a>
                   )}
+                  {bangumiLink && (
+                    <a
+                      href={bangumiLink}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="glass-control inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-slate-700 hover:text-pink-700 transition-colors"
+                    >
+                      Bangumi #{series.bangumiId}
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                  {anilistLink && (
+                    <a
+                      href={anilistLink}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="glass-control inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-slate-700 hover:text-indigo-700 transition-colors"
+                    >
+                      AniList #{series.anilistId}
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                  {mangadexLink && (
+                    <a
+                      href={mangadexLink}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="glass-control inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-slate-700 hover:text-orange-700 transition-colors"
+                    >
+                      MangaDex
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                  {malLink && (
+                    <a
+                      href={malLink}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="glass-control inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-slate-700 hover:text-sky-700 transition-colors"
+                    >
+                      MAL #{series.malId}
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
                 </div>
+              )}
+
+              {series.tagline && (
+                <p className="mt-2 text-xs italic text-slate-600 dark:text-slate-300">
+                  “{series.tagline}”
+                </p>
               )}
 
               <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
@@ -620,9 +848,11 @@ export function SeriesDetailView({
                     : tr('已完结', 'Ended')}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span className="text-sky-700 font-medium">{typeLabel}</span>
+                <span className={isManga ? 'text-orange-700 font-medium' : 'text-sky-700 font-medium'}>
+                  {typeLabel}
+                </span>
                 <span aria-hidden="true">·</span>
-                <span>{series.network}</span>
+                <span>{series.publisher || series.network}</span>
                 {series.originCountry && (
                   <>
                     <span aria-hidden="true">·</span>
@@ -630,11 +860,31 @@ export function SeriesDetailView({
                   </>
                 )}
                 <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">{series.year}</span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">
-                  {series.runtimeMinutes} {tr('分钟', 'min')}
-                </span>
+                <span className="font-mono tabular-nums">{series.releaseDate || series.year}</span>
+                {series.runtimeMinutes > 0 && !isManga && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      {series.runtimeMinutes} {tr('分钟', 'min')}
+                    </span>
+                  </>
+                )}
+                {isManga && series.demographic && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{series.demographic}</span>
+                  </>
+                )}
+                {isManga && (series.volumesCount || series.chaptersCount) ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono">
+                      {series.volumesCount ? `${series.volumesCount} 卷` : ''}
+                      {series.volumesCount && series.chaptersCount ? ' / ' : ''}
+                      {series.chaptersCount ? `${series.chaptersCount} 话` : ''}
+                    </span>
+                  </>
+                ) : null}
                 <span aria-hidden="true">·</span>
                 <span>
                   {series.genres.map((g) => localizeText(g)).join(' / ')}
@@ -649,9 +899,48 @@ export function SeriesDetailView({
                 )}
               </div>
 
-              {((series.directors && series.directors.length > 0) ||
+              {(series.collectionName || series.boxOffice || series.revenue || series.awards || series.isbn) && (
+                <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                  {series.collectionName && (
+                    <span>
+                      <span className="text-slate-400">{tr('所属系列：', 'Collection: ')}</span>
+                      <span className="text-slate-800">{series.collectionName}</span>
+                    </span>
+                  )}
+                  {(series.boxOffice || (series.revenue ?? 0) > 0) && (
+                    <span>
+                      <span className="text-slate-400">{tr('票房：', 'Box Office: ')}</span>
+                      <span className="font-mono text-slate-800">
+                        {series.boxOffice || `$${((series.revenue ?? 0) / 1_000_000).toFixed(1)}M`}
+                      </span>
+                    </span>
+                  )}
+                  {series.awards && (
+                    <span>
+                      <span className="text-slate-400">{tr('奖项：', 'Awards: ')}</span>
+                      <span className="text-slate-800">{series.awards}</span>
+                    </span>
+                  )}
+                  {series.isbn && (
+                    <span>
+                      <span className="text-slate-400">ISBN: </span>
+                      <span className="font-mono text-slate-800">{series.isbn}</span>
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {((series.authors && series.authors.length > 0) ||
+                (series.directors && series.directors.length > 0) ||
+                (series.writers && series.writers.length > 0) ||
                 (series.cast && series.cast.length > 0)) && (
                 <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                  {series.authors && series.authors.length > 0 && (
+                    <span className="inline-flex items-center gap-1">
+                      <span className="text-slate-400">{tr('作者 / 作画：', 'Authors: ')}</span>
+                      <span className="text-slate-800">{series.authors.slice(0, 4).join(' / ')}</span>
+                    </span>
+                  )}
                   {series.directors && series.directors.length > 0 && (
                     <span className="inline-flex items-center gap-1">
                       <span className="text-slate-400">
@@ -660,6 +949,12 @@ export function SeriesDetailView({
                       <span className="text-slate-800">
                         {series.directors.slice(0, 4).join(' / ')}
                       </span>
+                    </span>
+                  )}
+                  {series.writers && series.writers.length > 0 && (
+                    <span className="inline-flex items-center gap-1">
+                      <span className="text-slate-400">{tr('编剧：', 'Writers: ')}</span>
+                      <span className="text-slate-800">{series.writers.slice(0, 4).join(' / ')}</span>
                     </span>
                   )}
                   {series.cast && series.cast.length > 0 && (
@@ -848,6 +1143,7 @@ export function SeriesDetailView({
                         },
                         { value: 'anime', label: tr('动漫番剧', 'Anime') },
                         { value: 'daily', label: tr('日播节目', 'Daily Show') },
+                        { value: 'manga', label: tr('漫画', 'Manga') },
                       ]}
                     />
                   </div>
@@ -926,6 +1222,88 @@ export function SeriesDetailView({
                   />
                 </label>
               </div>
+
+              {isManga && (
+                <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
+                  <label className="block text-xs">
+                    <span className="text-slate-600">Bangumi ID</span>
+                    <input
+                      type="text"
+                      value={editBangumiId}
+                      onChange={(e) => setEditBangumiId(e.target.value)}
+                      className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 font-mono text-xs text-slate-900"
+                    />
+                  </label>
+                  <label className="block text-xs">
+                    <span className="text-slate-600">AniList ID</span>
+                    <input
+                      type="text"
+                      value={editAniListId}
+                      onChange={(e) => setEditAniListId(e.target.value)}
+                      className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 font-mono text-xs text-slate-900"
+                    />
+                  </label>
+                  <label className="block text-xs">
+                    <span className="text-slate-600">MangaDex UUID</span>
+                    <input
+                      type="text"
+                      value={editMangaDexId}
+                      onChange={(e) => setEditMangaDexId(e.target.value)}
+                      className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 font-mono text-xs text-slate-900"
+                    />
+                  </label>
+                  <label className="block text-xs">
+                    <span className="text-slate-600">{tr('作者（逗号分隔）', 'Authors')}</span>
+                    <input
+                      type="text"
+                      value={editAuthorsInput}
+                      onChange={(e) => setEditAuthorsInput(e.target.value)}
+                      className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 text-xs text-slate-900"
+                    />
+                  </label>
+                  <label className="block text-xs">
+                    <span className="text-slate-600">{tr('出版社 / 杂志', 'Publisher')}</span>
+                    <input
+                      type="text"
+                      value={editPublisher}
+                      onChange={(e) => setEditPublisher(e.target.value)}
+                      className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 text-xs text-slate-900"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {isMovie && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="block text-xs">
+                    <span className="text-slate-600">{tr('宣传语 (Tagline)', 'Tagline')}</span>
+                    <input
+                      type="text"
+                      value={editTagline}
+                      onChange={(e) => setEditTagline(e.target.value)}
+                      className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 text-xs text-slate-900"
+                    />
+                  </label>
+                  <label className="block text-xs">
+                    <span className="text-slate-600">{tr('分级 (PG-13 / R)', 'Certification')}</span>
+                    <input
+                      type="text"
+                      value={editCertification}
+                      onChange={(e) => setEditCertification(e.target.value)}
+                      className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 font-mono text-xs text-slate-900"
+                    />
+                  </label>
+                  <label className="block text-xs">
+                    <span className="text-slate-600">{tr('所属系列合集', 'Collection')}</span>
+                    <input
+                      type="text"
+                      value={editCollectionName}
+                      onChange={(e) => setEditCollectionName(e.target.value)}
+                      className="glass-control mt-1 w-full rounded-xl px-3 py-1.5 text-xs text-slate-900"
+                    />
+                  </label>
+                </div>
+              )}
 
               <div className="flex items-center justify-end gap-3">
                 <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
@@ -1032,10 +1410,14 @@ export function SeriesDetailView({
                       <span>
                         {season.title
                           ? localizeText(season.title)
-                          : tr(
-                              `第 ${season.seasonNumber} 季`,
-                              `Season ${season.seasonNumber}`
-                            )}
+                          : isMovie
+                            ? tr('电影正片', 'Feature Film')
+                            : isManga
+                              ? tr(`第 ${season.seasonNumber} 卷`, `Volume ${season.seasonNumber}`)
+                              : tr(
+                                  `第 ${season.seasonNumber} 季`,
+                                  `Season ${season.seasonNumber}`
+                                )}
                       </span>
                     </button>
                   </div>
@@ -1054,7 +1436,7 @@ export function SeriesDetailView({
                         }`}
                       >
                         <FolderSync className="h-3 w-3" />
-                        {tr('重命名本季', 'Rename Season')}
+                        {isManga ? tr('重命名本卷', 'Rename Vol') : tr('重命名本季', 'Rename Season')}
                         {seasonMismatchCount > 0
                           ? ` (${seasonMismatchCount})`
                           : ''}
@@ -1091,13 +1473,13 @@ export function SeriesDetailView({
                             {tr('监控', 'Mon')}
                           </th>
                           <th className="px-3 py-2.5 font-medium w-24">
-                            {tr('集号', 'Episode')}
+                            {isManga ? tr('章节', 'Chapter') : isMovie ? tr('类型', 'Type') : tr('集号', 'Episode')}
                           </th>
                           <th className="px-3 py-2.5 font-medium">
-                            {tr('分集标题与入库路径', 'Title & Library Path')}
+                            {isManga ? tr('章节标题与入库路径', 'Chapter & Path') : tr('分集标题与入库路径', 'Title & Library Path')}
                           </th>
                           <th className="px-3 py-2.5 font-medium">
-                            {tr('播出时间', 'Air Date')} ({effectiveTimezone})
+                            {isManga ? tr('发布日期', 'Release Date') : `${tr('播出时间', 'Air Date')} (${effectiveTimezone})`}
                           </th>
                           <th className="px-3 py-2.5 font-medium">
                             {tr('状态与画质', 'Status & Quality')}
@@ -1112,7 +1494,8 @@ export function SeriesDetailView({
                       </thead>
                       <tbody className="divide-y divide-slate-900/[0.07]">
                         {season.episodes.map((ep) => {
-                          const code = formatEpisodeCode(
+                          const code = formatItemEpisodeCode(
+                            series,
                             ep.seasonNumber,
                             ep.episodeNumber
                           );

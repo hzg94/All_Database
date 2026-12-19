@@ -104,6 +104,9 @@ type NamingSample struct {
 	Year          int
 	TmdbID        int
 	ImdbID        string
+	Author        string
+	BangumiID     int
+	AniListID     int
 	SeasonNumber  int
 	EpisodeNumber int
 	EpisodeTitle  string
@@ -129,13 +132,40 @@ var recognizedVideoExts = map[string]bool{
 	".iso":  true,
 }
 
+var recognizedComicExts = map[string]bool{
+	".cbz":  true,
+	".cbr":  true,
+	".cb7":  true,
+	".cbt":  true,
+	".pdf":  true,
+	".epub": true,
+	".mobi": true,
+	".azw3": true,
+}
+
 func IsMediaVideoExt(ext string) bool {
 	return recognizedVideoExts[strings.ToLower(strings.TrimSpace(ext))]
 }
 
+func IsMediaComicExt(ext string) bool {
+	return recognizedComicExts[strings.ToLower(strings.TrimSpace(ext))]
+}
+
+func IsMediaComicFile(name string) bool {
+	return IsMediaComicExt(filepath.Ext(strings.TrimSpace(name)))
+}
+
+func IsMediaFileExt(ext string) bool {
+	return IsMediaVideoExt(ext) || IsMediaComicExt(ext)
+}
+
+func IsMediaFile(name string) bool {
+	return IsMediaFileExt(filepath.Ext(strings.TrimSpace(name)))
+}
+
 func ExtractVideoExtension(pathOrName string) string {
 	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(pathOrName)))
-	if recognizedVideoExts[ext] {
+	if recognizedVideoExts[ext] || recognizedComicExts[ext] {
 		return ext
 	}
 	return ".mkv"
@@ -185,6 +215,18 @@ func FormatSeriesFolder(template string, series model.Series, replaceIllegal boo
 	if series.TmdbID > 0 {
 		tmdbStr = fmt.Sprintf("%d", series.TmdbID)
 	}
+	author := ""
+	if len(series.Authors) > 0 {
+		author = sanitizePathTokenValue(series.Authors[0], replaceIllegal)
+	}
+	bangumiStr := ""
+	if series.BangumiID > 0 {
+		bangumiStr = fmt.Sprintf("%d", series.BangumiID)
+	}
+	anilistStr := ""
+	if series.AniListID > 0 {
+		anilistStr = fmt.Sprintf("%d", series.AniListID)
+	}
 	replacer := strings.NewReplacer(
 		"{Title Initial}", initial,
 		"{Initial}", initial,
@@ -194,6 +236,9 @@ func FormatSeriesFolder(template string, series model.Series, replaceIllegal boo
 		"{Year}", yearStr,
 		"{TmdbId}", tmdbStr,
 		"{ImdbId}", sanitizePathTokenValue(series.ImdbID, replaceIllegal),
+		"{Author}", author,
+		"{BangumiId}", bangumiStr,
+		"{AniListId}", anilistStr,
 	)
 	replaced := replacer.Replace(tmpl)
 	parts := strings.Split(replaced, "/")
@@ -253,6 +298,14 @@ func FormatEpisodeFilenameWithExt(template string, sample NamingSample, replaceI
 	} else if !strings.HasPrefix(cleanExt, ".") {
 		cleanExt = "." + cleanExt
 	}
+	bangumiStr := ""
+	if sample.BangumiID > 0 {
+		bangumiStr = fmt.Sprintf("%d", sample.BangumiID)
+	}
+	anilistStr := ""
+	if sample.AniListID > 0 {
+		anilistStr = fmt.Sprintf("%d", sample.AniListID)
+	}
 	replacer := strings.NewReplacer(
 		"{Title Initial}", initial,
 		"{Initial}", initial,
@@ -262,10 +315,19 @@ func FormatEpisodeFilenameWithExt(template string, sample NamingSample, replaceI
 		"{Year}", yearStr,
 		"{TmdbId}", tmdbStr,
 		"{ImdbId}", sanitizePathTokenValue(sample.ImdbID, replaceIllegal),
+		"{Author}", sanitizePathTokenValue(sample.Author, replaceIllegal),
+		"{BangumiId}", bangumiStr,
+		"{AniListId}", anilistStr,
 		"{season:00}", fmt.Sprintf("%02d", sample.SeasonNumber),
 		"{season}", fmt.Sprintf("%d", sample.SeasonNumber),
+		"{volume:00}", fmt.Sprintf("%02d", sample.SeasonNumber),
+		"{volume}", fmt.Sprintf("%d", sample.SeasonNumber),
+		"{episode:000}", fmt.Sprintf("%03d", sample.EpisodeNumber),
 		"{episode:00}", fmt.Sprintf("%02d", sample.EpisodeNumber),
 		"{episode}", fmt.Sprintf("%d", sample.EpisodeNumber),
+		"{chapter:000}", fmt.Sprintf("%03d", sample.EpisodeNumber),
+		"{chapter:00}", fmt.Sprintf("%02d", sample.EpisodeNumber),
+		"{chapter}", fmt.Sprintf("%d", sample.EpisodeNumber),
 		"{Episode Title}", sanitizePathTokenValue(sample.EpisodeTitle, replaceIllegal),
 		"{Air-Date}", airDate,
 		"{Quality Full}", qual,
@@ -315,16 +377,31 @@ func BuildEpisodeFilePathWithExt(
 	ext string,
 	naming model.MediaNamingConfig,
 ) (folderPath string, fileName string, fullPath string) {
-	seasonDir := FormatSeasonFolder(naming.SeasonFolderFormat, ep.SeasonNumber, naming.ReplaceIllegalCharacters)
-	seriesDir := FormatSeriesFolder(naming.SeriesFolderFormat, series, naming.ReplaceIllegalCharacters)
-	folderPath = fmt.Sprintf("%s/%s/%s", strings.TrimRight(series.RootFolder, "/"), seriesDir, seasonDir)
+	isMovie := strings.EqualFold(strings.TrimSpace(series.MediaType), "movie")
+	isManga := strings.EqualFold(strings.TrimSpace(series.MediaType), "manga") || series.SeriesType == model.SeriesManga
+
+	folderTmpl := naming.SeriesFolderFormat
+	if isMovie && strings.TrimSpace(naming.MovieFolderFormat) != "" {
+		folderTmpl = naming.MovieFolderFormat
+	} else if isManga && strings.TrimSpace(naming.MangaFolderFormat) != "" {
+		folderTmpl = naming.MangaFolderFormat
+	}
+	seriesDir := FormatSeriesFolder(folderTmpl, series, naming.ReplaceIllegalCharacters)
+	if isMovie || isManga {
+		folderPath = fmt.Sprintf("%s/%s", strings.TrimRight(series.RootFolder, "/"), seriesDir)
+	} else {
+		seasonDir := FormatSeasonFolder(naming.SeasonFolderFormat, ep.SeasonNumber, naming.ReplaceIllegalCharacters)
+		folderPath = fmt.Sprintf("%s/%s/%s", strings.TrimRight(series.RootFolder, "/"), seriesDir, seasonDir)
+	}
 
 	cleanExt := strings.TrimSpace(ext)
 	if cleanExt == "" {
-		if strings.TrimSpace(sourceReleaseTitle) != "" && IsMediaVideoExt(filepath.Ext(strings.TrimSpace(sourceReleaseTitle))) {
+		if strings.TrimSpace(sourceReleaseTitle) != "" && IsMediaFileExt(filepath.Ext(strings.TrimSpace(sourceReleaseTitle))) {
 			cleanExt = strings.ToLower(filepath.Ext(strings.TrimSpace(sourceReleaseTitle)))
-		} else if strings.TrimSpace(ep.FilePath) != "" && IsMediaVideoExt(filepath.Ext(strings.TrimSpace(ep.FilePath))) {
+		} else if strings.TrimSpace(ep.FilePath) != "" && IsMediaFileExt(filepath.Ext(strings.TrimSpace(ep.FilePath))) {
 			cleanExt = strings.ToLower(filepath.Ext(strings.TrimSpace(ep.FilePath)))
+		} else if isManga {
+			cleanExt = ".cbz"
 		} else {
 			cleanExt = ".mkv"
 		}
@@ -334,7 +411,7 @@ func BuildEpisodeFilePathWithExt(
 
 	if !naming.RenameEpisodes && strings.TrimSpace(sourceReleaseTitle) != "" {
 		cleanSource := filepath.Base(strings.TrimSpace(sourceReleaseTitle))
-		if curExt := filepath.Ext(cleanSource); curExt == "" || !IsMediaVideoExt(curExt) {
+		if curExt := filepath.Ext(cleanSource); curExt == "" || !IsMediaFileExt(curExt) {
 			cleanSource += cleanExt
 		}
 		fileName = cleanSource
@@ -345,15 +422,32 @@ func BuildEpisodeFilePathWithExt(
 	if strings.TrimSpace(tmpl) == "" {
 		tmpl = model.DefaultEpisodeFormat
 	}
-	switch series.SeriesType {
-	case model.SeriesAnime:
+	switch {
+	case isMovie:
+		if strings.TrimSpace(naming.MovieFileFormat) != "" {
+			tmpl = naming.MovieFileFormat
+		} else {
+			tmpl = model.DefaultMovieFileFormat
+		}
+	case isManga:
+		if strings.TrimSpace(naming.MangaChapterFormat) != "" {
+			tmpl = naming.MangaChapterFormat
+		} else {
+			tmpl = model.DefaultMangaChapterFormat
+		}
+	case series.SeriesType == model.SeriesAnime:
 		if strings.TrimSpace(naming.AnimeEpisodeFormat) != "" {
 			tmpl = naming.AnimeEpisodeFormat
 		}
-	case model.SeriesDaily:
+	case series.SeriesType == model.SeriesDaily:
 		if strings.TrimSpace(naming.DailyEpisodeFormat) != "" {
 			tmpl = naming.DailyEpisodeFormat
 		}
+	}
+
+	author := ""
+	if len(series.Authors) > 0 {
+		author = series.Authors[0]
 	}
 
 	fileName = FormatEpisodeFilenameWithExt(tmpl, NamingSample{
@@ -362,6 +456,9 @@ func BuildEpisodeFilePathWithExt(
 		Year:          series.Year,
 		TmdbID:        series.TmdbID,
 		ImdbID:        series.ImdbID,
+		Author:        author,
+		BangumiID:     series.BangumiID,
+		AniListID:     series.AniListID,
 		SeasonNumber:  ep.SeasonNumber,
 		EpisodeNumber: ep.EpisodeNumber,
 		EpisodeTitle:  ep.Title,

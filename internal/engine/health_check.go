@@ -340,17 +340,53 @@ func ComputeHealthChecksWithStore(ws model.WorkspaceSnapshot, dbPath string) []m
 		}
 	}
 
-	// 4. Metadata Providers (TMDB & Douban)
+	// 4. Metadata Providers (TMDB, Douban, OMDb, Bangumi, AniList, MangaDex)
 	meta := store.NormalizeMetadataConfig(ws.Metadata)
-	if !meta.TmdbEnabled && !meta.DoubanEnabled {
+	anyMetaEnabled := meta.TmdbEnabled || meta.DoubanEnabled || meta.OmdbEnabled || meta.BangumiEnabled || meta.AniListEnabled || meta.MangaDexEnabled
+	if !anyMetaEnabled {
 		checks = append(checks, model.HealthCheckItem{
 			ID:       "hc-meta-disabled",
 			Source:   "影视元数据",
 			Severity: "warning",
-			Message:  "TMDB 与豆瓣影视元数据源均已停用，新增剧集将无法自动获取海报与排期",
+			Message:  "所有影视与漫画元数据源均已停用，新增作品将无法自动获取海报与排期",
 			Action:   "settings:metadata",
 		})
 	} else {
+		addMetaCheck := func(id, target, label, status, lastMsg string, latencyMs int, checkedAt string) {
+			switch status {
+			case "offline":
+				detail := strings.TrimSpace(lastMsg)
+				if detail == "" {
+					detail = "接口无法连接或响应异常"
+				}
+				checks = append(checks, model.HealthCheckItem{
+					ID:         id,
+					Source:     "元数据",
+					Target:     target,
+					Severity:   "warning",
+					Message:    fmt.Sprintf("%s接口实时连通失败：%s", label, detail),
+					Action:     "settings:metadata",
+					LatencyMs:  latencyMs,
+					CheckedAt:  checkedAt,
+					LiveProbed: checkedAt != "",
+				})
+			case "online":
+				msg := strings.TrimSpace(lastMsg)
+				if msg == "" {
+					msg = label + "接口实时连通正常"
+				}
+				checks = append(checks, model.HealthCheckItem{
+					ID:         id + "-ok",
+					Source:     "元数据",
+					Target:     target,
+					Severity:   "ok",
+					Message:    msg,
+					LatencyMs:  latencyMs,
+					CheckedAt:  checkedAt,
+					LiveProbed: true,
+				})
+			}
+		}
 		if meta.TmdbEnabled {
 			if strings.TrimSpace(meta.TmdbAPIKey) == "" {
 				if meta.PreferSource == model.MetadataSourceTMDB {
@@ -364,76 +400,23 @@ func ComputeHealthChecksWithStore(ws model.WorkspaceSnapshot, dbPath string) []m
 					})
 				}
 			} else {
-				switch meta.TmdbStatus {
-				case "offline":
-					detail := strings.TrimSpace(meta.TmdbLastMessage)
-					if detail == "" {
-						detail = "接口无法连接或鉴权失败"
-					}
-					checks = append(checks, model.HealthCheckItem{
-						ID:         "hc-meta-tmdb",
-						Source:     "影视元数据",
-						Target:     "TMDB",
-						Severity:   "warning",
-						Message:    fmt.Sprintf("TMDB 元数据接口实时连通失败：%s", detail),
-						Action:     "settings:metadata",
-						LatencyMs:  meta.TmdbLatencyMs,
-						CheckedAt:  meta.TmdbLastCheckedAt,
-						LiveProbed: meta.TmdbLastCheckedAt != "",
-					})
-				case "online":
-					msg := strings.TrimSpace(meta.TmdbLastMessage)
-					if msg == "" {
-						msg = "TMDB 元数据接口实时连通正常"
-					}
-					checks = append(checks, model.HealthCheckItem{
-						ID:         "hc-meta-tmdb-ok",
-						Source:     "影视元数据",
-						Target:     "TMDB",
-						Severity:   "ok",
-						Message:    msg,
-						LatencyMs:  meta.TmdbLatencyMs,
-						CheckedAt:  meta.TmdbLastCheckedAt,
-						LiveProbed: true,
-					})
-				}
+				addMetaCheck("hc-meta-tmdb", "TMDB", "TMDB 元数据", meta.TmdbStatus, meta.TmdbLastMessage, meta.TmdbLatencyMs, meta.TmdbLastCheckedAt)
 			}
 		}
-
 		if meta.DoubanEnabled {
-			switch meta.DoubanStatus {
-			case "offline":
-				detail := strings.TrimSpace(meta.DoubanLastMessage)
-				if detail == "" {
-					detail = "接口无法连接或响应异常"
-				}
-				checks = append(checks, model.HealthCheckItem{
-					ID:         "hc-meta-douban",
-					Source:     "影视元数据",
-					Target:     "豆瓣影视",
-					Severity:   "warning",
-					Message:    fmt.Sprintf("豆瓣影视元数据接口实时连通失败：%s", detail),
-					Action:     "settings:metadata",
-					LatencyMs:  meta.DoubanLatencyMs,
-					CheckedAt:  meta.DoubanLastCheckedAt,
-					LiveProbed: meta.DoubanLastCheckedAt != "",
-				})
-			case "online":
-				msg := strings.TrimSpace(meta.DoubanLastMessage)
-				if msg == "" {
-					msg = "豆瓣影视元数据接口实时连通正常"
-				}
-				checks = append(checks, model.HealthCheckItem{
-					ID:         "hc-meta-douban-ok",
-					Source:     "影视元数据",
-					Target:     "豆瓣影视",
-					Severity:   "ok",
-					Message:    msg,
-					LatencyMs:  meta.DoubanLatencyMs,
-					CheckedAt:  meta.DoubanLastCheckedAt,
-					LiveProbed: true,
-				})
-			}
+			addMetaCheck("hc-meta-douban", "豆瓣影视", "豆瓣影视元数据", meta.DoubanStatus, meta.DoubanLastMessage, meta.DoubanLatencyMs, meta.DoubanLastCheckedAt)
+		}
+		if meta.OmdbEnabled && strings.TrimSpace(meta.OmdbAPIKey) != "" {
+			addMetaCheck("hc-meta-omdb", "OMDb", "OMDb 电影评分", meta.OmdbStatus, meta.OmdbLastMessage, meta.OmdbLatencyMs, meta.OmdbLastCheckedAt)
+		}
+		if meta.BangumiEnabled {
+			addMetaCheck("hc-meta-bangumi", "Bangumi", "Bangumi 漫画元数据", meta.BangumiStatus, meta.BangumiLastMessage, meta.BangumiLatencyMs, meta.BangumiLastCheckedAt)
+		}
+		if meta.AniListEnabled {
+			addMetaCheck("hc-meta-anilist", "AniList", "AniList 漫画元数据", meta.AniListStatus, meta.AniListLastMessage, meta.AniListLatencyMs, meta.AniListLastCheckedAt)
+		}
+		if meta.MangaDexEnabled {
+			addMetaCheck("hc-meta-mangadex", "MangaDex", "MangaDex 漫画元数据", meta.MangaDexStatus, meta.MangaDexLastMessage, meta.MangaDexLatencyMs, meta.MangaDexLastCheckedAt)
 		}
 	}
 
@@ -624,7 +607,7 @@ func (s *Service) RunHealthCheckWithOptions(ctx context.Context, background bool
 	idxOutcomes := make([]idxProbeResult, len(indexersSnap))
 	dcOutcomes := make([]dcProbeResult, len(clientsSnap))
 	probedRoots := make([]model.RootFolder, len(rootsSnap))
-	var tmdbRes, doubanRes, aiRes metaProbeResult
+	var tmdbRes, doubanRes, omdbRes, bangumiRes, anilistRes, mangadexRes, aiRes metaProbeResult
 
 	var wg sync.WaitGroup
 
@@ -687,15 +670,15 @@ func (s *Service) RunHealthCheckWithOptions(ctx context.Context, background bool
 		}(i, rf)
 	}
 
-	// 4. Real-Time TMDB & Douban Metadata Connectivity Probes
-	if metaSnap.TmdbEnabled && strings.TrimSpace(metaSnap.TmdbAPIKey) != "" {
+	// 4. Real-Time Metadata Connectivity Probes (TMDB, Douban, OMDb, Bangumi, AniList, MangaDex)
+	runMetaProbe := func(dst *metaProbeResult, fn func(context.Context, model.MetadataConfig) (bool, int, string)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			ok, ms, detail := s.meta.TestTMDB(pCtx, metaSnap)
+			ok, ms, detail := fn(pCtx, metaSnap)
 			cancel()
-			tmdbRes = metaProbeResult{
+			*dst = metaProbeResult{
 				probed: true,
 				ok:     ok,
 				ms:     ms,
@@ -703,20 +686,23 @@ func (s *Service) RunHealthCheckWithOptions(ctx context.Context, background bool
 			}
 		}()
 	}
+	if metaSnap.TmdbEnabled && strings.TrimSpace(metaSnap.TmdbAPIKey) != "" {
+		runMetaProbe(&tmdbRes, s.meta.TestTMDB)
+	}
 	if metaSnap.DoubanEnabled {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			ok, ms, detail := s.meta.TestDouban(pCtx, metaSnap)
-			cancel()
-			doubanRes = metaProbeResult{
-				probed: true,
-				ok:     ok,
-				ms:     ms,
-				detail: detail,
-			}
-		}()
+		runMetaProbe(&doubanRes, s.meta.TestDouban)
+	}
+	if metaSnap.OmdbEnabled && strings.TrimSpace(metaSnap.OmdbAPIKey) != "" {
+		runMetaProbe(&omdbRes, s.meta.TestOMDb)
+	}
+	if metaSnap.BangumiEnabled {
+		runMetaProbe(&bangumiRes, s.meta.TestBangumi)
+	}
+	if metaSnap.AniListEnabled {
+		runMetaProbe(&anilistRes, s.meta.TestAniList)
+	}
+	if metaSnap.MangaDexEnabled {
+		runMetaProbe(&mangadexRes, s.meta.TestMangaDex)
 	}
 
 	// 5. Real-Time AI Model Connectivity Probe (when AI scanner is enabled)
@@ -836,39 +822,31 @@ func (s *Service) RunHealthCheckWithOptions(ctx context.Context, background bool
 		})
 	}
 
-	if tmdbRes.probed {
+	recordMetaProbe := func(r metaProbeResult, id, name string) {
+		if !r.probed {
+			return
+		}
 		st := "offline"
-		if tmdbRes.ok {
+		if r.ok {
 			st = "online"
 		}
 		recordProbe(model.HealthCheckComponentProbe{
 			Category:  "metadata",
-			ID:        "meta-tmdb",
-			Name:      "TMDB API",
-			OK:        tmdbRes.ok,
+			ID:        id,
+			Name:      name,
+			OK:        r.ok,
 			Status:    st,
-			LatencyMs: tmdbRes.ms,
-			Detail:    tmdbRes.detail,
+			LatencyMs: r.ms,
+			Detail:    r.detail,
 			CheckedAt: nowLabel,
 		})
 	}
-
-	if doubanRes.probed {
-		st := "offline"
-		if doubanRes.ok {
-			st = "online"
-		}
-		recordProbe(model.HealthCheckComponentProbe{
-			Category:  "metadata",
-			ID:        "meta-douban",
-			Name:      "豆瓣影视 API",
-			OK:        doubanRes.ok,
-			Status:    st,
-			LatencyMs: doubanRes.ms,
-			Detail:    doubanRes.detail,
-			CheckedAt: nowLabel,
-		})
-	}
+	recordMetaProbe(tmdbRes, "meta-tmdb", "TMDB API")
+	recordMetaProbe(doubanRes, "meta-douban", "豆瓣影视 API")
+	recordMetaProbe(omdbRes, "meta-omdb", "OMDb API")
+	recordMetaProbe(bangumiRes, "meta-bangumi", "Bangumi API")
+	recordMetaProbe(anilistRes, "meta-anilist", "AniList GraphQL")
+	recordMetaProbe(mangadexRes, "meta-mangadex", "MangaDex API")
 
 	if aiRes.probed {
 		st := "offline"
@@ -1035,6 +1013,85 @@ func (s *Service) RunHealthCheckWithOptions(ctx context.Context, background bool
 		s.state.Workspace.Metadata.DoubanLatencyMs = 0
 		s.state.Workspace.Metadata.DoubanLastMessage = ""
 		s.state.Workspace.Metadata.DoubanLastCheckedAt = ""
+	}
+
+	if omdbRes.probed &&
+		s.state.Workspace.Metadata.OmdbEnabled &&
+		curMeta.OmdbBaseURL == metaSnap.OmdbBaseURL &&
+		strings.TrimSpace(s.state.Workspace.Metadata.OmdbAPIKey) == strings.TrimSpace(metaSnap.OmdbAPIKey) &&
+		strings.TrimSpace(curMeta.HttpProxy) == strings.TrimSpace(metaSnap.HttpProxy) {
+		if omdbRes.ok {
+			s.state.Workspace.Metadata.OmdbStatus = "online"
+		} else {
+			s.state.Workspace.Metadata.OmdbStatus = "offline"
+		}
+		s.state.Workspace.Metadata.OmdbLatencyMs = omdbRes.ms
+		s.state.Workspace.Metadata.OmdbLastMessage = omdbRes.detail
+		s.state.Workspace.Metadata.OmdbLastCheckedAt = nowLabel
+	} else if !s.state.Workspace.Metadata.OmdbEnabled || strings.TrimSpace(s.state.Workspace.Metadata.OmdbAPIKey) == "" {
+		s.state.Workspace.Metadata.OmdbStatus = ""
+		s.state.Workspace.Metadata.OmdbLatencyMs = 0
+		s.state.Workspace.Metadata.OmdbLastMessage = ""
+		s.state.Workspace.Metadata.OmdbLastCheckedAt = ""
+	}
+
+	if bangumiRes.probed &&
+		s.state.Workspace.Metadata.BangumiEnabled &&
+		curMeta.BangumiBaseURL == metaSnap.BangumiBaseURL &&
+		strings.TrimSpace(s.state.Workspace.Metadata.BangumiAccessToken) == strings.TrimSpace(metaSnap.BangumiAccessToken) &&
+		strings.TrimSpace(curMeta.HttpProxy) == strings.TrimSpace(metaSnap.HttpProxy) {
+		if bangumiRes.ok {
+			s.state.Workspace.Metadata.BangumiStatus = "online"
+		} else {
+			s.state.Workspace.Metadata.BangumiStatus = "offline"
+		}
+		s.state.Workspace.Metadata.BangumiLatencyMs = bangumiRes.ms
+		s.state.Workspace.Metadata.BangumiLastMessage = bangumiRes.detail
+		s.state.Workspace.Metadata.BangumiLastCheckedAt = nowLabel
+	} else if !s.state.Workspace.Metadata.BangumiEnabled {
+		s.state.Workspace.Metadata.BangumiStatus = ""
+		s.state.Workspace.Metadata.BangumiLatencyMs = 0
+		s.state.Workspace.Metadata.BangumiLastMessage = ""
+		s.state.Workspace.Metadata.BangumiLastCheckedAt = ""
+	}
+
+	if anilistRes.probed &&
+		s.state.Workspace.Metadata.AniListEnabled &&
+		curMeta.AniListBaseURL == metaSnap.AniListBaseURL &&
+		strings.TrimSpace(curMeta.HttpProxy) == strings.TrimSpace(metaSnap.HttpProxy) {
+		if anilistRes.ok {
+			s.state.Workspace.Metadata.AniListStatus = "online"
+		} else {
+			s.state.Workspace.Metadata.AniListStatus = "offline"
+		}
+		s.state.Workspace.Metadata.AniListLatencyMs = anilistRes.ms
+		s.state.Workspace.Metadata.AniListLastMessage = anilistRes.detail
+		s.state.Workspace.Metadata.AniListLastCheckedAt = nowLabel
+	} else if !s.state.Workspace.Metadata.AniListEnabled {
+		s.state.Workspace.Metadata.AniListStatus = ""
+		s.state.Workspace.Metadata.AniListLatencyMs = 0
+		s.state.Workspace.Metadata.AniListLastMessage = ""
+		s.state.Workspace.Metadata.AniListLastCheckedAt = ""
+	}
+
+	if mangadexRes.probed &&
+		s.state.Workspace.Metadata.MangaDexEnabled &&
+		curMeta.MangaDexBaseURL == metaSnap.MangaDexBaseURL &&
+		curMeta.MangaDexCoverBaseURL == metaSnap.MangaDexCoverBaseURL &&
+		strings.TrimSpace(curMeta.HttpProxy) == strings.TrimSpace(metaSnap.HttpProxy) {
+		if mangadexRes.ok {
+			s.state.Workspace.Metadata.MangaDexStatus = "online"
+		} else {
+			s.state.Workspace.Metadata.MangaDexStatus = "offline"
+		}
+		s.state.Workspace.Metadata.MangaDexLatencyMs = mangadexRes.ms
+		s.state.Workspace.Metadata.MangaDexLastMessage = mangadexRes.detail
+		s.state.Workspace.Metadata.MangaDexLastCheckedAt = nowLabel
+	} else if !s.state.Workspace.Metadata.MangaDexEnabled {
+		s.state.Workspace.Metadata.MangaDexStatus = ""
+		s.state.Workspace.Metadata.MangaDexLatencyMs = 0
+		s.state.Workspace.Metadata.MangaDexLastMessage = ""
+		s.state.Workspace.Metadata.MangaDexLastCheckedAt = ""
 	}
 
 	curAI := store.NormalizeAIConfig(s.state.Workspace.AI)

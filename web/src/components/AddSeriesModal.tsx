@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   AlertTriangle,
+  BookOpen,
   Check,
   Film,
   Flame,
@@ -23,6 +24,7 @@ import { api } from '@/api/client';
 import type {
   CatalogSeriesItem,
   MetadataConfig,
+  MetadataSource,
   MonitorStrategy,
   QualityProfile,
   RootFolder,
@@ -59,16 +61,19 @@ interface AddSeriesModalProps {
 const TRENDING_TAGS: Array<{
   id: string;
   label: string;
-  source: 'douban' | 'tmdb' | 'hybrid';
-  mediaType: 'tv' | 'movie' | 'all';
+  source: MetadataSource;
+  mediaType: 'tv' | 'movie' | 'manga' | 'all';
   tag: string;
 }> = [
   { id: 'db-hot-tv', label: '豆瓣热门剧集', source: 'douban', mediaType: 'tv', tag: '热门' },
   { id: 'db-anime', label: '日本动画新番', source: 'douban', mediaType: 'tv', tag: '日本动画' },
   { id: 'db-us', label: '美剧精选', source: 'douban', mediaType: 'tv', tag: '美剧' },
-  { id: 'db-cn', label: '国产热剧', source: 'douban', mediaType: 'tv', tag: '国产剧' },
-  { id: 'db-movie', label: '豆瓣热门电影', source: 'douban', mediaType: 'movie', tag: '热门' },
-  { id: 'tmdb-week', label: 'TMDB 本周趋势', source: 'tmdb', mediaType: 'all', tag: '' },
+  { id: 'db-movie', label: '电影热门', source: 'douban', mediaType: 'movie', tag: '热门' },
+  { id: 'db-movie-top', label: '高分电影', source: 'douban', mediaType: 'movie', tag: '豆瓣高分' },
+  { id: 'tmdb-week', label: 'TMDB 趋势', source: 'tmdb', mediaType: 'all', tag: '' },
+  { id: 'manga-hot', label: '热门漫画', source: 'hybrid', mediaType: 'manga', tag: '热门' },
+  { id: 'manga-top', label: '高分漫画', source: 'anilist', mediaType: 'manga', tag: 'score' },
+  { id: 'manga-pop', label: '人气漫画', source: 'mangadex', mediaType: 'manga', tag: 'popular' },
 ];
 
 export function AddSeriesModal({
@@ -85,16 +90,16 @@ export function AddSeriesModal({
 }: AddSeriesModalProps) {
   const [mode, setMode] = useState<'online' | 'catalog' | 'custom'>('online');
 
-  // Online TMDB & Douban search state
-  const initialOnlineSource =
+  // Online metadata search state
+  const initialOnlineSource: MetadataSource =
     metadataConfig?.preferSource && metadataConfig.preferSource !== 'local'
       ? metadataConfig.preferSource
       : 'hybrid';
   const [onlineQuery, setOnlineQuery] = useState('');
-  const [onlineSource, setOnlineSource] = useState<'hybrid' | 'douban' | 'tmdb'>(
+  const [onlineSource, setOnlineSource] = useState<MetadataSource>(
     initialOnlineSource
   );
-  const [onlineMediaType, setOnlineMediaType] = useState<'all' | 'tv' | 'movie'>('all');
+  const [onlineMediaType, setOnlineMediaType] = useState<'all' | 'tv' | 'movie' | 'manga'>('all');
   const [activeTrendingId, setActiveTrendingId] = useState('db-hot-tv');
   const [onlineItems, setOnlineItems] = useState<CatalogSeriesItem[]>([]);
   const [onlineWarnings, setOnlineWarnings] = useState<string[]>([]);
@@ -110,6 +115,7 @@ export function AddSeriesModal({
   );
 
   // Custom entry state
+  const [customMediaType, setCustomMediaType] = useState<'tv' | 'movie' | 'manga'>('tv');
   const [customTitle, setCustomTitle] = useState('');
   const [customOriginal, setCustomOriginal] = useState('');
   const [customYear, setCustomYear] = useState(2026);
@@ -142,15 +148,26 @@ export function AddSeriesModal({
   const enableImageProxy = metadataConfig?.enableImageProxy ?? true;
 
   const getItemKey = (item: CatalogSeriesItem) =>
-    `${item.catalogId || 'item'}-${item.tmdbId ?? 0}-${item.doubanId ?? ''}`;
+    `${item.catalogId || 'item'}-${item.tmdbId ?? 0}-${item.doubanId ?? ''}-${item.bangumiId ?? 0}-${item.anilistId ?? 0}-${item.mangadexId ?? ''}`;
 
   const isAlreadyInLibrary = useMemo(() => {
-    const titleSet = new Set(existingSeries.map((s) => s.title.toLowerCase()));
+    const titleSet = new Set(
+      existingSeries.map((s) => `${s.mediaType || 'tv'}:${s.title.toLowerCase()}`)
+    );
     const tmdbSet = new Set(
       existingSeries.filter((s) => (s.tmdbId ?? 0) > 0).map((s) => `${s.mediaType || 'tv'}:${s.tmdbId}`)
     );
     const doubanSet = new Set(
       existingSeries.filter((s) => Boolean(s.doubanId)).map((s) => s.doubanId!)
+    );
+    const bgmSet = new Set(
+      existingSeries.filter((s) => (s.bangumiId ?? 0) > 0).map((s) => s.bangumiId!)
+    );
+    const alSet = new Set(
+      existingSeries.filter((s) => (s.anilistId ?? 0) > 0).map((s) => s.anilistId!)
+    );
+    const mdSet = new Set(
+      existingSeries.filter((s) => Boolean(s.mangadexId)).map((s) => s.mangadexId!.toLowerCase())
     );
     return (item: CatalogSeriesItem) => {
       if (item.tmdbId && tmdbSet.has(`${item.mediaType || 'tv'}:${item.tmdbId}`)) {
@@ -159,15 +176,43 @@ export function AddSeriesModal({
       if (item.doubanId && doubanSet.has(item.doubanId)) {
         return true;
       }
-      return titleSet.has(item.title.toLowerCase());
+      if (item.bangumiId && bgmSet.has(item.bangumiId)) {
+        return true;
+      }
+      if (item.anilistId && alSet.has(item.anilistId)) {
+        return true;
+      }
+      if (item.mangadexId && mdSet.has(item.mangadexId.toLowerCase())) {
+        return true;
+      }
+      return titleSet.has(`${item.mediaType || 'tv'}:${item.title.toLowerCase()}`);
     };
   }, [existingSeries]);
 
   const applySmartDefaultsForItem = (item: CatalogSeriesItem) => {
+    const isManga = item.mediaType === 'manga' || item.seriesType === 'manga';
+    const isMovie = item.mediaType === 'movie';
+    if (isManga) {
+      const mangaRf = rootFolders.find((r) => {
+        const lower = r.path.toLowerCase();
+        return lower.includes('manga') || lower.includes('comic') || r.path.includes('漫画');
+      });
+      if (mangaRf) setRootFolder(mangaRf.path);
+      return;
+    }
+    if (isMovie) {
+      const movieRf = rootFolders.find((r) => {
+        const lower = r.path.toLowerCase();
+        return lower.includes('movie') || lower.includes('film') || r.path.includes('电影');
+      });
+      if (movieRf) setRootFolder(movieRf.path);
+      return;
+    }
     if (item.seriesType === 'anime') {
-      const animeRf = rootFolders.find((r) =>
-        r.path.toLowerCase().includes('anime')
-      );
+      const animeRf = rootFolders.find((r) => {
+        const lower = r.path.toLowerCase();
+        return lower.includes('anime') || r.path.includes('动漫');
+      });
       if (animeRf) setRootFolder(animeRf.path);
       const animeQp = qualityProfiles.find((p) =>
         p.id.toLowerCase().includes('anime')
@@ -216,8 +261,8 @@ export function AddSeriesModal({
 
   const runOnlineSearch = async (
     q: string,
-    src: 'hybrid' | 'douban' | 'tmdb',
-    mt: 'all' | 'tv' | 'movie',
+    src: MetadataSource,
+    mt: 'all' | 'tv' | 'movie' | 'manga',
     refresh = false
   ) => {
     const clean = q.trim();
@@ -317,21 +362,51 @@ export function AddSeriesModal({
         .split(/[/,，\s]+/)
         .map((s) => s.trim())
         .filter(Boolean);
+      const isCustomManga = customMediaType === 'manga';
+      const isCustomMovie = customMediaType === 'movie';
       targetItem = {
         catalogId: '',
         title: cleanTitle,
         originalTitle: customOriginal.trim() || cleanTitle,
         year: Number(customYear) || 2026,
-        network: customNetwork.trim() || 'Streaming',
+        mediaType: customMediaType,
+        network:
+          customNetwork.trim() ||
+          (isCustomManga ? '漫画连载' : isCustomMovie ? '院线电影' : 'Streaming'),
         status: customStatus,
-        seriesType: customType,
-        runtimeMinutes: customType === 'anime' ? 24 : 50,
-        genres: genres.length > 0 ? genres : ['剧情'],
+        seriesType: isCustomManga ? 'manga' : customType,
+        runtimeMinutes: isCustomManga
+          ? 0
+          : isCustomMovie
+            ? 115
+            : customType === 'anime'
+              ? 24
+              : 50,
+        genres:
+          genres.length > 0
+            ? genres
+            : [isCustomManga ? '漫画' : isCustomMovie ? '电影' : '剧情'],
         overview:
-          customOverview.trim() || '自定义录入剧集，已接入自动化索引与重命名监控。',
-        accentHue: customType === 'anime' ? '#6366F1' : '#0EA5E9',
-        seasonsCount: Math.max(1, Math.min(12, Number(customSeasons) || 1)),
-        episodesPerSeason: Math.max(1, Math.min(36, Number(customEpisodes) || 6)),
+          customOverview.trim() ||
+          (isCustomManga
+            ? '自定义录入漫画作品。'
+            : isCustomMovie
+              ? '自定义录入电影作品。'
+              : '自定义录入剧集，已接入自动化索引与重命名监控。'),
+        accentHue: isCustomManga
+          ? '#F97316'
+          : customType === 'anime'
+            ? '#6366F1'
+            : '#0EA5E9',
+        seasonsCount: isCustomMovie
+          ? 1
+          : Math.max(1, Math.min(12, Number(customSeasons) || 1)),
+        episodesPerSeason: isCustomMovie
+          ? 1
+          : Math.max(
+              1,
+              Math.min(isCustomManga ? 200 : 36, Number(customEpisodes) || 6)
+            ),
       };
     }
 
@@ -486,8 +561,8 @@ export function AddSeriesModal({
                             );
                           }
                         }}
-                        placeholder="搜索剧名/电影、原名，或输入 tmdb:95396 / douban:34894753 / tt11280740..."
-                        aria-label="搜索 TMDB 与豆瓣影视数据"
+                        placeholder="搜索剧名/电影/漫画，或输入 tmdb:95396 / douban:34894753 / tt11280740 / bgm:123 / anilist:123 / mangadex:uuid..."
+                        aria-label="搜索 TMDB、豆瓣、Bangumi、AniList、MangaDex 元数据"
                         className="glass-control w-full rounded-xl py-2.5 pl-10 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500/70 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
                       />
                     </div>
@@ -541,12 +616,19 @@ export function AddSeriesModal({
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="glass-control inline-flex items-center rounded-xl p-1 gap-0.5">
-                      {(
-                        [
-                          ['hybrid', '双源融合', Sparkles],
-                          ['douban', '豆瓣直连', Globe],
-                          ['tmdb', 'TMDB', Tv],
-                        ] as const
+                      {(onlineMediaType === 'manga'
+                        ? ([
+                            ['hybrid', '三源融合', Sparkles],
+                            ['bangumi', 'Bangumi', BookOpen],
+                            ['anilist', 'AniList', Star],
+                            ['mangadex', 'MangaDex', Globe],
+                          ] as const)
+                        : ([
+                            ['hybrid', '双源融合', Sparkles],
+                            ['douban', '豆瓣', Globe],
+                            ['tmdb', 'TMDB', Tv],
+                            ['omdb', 'OMDb', Film],
+                          ] as const)
                       ).map(([src, label, Icon]) => (
                         <button
                           key={src}
@@ -570,12 +652,31 @@ export function AddSeriesModal({
                           ['all', '全部'],
                           ['tv', '剧集·番剧'],
                           ['movie', '电影'],
+                          ['manga', '漫画'],
                         ] as const
                       ).map(([mt, label]) => (
                         <button
                           key={mt}
                           type="button"
-                          onClick={() => setOnlineMediaType(mt)}
+                          onClick={() => {
+                            setOnlineMediaType(mt);
+                            if (
+                              mt === 'manga' &&
+                              !['hybrid', 'bangumi', 'anilist', 'mangadex'].includes(onlineSource)
+                            ) {
+                              setOnlineSource('hybrid');
+                            } else if (
+                              mt !== 'manga' &&
+                              !['hybrid', 'douban', 'tmdb', 'omdb'].includes(onlineSource)
+                            ) {
+                              setOnlineSource('hybrid');
+                            }
+                            if (!onlineQuery.trim()) {
+                              if (mt === 'manga') void loadTrendingPreset('manga-hot');
+                              else if (mt === 'movie') void loadTrendingPreset('db-movie');
+                              else if (mt === 'tv') void loadTrendingPreset('db-hot-tv');
+                            }
+                          }}
                           className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
                             onlineMediaType === mt
                               ? 'glass-active-pill text-slate-900 font-semibold'
@@ -671,6 +772,8 @@ export function AddSeriesModal({
                         const key = getItemKey(item);
                         const alreadyAdded = isAlreadyInLibrary(item);
                         const isSelected = selectedOnlineKey === key;
+                        const isMangaItem =
+                          item.mediaType === 'manga' || item.seriesType === 'manga';
                         const sourceBadge =
                           item.tmdbId && item.doubanId
                             ? 'TMDB + 豆瓣'
@@ -678,7 +781,15 @@ export function AddSeriesModal({
                               ? `TMDB #${item.tmdbId}`
                               : item.doubanId
                                 ? `豆瓣 #${item.doubanId}`
-                                : '在线源';
+                                : item.bangumiId && item.anilistId
+                                  ? 'BGM + AL'
+                                  : item.bangumiId
+                                    ? `BGM #${item.bangumiId}`
+                                    : item.anilistId
+                                      ? `AL #${item.anilistId}`
+                                      : item.mangadexId
+                                        ? `MD ${item.mangadexId.slice(0, 8)}`
+                                        : '在线源';
 
                         return (
                           <button
@@ -708,6 +819,7 @@ export function AddSeriesModal({
                                 title={item.title}
                                 year={item.year}
                                 network={item.network}
+                                mediaType={item.mediaType}
                                 accentHue={item.accentHue}
                                 className="h-full w-full"
                               />
@@ -732,26 +844,55 @@ export function AddSeriesModal({
                                       </span>
                                     )}
                                     <span className="inline-flex items-center gap-0.5 rounded bg-slate-900/[0.05] dark:bg-white/[0.08] px-1.5 py-0.5 text-slate-700 dark:text-slate-300">
-                                      {item.mediaType === 'movie' ? (
+                                      {isMangaItem ? (
+                                        <BookOpen className="h-2.5 w-2.5" />
+                                      ) : item.mediaType === 'movie' ? (
                                         <Film className="h-2.5 w-2.5" />
                                       ) : (
                                         <Tv className="h-2.5 w-2.5" />
                                       )}
-                                      {item.mediaType === 'movie'
-                                        ? '电影'
-                                        : item.seriesType === 'anime'
-                                          ? '动漫番剧'
-                                          : '剧集'}
+                                      {isMangaItem
+                                        ? '漫画'
+                                        : item.mediaType === 'movie'
+                                          ? '电影'
+                                          : item.seriesType === 'anime'
+                                            ? '动漫番剧'
+                                            : '剧集'}
                                     </span>
                                     {item.doubanRating ? (
                                       <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono font-semibold text-emerald-700 dark:text-emerald-300">
                                         豆瓣 {item.doubanRating.toFixed(1)}
                                       </span>
                                     ) : null}
-                                    {item.rating ? (
+                                    {item.rating && !isMangaItem ? (
                                       <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/12 px-1.5 py-0.5 font-mono font-semibold text-sky-700 dark:text-sky-300">
                                         <Star className="h-2.5 w-2.5 fill-current" />
                                         TMDB {item.rating.toFixed(1)}
+                                      </span>
+                                    ) : null}
+                                    {item.imdbRating ? (
+                                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono font-semibold text-amber-800 dark:text-amber-300">
+                                        IMDb {item.imdbRating.toFixed(1)}
+                                      </span>
+                                    ) : null}
+                                    {item.rottenTomatoesRating ? (
+                                      <span className="rounded bg-rose-500/12 px-1.5 py-0.5 font-mono font-semibold text-rose-700 dark:text-rose-300">
+                                        RT {item.rottenTomatoesRating}%
+                                      </span>
+                                    ) : null}
+                                    {item.metacriticScore ? (
+                                      <span className="rounded bg-lime-500/12 px-1.5 py-0.5 font-mono font-semibold text-lime-700 dark:text-lime-300">
+                                        MC {item.metacriticScore}
+                                      </span>
+                                    ) : null}
+                                    {item.bangumiRating ? (
+                                      <span className="rounded bg-pink-500/12 px-1.5 py-0.5 font-mono font-semibold text-pink-700 dark:text-pink-300">
+                                        BGM {item.bangumiRating.toFixed(1)}
+                                      </span>
+                                    ) : null}
+                                    {item.anilistRating ? (
+                                      <span className="rounded bg-indigo-500/12 px-1.5 py-0.5 font-mono font-semibold text-indigo-700 dark:text-indigo-300">
+                                        AL {item.anilistRating.toFixed(1)}
                                       </span>
                                     ) : null}
                                     <span className="font-mono text-[10px] text-slate-400">
@@ -773,12 +914,29 @@ export function AddSeriesModal({
                               </div>
 
                               {(item.genres?.length > 0 ||
+                                (item.authors && item.authors.length > 0) ||
+                                item.publisher ||
+                                item.volumesCount ||
+                                item.chaptersCount ||
                                 (item.cast && item.cast.length > 0)) && (
                                 <p className="mt-1 text-[11px] text-slate-500 truncate">
-                                  {item.genres?.slice(0, 3).join(' / ')}
-                                  {item.cast && item.cast.length > 0
-                                    ? ` · 主演：${item.cast.slice(0, 3).join(' / ')}`
-                                    : ''}
+                                  {isMangaItem
+                                    ? [
+                                        item.authors?.length
+                                          ? `作者：${item.authors.slice(0, 3).join(' / ')}`
+                                          : '',
+                                        item.publisher || '',
+                                        item.volumesCount ? `${item.volumesCount} 卷` : '',
+                                        item.chaptersCount ? `${item.chaptersCount} 话` : '',
+                                        item.genres?.slice(0, 2).join(' / ') || '',
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')
+                                    : `${item.genres?.slice(0, 3).join(' / ')}${
+                                        item.cast && item.cast.length > 0
+                                          ? ` · 主演：${item.cast.slice(0, 3).join(' / ')}`
+                                          : ''
+                                      }`}
                                 </p>
                               )}
 
@@ -899,6 +1057,56 @@ export function AddSeriesModal({
                 </>
               ) : (
                 <div className="space-y-3.5">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="text-slate-600">作品类型：</span>
+                    <div className="glass-control inline-flex items-center rounded-xl p-1 gap-0.5">
+                      {(
+                        [
+                          ['tv', '剧集 / 番剧'],
+                          ['movie', '电影'],
+                          ['manga', '漫画'],
+                        ] as const
+                      ).map(([mt, label]) => (
+                        <button
+                          key={mt}
+                          type="button"
+                          onClick={() => {
+                            setCustomMediaType(mt);
+                            if (mt === 'manga') {
+                              setCustomType('manga');
+                              setCustomNetwork('漫画连载');
+                              setCustomGenres('漫画');
+                              const rf = rootFolders.find((r) => {
+                                const lower = r.path.toLowerCase();
+                                return lower.includes('manga') || lower.includes('comic') || r.path.includes('漫画');
+                              });
+                              if (rf) setRootFolder(rf.path);
+                            } else if (mt === 'movie') {
+                              setCustomType('standard');
+                              setCustomNetwork('院线电影');
+                              setCustomGenres('电影');
+                              setCustomSeasons(1);
+                              setCustomEpisodes(1);
+                              const rf = rootFolders.find((r) => {
+                                const lower = r.path.toLowerCase();
+                                return lower.includes('movie') || lower.includes('film') || r.path.includes('电影');
+                              });
+                              if (rf) setRootFolder(rf.path);
+                            } else {
+                              if (customType === 'manga') setCustomType('standard');
+                            }
+                          }}
+                          className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                            customMediaType === mt
+                              ? 'glass-active-pill text-slate-900 font-semibold'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                     <label className="block text-xs">
                       <span className="text-slate-600">中文剧名 *</span>

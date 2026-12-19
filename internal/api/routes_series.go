@@ -220,4 +220,16 @@ func (s *Server) registerSeriesRoutes() {
 		})
 	}))
 
+	s.mux.HandleFunc("POST /api/v3/series/{id}/export-metadata", s.requireRole(model.RoleCurator, func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.svc.ExportSeriesMetadataFiles(r.PathValue("id"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"result": res,
+		})
+	}))
+
 }
